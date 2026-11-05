@@ -1,0 +1,1426 @@
+/*
+ * Copyright (c) 2003-2008 The University of Wroclaw.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *    3. The name of the University may not be used to endorse or promote
+ *       products derived from this software without specific prior
+ *       written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE UNIVERSITY ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN
+ * NO EVENT SHALL THE UNIVERSITY BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+ * TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+using Nemerle.Imperative;
+using Nemerle.Assertions;
+using Nemerle.Collections;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Extensions;
+using Nemerle.Surround;
+using Nemerle.Utility;
+using System;
+using System.Collections.Specialized;
+using System.Linq;
+using SC = System.Collections;
+using SCG = System.Collections.Generic;
+using TExpr = Nemerle.Compiler.Typedtree.TExpr;
+using TT = Nemerle.Compiler.Typedtree;
+using Nemerle.ExtensionsMacros;
+using Nemerle.UtilityMacros;
+using NemerleMacros;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.CodeCompletionEngine;
+using Nemerle.Compiler.compilation_options;
+using Nemerle.Compiler.ComponentsFactory;
+using Nemerle.Compiler.CustomAttribute;
+using Nemerle.Compiler.file_module_registry;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.GrammarArchive;
+using Nemerle.Compiler.GrammarModel;
+using Nemerle.Compiler.grammar_parsing;
+using Nemerle.Compiler.InternalTypes;
+using Nemerle.Compiler.Lexer;
+using Nemerle.Compiler.library_reference;
+using Nemerle.Compiler.library_reference_manager;
+using Nemerle.Compiler.MacroColorizer;
+using Nemerle.Compiler.macro_registry;
+using Nemerle.Compiler.namespace_tree;
+using Nemerle.Compiler.nitra_syntax;
+using Nemerle.Compiler.Parser;
+using Nemerle.Compiler.scan_type_hierarchy;
+using Nemerle.Compiler.solver;
+using Nemerle.Compiler.Source;
+using Nemerle.Compiler.Stats;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.type_var_env;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.incremental;
+using Nemerle.Compiler.types_manager;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.XmlDump;
+
+// Use "surroundwith (related_messages) { ... }" for wrap related_messages sequence.
+[assembly: DefineSurround("related_messages", true, Manager.BeginRelatedMessageSequence(), Manager.EndRelatedMessageSequence())]
+
+  public delegate CompilerEventHandler(manager : ManagerClass) : void;
+
+  [System.Serializable, Record]
+  public sealed class CompilationAbortedException : System.Exception { }
+
+  public class ManagerClass : IEngine
+  {
+    public virtual IsStop             : bool { get { false } }
+    public virtual TypesTreeVersion   : int  { get { 0 } }
+
+    public mutable ExtPointOverloadingRes : TypeVar * TExpr * list[TT.Parm] -> void;
+    [System.ThreadStatic] public static mutable Instance : ManagerClass;
+
+    public   SystemTypeCache   : SystemTypeClass        { get; private set; }
+    public   InternalType      : InternalTypeClass      { get; private set; }
+    internal AttributeCompiler : AttributeCompilerClass { get; private set; }
+    internal Stats             : StatsClass             { get; private set; }
+
+    /// What typing a method changes as it goes: its solver, its delayed-typing and message-holding state. A thread that types methods of this compilation in parallel sets one of its own (UseTypingState); the
+    /// compiling thread uses the manager's own, so typing on one thread is as it always was.
+    public class TypingState
+    {
+      public Manager : ManagerClass;
+      public this(manager : ManagerClass) { Manager = manager }
+      public mutable Solver : Solver;
+      public mutable DelayedTypingsInProgress : bool;
+      public mutable DelayedTypingsSecondPass : bool;
+      public mutable IsSpeculativeTyping : bool;
+      public mutable NoListCoercion : bool;
+      public mutable NotResolvedNestedDelayedTypings : Hashtable[object, bool];
+      public mutable QuietMessages : int;
+      public mutable QuietErrors : int;
+      public mutable StateInference : int;
+      public mutable TyVar_reuse_queue : TypeVar;
+      public mutable Macros_in_pattern : bool;
+      public mutable AsyncVoidAdaptations : int;
+      public HeldMessages : System.Collections.Generic.Stack[System.Collections.Generic.List[(void -> void) * int]] = System.Collections.Generic.Stack();
+      /// The errors and warnings reported (on a worker: by its method, added to the compilation's at its commit).
+      public mutable ErrorCount : int;
+      public mutable WarningCount : int;
+      /// Set on a thread typing in parallel (-parallel): what the method reports is held for its commit (Commit), and
+      /// what must run in source order on the compiling thread is deferred to it (OnCommit).
+      public mutable IsWorker : bool;
+      public Commit : System.Collections.Generic.List[(void -> void) * int] = System.Collections.Generic.List();
+      /// Where in Commit the last typing attempt's held messages start (what the attempt reported itself, after what was
+      /// reported at once, as a hint said once): the commit reports what its deferred second pass reports at once
+      /// before them, and what it holds after, as without -parallel, where that pass runs inside the attempt.
+      public mutable AttemptHeld : int = -1;
+      public Deferred : System.Collections.Generic.List[void -> void] = System.Collections.Generic.List();
+      /// Why the method could not be typed on a worker (it is then typed in order, as without -parallel).
+      public mutable Conflict : string;
+    }
+
+    /// A worker reached what only the compiling thread may do (it changes what other methods' typing reads).
+    public class ParallelConflict : System.Exception
+    {
+      public this(what : string) { base(what) }
+    }
+
+    /// On a worker (-parallel), `what' cannot be done: the method is typed again in order. Elsewhere, nothing.
+    public CheckShared(what : string) : void
+    {
+      when (Typing.IsWorker) throw ParallelConflict(what)
+    }
+
+    /// `action' now, or (on a worker) at the method's commit, in source order on the compiling thread.
+    public OnCommit(action : void -> void) : void
+    {
+      def state = Typing;
+      if (state.IsWorker) state.Deferred.Add(action) else action()
+    }
+
+    /// The last serial of a speculative solver state, over all the solvers of this compilation (Solver.PushState).
+    internal mutable SolverSerials : int = 1;
+
+    /// Held while a worker types (until shared state is made safe for workers one part at a time).
+    public ParallelLock : object = object();
+    [System.ThreadStatic] static mutable _threadTyping : TypingState;
+    mutable _ownTyping : TypingState;
+    /// The typing state of the current thread: its own when it set one for this manager, else the manager's.
+    public Typing : TypingState
+    {
+      get
+      {
+        def state = _threadTyping;
+        if (state != null && state.Manager : object == this) state
+        else
+        {
+          when (_ownTyping == null) _ownTyping = TypingState(this);
+          _ownTyping
+        }
+      }
+    }
+    /// Makes `state' the current thread's typing state (null: the manager's own again).
+    public UseTypingState(state : TypingState) : void { _threadTyping = state }
+
+    public Solver : Solver { get { Typing.Solver } }
+    static thread_safe : System.Collections.Concurrent.ConcurrentDictionary[System.Reflection.Assembly, bool] = System.Collections.Concurrent.ConcurrentDictionary();
+    /// Whether `assembly' was compiled by a compiler whose code reads macro colors per thread (it carries
+    /// AssemblyMetadata("Nemerle.ThreadSafeColors")): only such code (a compiler, macros) may run on -parallel's workers.
+    public static ThreadSafe(assembly : System.Reflection.Assembly) : bool
+    {
+      thread_safe.GetOrAdd(assembly, a =>
+        a.GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
+         .:Exists(o => o is System.Reflection.AssemblyMetadataAttribute where (Key = "Nemerle.ThreadSafeColors")))
+    }
+
+    /// The compilation's own solver (the compiling thread's), whatever solver the current thread types with.
+    public MainSolver : Solver { get { if (_ownTyping == null) null else _ownTyping.Solver } }
+    public SetSolver(solver : Solver) : void  { Typing.Solver = solver; }
+    public CheckSolver() : void
+    {
+      unless (this.Solver.IsTopLevel)
+        System.Diagnostics.Trace.WriteLine("this.Solver.IsTopLevel == false");
+    }
+    public mutable Hierarchy : TypesManager;
+    protected internal mutable LibrariesManager : LibraryReferenceManager;
+    public mutable NameTree : NamespaceTree;
+    public FileModuleRegistry : FileModuleRegistry { get; private set; }
+    public mutable CoreEnv : GlobalEnv;
+    public mutable MacrosRegistry : MacroRegistry;
+    public mutable Options : CompilationOptions;
+    // (a field, not in TypingState: prebuilt macros and boot's Nitra read it as one)
+    public mutable MacroColors : MacroColorizator;
+    internal mutable emptyTEnv : TypeVarEnv;
+    [Accessor]
+    mutable componentsFactory : CompilerComponentsFactory;
+
+    [Accessor (flags = WantSetter)]
+    mutable doc_comments : Map [Location, string];
+
+    internal mutable tyinfo_counter : int;
+    mutable current_tyinfo_count : int;
+    mutable current_pb_stage : int;
+
+    mutable pb_killed : bool;
+    public DelayedTypingsInProgress : bool { get { Typing.DelayedTypingsInProgress } internal set { Typing.DelayedTypingsInProgress = value } }
+    public DelayedTypingsSecondPass : bool { get { Typing.DelayedTypingsSecondPass } internal set { Typing.DelayedTypingsSecondPass = value } }
+    public IsSpeculativeTyping      : bool { get { Typing.IsSpeculativeTyping } internal set { Typing.IsSpeculativeTyping = value } }
+    /// While set, a `[...]`/list argument is not turned into an array/collection to make an overload fit
+    /// (overload resolution first tries the list taken directly; see Typer.StructuralListCast / ResolveOverload).
+    public NoListCoercion           : bool { get { Typing.NoListCoercion } internal set { Typing.NoListCoercion = value } }
+    internal NotResolvedNestedDelayedTypings : Hashtable[object, bool] { get { Typing.NotResolvedNestedDelayedTypings } set { Typing.NotResolvedNestedDelayedTypings = value } }
+    public MethodsStatistics : Hashtable[string, int * TimeSpan] { get; default Hashtable(); }
+
+    public delegate MessageEventHandler(loc : Location, msg : string) : void;
+
+    public delegate SourceChangedHandler(source : ISource) : void;
+
+    public event ErrorOccured   : MessageEventHandler;
+    public event WarningOccured : MessageEventHandler;
+    public event MessageOccured : MessageEventHandler;
+
+    public virtual BeginRelatedMessageSequence() : void { }
+    public virtual EndRelatedMessageSequence()   : void { }
+
+    public virtual RequestOnBuildTypesTree() : void { }
+
+    public event CompilationStart    : CompilerEventHandler;
+    public event TypeTreeBuildFinish : CompilerEventHandler;
+    public event BeforeSaveAssembly  : CompilerEventHandler;
+    
+    private mutable IdToNameMap : Hashtable[int, string];
+    
+    public ReferencedAssemblies : list[LibraryReference] { get { LibrariesManager.ReferencedAssemblies.:NToList() } }
+    
+    protected OnTypeTreeBuildFinish() : void
+    {
+      TypeTreeBuildFinish?.Invoke(this);
+    }
+
+    protected OnBeforeSaveAssembly() : void
+    {
+      BeforeSaveAssembly?.Invoke(this);
+    }
+
+    internal UpdateMethodsStatistics(currentMethodKey : string, timeSpan : TimeSpan) : void
+    {
+      lock (MethodsStatistics)   // (-parallel's workers too)
+      {
+        mutable value;
+        MethodsStatistics[currentMethodKey] =
+          if (MethodsStatistics.TryGetValue(currentMethodKey, out value))
+            (value[0] + 1, value[1] + timeSpan)
+          else
+            (1, timeSpan);
+      }
+    }
+
+    ShowStatistics() : void
+    {
+      when (Options.ShowCompilerStatistics && MethodsStatistics.Count > 1)
+        foreach ((key, (count, timeSpan)) in MethodsStatistics.KeyValuePairs.:OrderBy((_, (_, timeSpan)) => timeSpan))
+        {
+          def msg = $"$key: $timeSpan  $count";
+          Message.Hint(msg);
+        }
+    }
+
+    private WrapWithCurrentContext(fn : void -> void) : void -> void
+    {
+      def location = LocationStack.Top();
+      def color    = MacroColors.CurrentColor;
+      def context  = MacroColors.CurrentUseContext;
+
+      fun ()
+      {
+        MacroColors.PushNewColor(color, context);
+        try
+          Nemerle.Compiler.UtilMacros.locate(location, fn());
+        finally
+          MacroColors.PopColor();
+      }
+    }
+
+    private static CallAndResetList(fancs : ref list[void -> void]) : void
+    {
+      when (fancs != null)
+      {
+        foreach (f in fancs)
+          f();
+
+        fancs = null;
+      }
+    }
+
+    private mutable _beforeAddMembers : list[void -> void];
+
+    internal OnBeforeAddMembers() : void { CallAndResetList(ref _beforeAddMembers); }
+
+    public ExecBeforeAddMembers(fn : void -> void) : void
+    {
+      _beforeAddMembers ::= WrapWithCurrentContext(fn)
+    }
+
+    private mutable _beforeWithTypedMembers : list[void -> void];
+
+    internal OnBeforeWithTypedMembers() : void { CallAndResetList(ref _beforeWithTypedMembers); }
+
+    public ExecBeforeWithTypedMembers(fn : void -> void) : void
+    {
+      _beforeWithTypedMembers ::= WrapWithCurrentContext(fn)
+    }
+
+    mutable _userData : SC.IDictionary;
+
+    /// What this compilation writes into its continuation section.
+    public Continuation : Nemerle.Compiler.continuation.ContinuationStore { get; private set; }
+    /// The binaries this compilation continues from: -continue entries and every reference with a continuation section.
+    public ContinueFrom : list[string] { get; private set; }
+    /// Types this compilation declares that a continued binary already has (a scope slot reaches them there): made as
+    /// aliases of that binary's, so they are one type (see ShareContinuedTypes).
+    public SharedTypes : System.Collections.Generic.Dictionary[TopDeclaration, PExpr] = System.Collections.Generic.Dictionary();
+    /// Whether a binary continued from stores shared scopes: `scope.A.x` in a source then reads them, although
+    /// `scope` is an ordinary name elsewhere.
+    public ContinuesScopes : bool { get; private set; }
+    /// Top-level `def`/`mutable` of file modules (`module.name`) whose field type is their initializer's.
+    public ModuleBindings : System.Collections.Generic.Dictionary[string, Nemerle.Compiler.Parsetree.PExpr] = System.Collections.Generic.Dictionary();
+    public ModuleTypedBindings : System.Collections.Generic.Dictionary[string, Nemerle.Compiler.Typedtree.TExpr] = System.Collections.Generic.Dictionary();
+    /// While above zero, messages are not reported, only errors counted (a pass that only learns types).
+    public QuietMessages : int { get { Typing.QuietMessages } set { Typing.QuietMessages = value } }
+    public QuietErrors : int { get { Typing.QuietErrors } set { Typing.QuietErrors = value } }
+    /// The labels a `yield' resumes at (Typer.HandleYield): an async state machine's are its resume points, which the
+    /// debug information lists (ILEmitter, AsyncStepping).
+    public YieldLabels : System.Collections.Generic.HashSet[int] = System.Collections.Generic.HashSet();
+    /// The state machines made (an iterator's or async function's MoveNext, and the function that starts it, or null
+    /// for a lambda's), for the debug information (the PDB's StateMachineMethod table).
+    public StateMachines : System.Collections.Generic.List[Nemerle.Compiler.ClassMembers.MethodBuilder * Nemerle.Compiler.ClassMembers.MethodBuilder] = System.Collections.Generic.List();
+    /// The classes of async state machines (an async function's, lambda's or stream's).
+    public AsyncStateMachineTypes : System.Collections.Generic.HashSet[Nemerle.Compiler.type_builder.TypeBuilder] = System.Collections.Generic.HashSet();
+    /// For each async MoveNext, where it suspends and where it resumes (IL offsets, in pairs): the debugger steps over
+    /// an `await' with them.
+    public AsyncStepping : System.Collections.Generic.Dictionary[Nemerle.Compiler.ClassMembers.MethodBuilder, System.Collections.Generic.List[int]] = System.Collections.Generic.Dictionary();
+    /// How many async lambdas were taken as `void' delegates (Typer.NonLiteralCast), for overload resolution.
+    public AsyncVoidAdaptations : int { get { Typing.AsyncVoidAdaptations } set { Typing.AsyncVoidAdaptations = value } }
+    /// Per top-level value (`module.name`): the type of each of its bindings, learned by the inference pass.
+    public StateTypes : System.Collections.Generic.Dictionary[string, System.Collections.Generic.Dictionary[int, Nemerle.Compiler.type_var.TypeVar]] = System.Collections.Generic.Dictionary();
+    /// The target's reference assemblies, when the target is not the compiler's own .NET: what the typed code uses
+    /// from the framework is checked against them (an error at the code that uses what the target lacks).
+    public mutable TargetContracts : Nemerle.Platform.ClrTargetContracts;
+    public TargetReported : System.Collections.Generic.HashSet[string] = System.Collections.Generic.HashSet();
+    /// Above 0 while the quiet copy of a file's top-level code is typed to infer its values' types.
+    public StateInference : int { get { Typing.StateInference } set { Typing.StateInference = value } }
+    /// The calls written as statements of a file's top-level code (where they are), and the files that have them: a
+    /// macro's expansion there is top-level code too, so what it declares is the file's state (Typer.LiftDeclarations),
+    /// and such a file's top-level code is typed before its fields are emitted.
+    public TopLevelCalls : SCG.HashSet[string] = SCG.HashSet();
+    /// The key of a location in TopLevelCalls.
+    public static CallKey(at : Location) : string
+    { at.FileIndex.ToString() + ":" + at.Line.ToString() + ":" + at.Column.ToString() + ":" + at.EndLine.ToString() + ":" + at.EndColumn.ToString() }
+    public TopLevelCallModules : SCG.HashSet[string] = SCG.HashSet();
+    /// For the thread check: what each typed method touches (file modules) and calls (methods of this compilation).
+    public MethodFiles : System.Collections.Generic.Dictionary[IMethod, System.Collections.Generic.HashSet[string]] = System.Collections.Generic.Dictionary();
+    public MethodCallees : System.Collections.Generic.Dictionary[IMethod, System.Collections.Generic.HashSet[IMethod]] = System.Collections.Generic.Dictionary();
+    /// Threads started in imported files' top-level code, judged once every method is typed.
+    public ThreadStarts : System.Collections.Generic.List[ThreadStart] = System.Collections.Generic.List();
+
+    public class ThreadStart
+    {
+      public mutable At : Location;
+      public What : string;
+      public ImplicitWait : bool;
+      public Home : string;
+      public Files : System.Collections.Generic.HashSet[string];
+      public Callees : System.Collections.Generic.HashSet[IMethod];
+      public mutable Waited : bool;
+      public mutable UntracedWait : bool;
+      public this(location : Location, what : string, implicitWait : bool, home : string,
+                  files : System.Collections.Generic.HashSet[string], callees : System.Collections.Generic.HashSet[IMethod])
+      { At = location; What = what; ImplicitWait = implicitWait; Home = home; Files = files; Callees = callees; }
+    }
+    /// Per top-level value: "typed" (one type) or "content" (its type changes; the storage is a Content).
+    public StateStorage : System.Collections.Generic.Dictionary[string, string] = System.Collections.Generic.Dictionary();
+    /// For an editor (asked for by the language server's check, null otherwise): the types of a value whose type follows
+    /// the flow where it is read or declared, by "file:line:column", with the typing attempt that saw them and whether
+    /// a check saw them (see Typer.FlowSeen).
+    public mutable FlowTypesSeen : System.Collections.Generic.Dictionary[string, int * bool * list[Nemerle.Compiler.type_var.TypeVar]];
+    /// The typing attempt of a method (each start, and each start again of its flow): what a later one saw replaces.
+    public mutable FlowAttempt : int;
+    /// Reads of a top-level value whose storage may be a Content: the type each one needs, checked after typing.
+    public StateReads : System.Collections.Generic.List[string * Nemerle.Compiler.type_var.TypeVar * Location] = System.Collections.Generic.List();
+    /// Where each top-level value is bound.
+    public StateLines : System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[Location]] = System.Collections.Generic.Dictionary();
+
+    public UserData : SC.IDictionary
+    {
+      get
+      {
+        when (_userData == null)
+          _userData = SC.Hashtable.Synchronized(SC.Hashtable());   // (macros keep caches in it, -parallel's workers too)
+
+        _userData
+      }
+    }
+
+    #region Source change notifications
+
+    sourceChangedHandlers : Hashtable[int, SourceChangedHandler] = Hashtable(10);
+
+    public NotifySourceChanged(source : ISource) : void
+    {
+      match(sourceChangedHandlers.TryGetValue(source.FileIndex))
+      {
+        | (handler, true) => handler(source)
+        | _ => ();
+      }
+    }
+
+    public SubscribeSourceChanged(fileIndex : int, handler : SourceChangedHandler, invokeAfterSubscription : bool = true) : void
+    {
+      def newHandler = match(sourceChangedHandlers.TryGetValue(fileIndex))
+      {
+        | (currentHandler, true) =>
+          System.Delegate.Combine(currentHandler, handler) :> SourceChangedHandler
+        | _ => handler
+      };
+      sourceChangedHandlers[fileIndex] = newHandler;
+      when(invokeAfterSubscription)
+      {
+        def source = GetSource(fileIndex);
+        handler(source);
+      }
+    }
+
+    public UnsubscribeSourceChanged(fileIndex : int, handler : SourceChangedHandler) : void
+    {
+      match(sourceChangedHandlers.TryGetValue(fileIndex))
+      {
+        | (currentHandler, true) =>
+          match(System.Delegate.Remove(currentHandler, handler) :> SourceChangedHandler)
+          {
+            | null       => sourceChangedHandlers.Remove(fileIndex)
+            | newHandler => sourceChangedHandlers[fileIndex] = newHandler
+          }
+        | _ => ()
+      }
+    }
+
+    public HasSourceChangedSubscribers(fileIndex : int) : bool
+    {
+      sourceChangedHandlers.ContainsKey(fileIndex)
+    }
+
+    protected UnsubscribeSourceChangedHandler(fileIndex : int) : void
+    {
+      sourceChangedHandlers.Remove(fileIndex);
+    }
+
+    protected UnsubscribeSourceChangedHandlers() : void
+    {
+      sourceChangedHandlers.Clear();
+    }
+
+    public virtual GetSource(fileIndex : int) : ISource
+    {
+      FileSource.ReadFile(Location.GetFileName(fileIndex),
+        checkDuplicatedFiles  = false,
+        checkLastLineForLF    = false)
+    }
+
+    #endregion
+
+    internal RunErrorOccured (loc : Location, msg : string) : void
+    {
+      ErrorOccured?.Invoke(loc, msg);
+    }
+
+    internal RunWarningOccured (loc : Location, msg : string) : void
+    {
+      WarningOccured?.Invoke(loc, msg);
+    }
+
+    internal RunMessageOccured (loc : Location, msg : string) : void
+    {
+      MessageOccured?.Invoke(loc, msg);
+    }
+
+    public InitOutput (o : System.IO.TextWriter) : void
+    {
+      Message_output = o;
+    }
+
+    #region ,,static'' data from other modules
+    internal mutable StaticTyVarId : int;
+    internal mutable Typer_DT_Id : int;
+    internal mutable Typer_checked_macro : NamespaceTree.Node;
+    internal mutable Typer_unchecked_macro : NamespaceTree.Node;
+    internal mutable Typer_yield_macro : NamespaceTree.Node;
+    internal TyVar_reuse_queue : TypeVar { get { Typing.TyVar_reuse_queue } set { Typing.TyVar_reuse_queue = value } }
+    internal mutable TyVar_Id : int;
+    private  mutable Util_Id : int;
+    internal mutable AttributeMacroExpansion_global_nr : int;
+    internal Macros_in_pattern : bool { get { Typing.Macros_in_pattern } set { Typing.Macros_in_pattern = value } }
+
+    internal Message_ErrorCount : int { get { Typing.ErrorCount } set { Typing.ErrorCount = value } }
+    internal Message_WarningCount : int { get { Typing.WarningCount } set { Typing.WarningCount = value } }
+
+    /// The messages typing attempts hold until each is known to be the last (one level per attempt): the flow of values
+    /// can start an attempt again (see typer_flow), and what the one it forgets reported is reported by the next. Each
+    /// is its report, and its kind (2 an error, 1 a warning, 0 a hint), counted when it is held.
+    internal HeldMessages : System.Collections.Generic.Stack[System.Collections.Generic.List[(void -> void) * int]] { get { Typing.HeldMessages } }
+
+    /// Holds the messages from here, for a typing attempt.
+    internal HoldMessages () : System.Collections.Generic.List[(void -> void) * int]
+    {
+      def held = System.Collections.Generic.List();
+      HeldMessages.Push (held);
+      held
+    }
+
+    /// The attempt is forgotten: its messages are not reported (nor counted).
+    internal ForgetMessages (held : System.Collections.Generic.List[(void -> void) * int]) : void
+    {
+      when (HeldMessages.Count > 0 && HeldMessages.Peek () : object == held)
+      {
+        _ = HeldMessages.Pop ();
+        foreach ((_, kind) in held)
+          match (kind) { | 2 => Message_ErrorCount -= 1 | 1 => Message_WarningCount -= 1 | _ => () }
+      }
+    }
+
+    /// The attempt stands: its messages are reported, in order (when it was not forgotten). On a worker, reported is
+    /// added to what its method reports at its commit (TypingState.Commit, the output in the order it would be printed).
+    internal ReleaseMessages (held : System.Collections.Generic.List[(void -> void) * int]) : void
+    {
+      when (HeldMessages.Count > 0 && HeldMessages.Peek () : object == held)
+      {
+        _ = HeldMessages.Pop ();
+        if (Typing.IsWorker)
+        {
+          when (HeldMessages.Count == 1) Typing.AttemptHeld = Typing.Commit.Count;   // (the attempt's own hold)
+          Typing.Commit.AddRange (held)
+        }
+        else foreach ((report, _) in held) report ()
+      }
+    }
+    internal Message_emitted_hints : Hashtable [string, int]               { get; private set; }
+    internal Typer_BetterTypeCache : Hashtable [TypeInfo * TypeInfo, bool] { get; private set; }
+
+    protected internal mutable Message_output : System.IO.TextWriter;
+
+    protected internal mutable _afterUsingDirectiveParse
+      : Location * list [string] * list [Location] * string * Location
+        * GlobalEnv * GlobalEnv -> void;
+
+    protected internal mutable _beforeNamespaceParse : void -> void;
+
+    protected internal mutable _afterNamespaceParse
+      : Location * list [string] * list [Location] * GlobalEnv * GlobalEnv * Location * Location * Location -> void;
+
+    /// Clearing all variables used in typing process.
+    /// Use this method only if we destroy NamespaceTree
+    protected virtual FullResetNamespaceTree () : void
+    {
+      Hierarchy = null;
+      //when (NameTree != null)
+      //  NameTree.ResetAllTypes();
+      //when (Hierarchy != null)
+      //  Hierarchy.Init();
+
+      Typer_checked_macro = null;
+      Typer_unchecked_macro = null;
+      Typer_yield_macro = null;
+      Typer_BetterTypeCache.Clear ();
+      StaticTyVarId = 0;
+      Typer_DT_Id = 0;
+      TyVar_Id = 0;
+      TyVar_reuse_queue = null;
+      Util_Id = 0;
+      IdToNameMap = null;
+      AttributeMacroExpansion_global_nr = 0;
+    }
+
+    public GetNewId() : int
+    {
+      System.Threading.Interlocked.Increment(ref Util_Id)   // (atomically: -parallel's workers make names too)
+    }
+
+    public GetNewId([NotNull] name : string) : int
+    {
+      def id = System.Threading.Interlocked.Increment(ref Util_Id);
+      lock (this)
+      {
+        when (IdToNameMap == null)
+          IdToNameMap = Hashtable();
+        IdToNameMap[id] = name;
+      }
+      id
+    }
+    
+    public GetIdName(id : int) : string
+    {
+      mutable name : string;
+      
+      when (IdToNameMap != null)
+        _ = IdToNameMap.TryGetValue(id, out name);
+        
+      name
+    }
+
+    public HasName(id : int) : bool
+    {
+      IdToNameMap?.ContainsKey(id)
+    }
+
+    #endregion
+
+    protected ResetCompilerState(options : CompilationOptions) : void
+    {
+      assert(options != null);
+      Nemerle.Imperative.ResetMutableFields(); // this code reset also all caches of Memoize macro
+
+      Instance              = this;
+      Typer_BetterTypeCache = Hashtable();
+      Message_emitted_hints = Hashtable();
+      componentsFactory     = CreateComponentsFactory();
+      Parser                = DispatchingFileParser(this);
+      ScanningPipeline      = ScanTypeHierarchy(this).ProcessDeclaration;
+      this.Options          = options;
+      InternalType          = InternalTypeClass (this);
+      SystemTypeCache       = SystemTypeClass (this);
+      AttributeCompiler     = AttributeCompilerClass (this);
+      Stats                 = StatsClass();
+      UnsubscribeSourceChangedHandlers();
+    }
+
+    /// initialize pipelines with default values
+    public this (options : CompilationOptions)
+    {
+      // this compiler types ref structs and `ref' returns (Span<T>): the platform offers their members
+      Nemerle.Platform.ClrMetadata.ByRefMembers = true;
+      ResetCompilerState(options);
+    }
+
+    public MarkAsUsed (member : IMember) : void
+    {
+      MarkAsUsed (member, Location.Default, true);
+    }
+
+    public MarkAsUsed (member : IMember, trigger_obsolete_warn : bool) : void
+    {
+      MarkAsUsed (member, Location.Default, trigger_obsolete_warn);
+    }
+
+    public virtual MarkAsUsed (member : IMember, _location : Location, trigger_obsolete_warn : bool) : void
+    {
+      Incremental?.OnUsed (member);
+      member.HasBeenUsed = trigger_obsolete_warn;
+    }
+
+    public virtual MarkAsAssigned (member : IField) : void
+    {
+      Incremental?.OnAssigned (member);
+      member.HasBeenAssigned = true;
+    }
+
+    public virtual MarkAsAssigned (member : IField, _location : Location, trigger_obsolete_warn : bool) : void
+    {
+      Incremental?.OnAssigned (member);
+      member.HasBeenAssigned = trigger_obsolete_warn;
+    }
+
+    /// -incremental:DIR: what this compile records for the next one (null without it).
+    public mutable Incremental : Incremental;
+
+    protected virtual CreateComponentsFactory () : CompilerComponentsFactory
+    {
+      CompilerComponentsFactory ()
+    }
+
+    /** Pipeline for adding namespaces and types hierarchy from parsed
+        declarations.
+
+        The list of declarations denotes the scope of one file, including
+        using statements, etc. So the default pipeline passes enriched
+        environment through declarations on the list.
+     */
+    public mutable ScanningPipeline : TopDeclaration -> void;
+
+    public mutable Parser : DispatchingFileParser;
+
+    public delegate InitDelegate () : void;
+    public static event OnInit : InitDelegate;
+
+    public GeneratedAssembly : System.Reflection.Assembly
+    {
+      get { Hierarchy.GeneratedAssembly }
+    }
+
+
+    internal MarkTypeBuilderCompiled () : void
+    {
+      current_tyinfo_count = current_tyinfo_count + 1;
+      ProgressBar (10 + current_tyinfo_count * 90 / tyinfo_counter);
+    }
+
+    /// True if compiler runing in IntelliSense mode. This disable some
+    /// optimisations and anable lazy methods bodies compilation.
+    [Accessor] protected mutable _isIntelliSenseMode    : bool = false;
+    /// True if now completion word in progress. This enable additional checks
+    /// of completion tokens.
+    [Accessor] protected mutable _isCompletionInProgress : bool = false;
+    public CompletionMarkLine : int { get; set; }
+    public CompletionMarkChar : int { get; set; }
+    protected internal mutable _completionParameterNames : list[string] = [];
+    protected internal mutable _completionPattern : string;
+    protected internal mutable _completionLocation : Location;
+
+    public IsImportCompletion : bool { get; protected set; }
+
+    ProgressBar (stage : int) : void
+    {
+      when (Options.ProgressBar) {
+        def max = 60;
+        def act = stage * max / 100;
+        def act = if (act > max) max else act;
+        def diff = act - current_pb_stage;
+        when ((pb_killed && diff > 10) || (!pb_killed && diff > 0)) {
+          System.Console.Write ("\r" + System.String ('_', act) +
+                                       System.String ('.', max - act) + "\r");
+          current_pb_stage = act;
+          pb_killed = false;
+        }
+      }
+    }
+
+    public KillProgressBar () : void
+    {
+      when (Options.ProgressBar && !pb_killed) {
+        System.Console.Write ("\n");
+        pb_killed = true;
+      }
+    }
+
+    protected shouldCreate (obj : object) : bool
+    {
+      !Options.PersistentLibraries || obj == null
+    }
+
+    CleanUp () : void
+    {
+      when (Hierarchy != null) Hierarchy.Dispose ();
+    }
+
+    /// The referenced binaries this compilation continues from, with their sections (their types are this
+    /// compilation's to use; a binary only continued from is an old build of its own files, which they replace).
+    ReferencedStores () : list[string * Nemerle.Compiler.continuation.ContinuationStore]
+    {
+      def referenced = System.Collections.Generic.HashSet.[string]();
+      foreach (lib when IO.File.Exists(lib) in Options.ReferencedLibraries) _ = referenced.Add(IO.Path.GetFullPath(lib));
+      mutable result = [];
+      foreach (path when referenced.Contains(path) in ContinueFrom)
+        match (try { Nemerle.Compiler.continuation.ContinuationStore.FromImage(IO.File.ReadAllBytes(path)) } catch { | _ is Exception => null })
+        {
+          | null => ()
+          | store => result ::= (path, store)
+        }
+      result.Rev()
+    }
+
+    /// One type for what crosses a scope: a compilation that references a binary and has a file module the binary has
+    /// too uses the binary's module when the file is the same (the binary records the modules that define the types
+    /// its scope slots reach, ContinuationIdentity, with their file's code): the file is not compiled here (the result,
+    /// the files to leave out). Another file of that module, or one the binary has no record of, is an error: a file
+    /// module is one module in the program.
+    SharedModules () : System.Collections.Generic.HashSet[int]
+    {
+      def skipped = System.Collections.Generic.HashSet();
+      when (Options.FileModules)
+      {
+        def modules = System.Collections.Generic.Dictionary.[string, string]();      // module -> the binary's file
+        def hashes = System.Collections.Generic.Dictionary.[string, string]();       // module -> its file's code
+        foreach ((path, store) in ReferencedStores())
+        {
+          foreach (m in store.Modules) modules[m.Module] = IO.Path.GetFileName(path);
+          foreach ((name, hash) in store.IdentityModules) hashes[name] = hash;
+        }
+        foreach (source when FileModuleRegistry.IsModule(source.FileIndex) in Options.Sources)
+        {
+          def name = FileModuleRegistry.Name(source.FileIndex);
+          when (modules.ContainsKey(name))
+          {
+            def at = Location(source.FileIndex, 1, 1);
+            if (hashes.ContainsKey(name) && hashes[name] == Nemerle.Compiler.continuation.ContinuationStore.CodeHash(
+                  Nemerle.Compiler.continuation.ContinuationStore.SourceText(at, true), null))
+            {
+              _ = skipped.Add(source.FileIndex);
+              FileModuleRegistry.Forget(source.FileIndex)
+            }
+            else
+              Message.Error(at,
+                if (hashes.ContainsKey(name))
+                  $"module $name is in $(modules[name]) already, with other code: a file module is one module in the program (use that one, or name this one differently)"
+                else
+                  $"module $name is in $(modules[name]) already: a file module is one module in the program (use that one, or name this one differently)")
+          }
+        }
+      }
+      skipped
+    }
+
+    /// A type with the code of a type a referenced binary recorded (its fields and members, its behaviour), under
+    /// another name: an alias of that binary's type, so they are one type (scan_type_hierarchy makes the alias).
+    ShareContinuedTypes (declarations : list[TopDeclaration]) : void
+    {
+      SharedTypes.Clear();
+      when (Options.FileModules)
+      {
+        def types = System.Collections.Generic.Dictionary.[string, string]();        // a type's code -> its name
+        foreach ((_, store) in ReferencedStores())
+          foreach (t in store.Identities) when (t.Code != "") types[t.Code] = t.Name.Replace('+', '.');
+        def nested(d : TopDeclaration) : void
+        {
+          def members = match (d) { | TopDeclaration.Class(decls = m) | TopDeclaration.Variant(decls = m) => m | _ => [] };
+          foreach (member in members)
+            match (member)
+            {
+              | ClassMember.TypeDeclaration(inner) when inner is TopDeclaration.Class || inner is TopDeclaration.Variant =>
+                def code = Nemerle.Compiler.continuation.ContinuationStore.CodeHash(
+                  Nemerle.Compiler.continuation.ContinuationStore.SourceText(inner.Location, false), inner.Name);
+                if (types.ContainsKey(code))
+                {
+                  // (a generic one with its own parameters: `type Pt[T] = shapes.Box[T]')
+                  def target = PExpr.FromQualifiedIdentifier(this, types[code].Split('`')[0]);
+                  SharedTypes[inner] = match (if (inner.typarms == null) [] else inner.typarms.tyvars)
+                    {
+                      | [] => target
+                      | parameters => PExpr.Indexer(inner.Location, target, parameters.Map(p => PExpr.Ref(p.GetName()) : PExpr))
+                    }
+                }
+                else nested(inner)
+              | _ => ()
+            }
+        }
+        when (types.Count > 0)
+          foreach (decl when FileModuleRegistry.IsModule(decl.Location.FileIndex) in declarations) nested(decl)
+      }
+    }
+
+    protected InitCompiler () : void
+    {
+      MethodsStatistics.Clear();
+      UnsubscribeSourceChangedHandlers();
+
+      when (Options.TryStartDebugger)
+      {
+        def project = IO.Path.GetFileName(Options?.OutputFileName ?? Options?.ProjectPath ?? "?");
+        Diagnostics.Debug.Assert(false, 
+          $"Press Retry to start debug session for '$project'. To suppress this message box please remove '-debugger' option from the ncc.exe command line.");
+      }
+
+      _userData = null;
+      Continuation = Nemerle.Compiler.continuation.ContinuationStore();
+      def sources = System.Collections.Generic.List.[string]();
+      def add(path : string) : void
+      {
+        def full = IO.Path.GetFullPath(path);
+        unless (sources.Contains(full)) sources.Add(full);
+      }
+      foreach (path in Options.ContinueFrom) add(path);
+      foreach (path when IO.File.Exists(path) && Nemerle.Platform.ClrCompilerSection.HasSection(path) in Options.ReferencedLibraries) add(path);
+      ContinueFrom = NList.FromArray(sources.ToArray());
+      ContinuesScopes = false;
+      ModuleBindings.Clear(); ModuleTypedBindings.Clear(); StateTypes.Clear(); StateStorage.Clear(); StateReads.Clear(); StateLines.Clear(); QuietMessages = 0; QuietErrors = 0;
+      Typer_BetterTypeCache.Clear();
+
+      when (CompilationStart != null)
+        CompilationStart(this);
+
+      Stats.Reset ();
+      Message_emitted_hints.Clear ();
+      Macros_in_pattern     = false;
+      Message_ErrorCount    = 0;
+      Message_WarningCount  = 0;
+      HeldMessages.Clear ();
+      MacroColors           = MacroColorizator ();
+      if (shouldCreate (NameTree))
+        NameTree = NamespaceTree (this);
+      else
+        NameTree.Init ();
+      FileModuleRegistry = Nemerle.Compiler.file_module_registry.FileModuleRegistry(this);
+      when (shouldCreate (MacrosRegistry))
+        MacrosRegistry = MacroRegistry (this);
+      when (shouldCreate(LibrariesManager))
+        LibrariesManager = ComponentsFactory.CreateLibraryReferenceManager (this, Options.LibraryPaths);
+
+      Options.Validate ();
+
+      SolverSerials  = 1;
+      Typing.Solver  = Nemerle.Compiler.solver.Solver (this);
+      this.emptyTEnv = TypeVarEnv (this);
+
+      if (Options.LexerStoreComments)
+        DocComments = Map ();
+      else
+        DocComments = null;
+
+      when (Hierarchy != null)
+        Hierarchy.RemoveProgramTypes();
+
+      // if it was not initialized outside the Run
+      when (Parser == null)
+        Parser = DispatchingFileParser(this);
+
+      when (OnInit != null) OnInit (); // run externally registered functions - used for cleanup of macro_context_classes in used macros
+    }
+
+    protected internal LoadExternalLibraries(forceInitNemerleTypes : bool = false) : void
+    {
+      MethodsStatistics.Clear();
+      
+      if (shouldCreate (InternalType.Void))
+      {
+        unless (Options.DoNotLoadStdlib)
+        {
+          LibrariesManager.AddLibrary("mscorlib", true);
+          LibrariesManager.AddLibrary("System", true);
+          LibrariesManager.AddLibrary("Nemerle", true);
+          LibrariesManager.AddLibrary("System.Xml", true);
+        }
+
+        mutable exception : System.Exception;
+
+        def tryEx(f)
+        {
+          try
+          {
+            f();
+          }
+          catch
+          {
+          | e when IsIntelliSenseMode => when (exception == null) exception = e
+          }
+        }
+
+        unless(Options.DisableExternalParsers)
+          tryEx(() =>
+          {
+            def parsersDirectory = AppDomain.CurrentDomain.BaseDirectory;
+            foreach(file in IO.Directory.GetFiles(parsersDirectory, "ncc.parser.*.dll"))
+              tryEx(() => LibrariesManager.LoadPluginsFrom(file, loadMacros = false, loadParsers = true));
+          });
+
+        def referencedLibraries = Options.ReferencedLibraries.Reverse();
+          
+        foreach (lib in referencedLibraries)
+          tryEx(() => LibrariesManager.AddLibrary(lib, true));
+
+        tryEx(() => LibrariesManager.LoadLibrariesContents());
+
+        foreach (file in Options.MacrosToLoad.Reverse())
+          tryEx(() => LibrariesManager.LoadPluginsFrom(file, loadMacros = true, loadParsers = true));
+
+        // a binary this compilation continues from lends it the macros its section indexes
+        foreach (path in ContinueFrom)
+          tryEx(() =>
+          {
+            def store = Nemerle.Compiler.continuation.ContinuationStore.FromImage(IO.File.ReadAllBytes(path));
+            when (store != null && store.Macros.Count > 0)
+              LibrariesManager.LoadPluginsFrom(IO.Path.GetFullPath(path), loadMacros = true, loadParsers = false);
+            when (store != null && store.Scopes.Count > 0) ContinuesScopes = true;
+            // the binary's file modules: which run top-level code at a `using`, and what each imports
+            when (store != null)
+              foreach (m in store.Modules)
+              {
+                def r = Nemerle.Compiler.file_module_registry.TopLevelRecord();
+                r.Module = m.Module; r.Kind = m.Kind; r.File = m.File; r.Start = m.Start; r.End = m.End; r.Hash = m.Hash;
+                r.Usings = NList.FromArray(m.Usings.ToArray()); r.State = NList.FromArray(m.State.ToArray());
+                r.Exports = NList.FromArray(m.Exports.ToArray());
+                FileModuleRegistry.External[m.Module] = r;
+              }
+          });
+
+        tryEx(() =>
+        {
+          def isNemerleDll(path : string) : bool
+          {
+            def name = IO.Path.GetFileNameWithoutExtension(path) :> string;
+            def ext  = IO.Path.GetExtension(path);
+            (string.IsNullOrEmpty(ext) || ext.Equals(".dll", StringComparison.OrdinalIgnoreCase))
+            && name.Equals("Nemerle", StringComparison.OrdinalIgnoreCase)
+          }
+          
+          SystemTypeCache.Init();
+          InternalType.InitSystemTypes();
+          when (forceInitNemerleTypes || !Options.DoNotLoadStdlib || referencedLibraries.Exists(isNemerleDll))
+            InternalType.InitNemerleTypes ();
+
+          unless (Options.DoNotLoadMacros)
+            LoadNemerleMacros();
+        });
+
+        CoreEnv = GlobalEnv.CreateCore (NameTree);
+
+        tryEx(() => LibrariesManager.LoadExtensions());
+
+        when (exception != null) throw exception;
+      }
+      else // We use LibrariesManager repeatedly.
+        LibrariesManager.RemoveInternalExtensionMethods();
+    }
+
+    protected virtual LoadNemerleMacros() : void
+    {
+      def version = (typeof(ManagerClass).Assembly.GetName().Version :> System.Version).ToString ();
+      LibrariesManager.LoadPluginsFrom(
+        "Nemerle.Macros",
+        $", Version=$version, Culture=neutral, PublicKeyToken=5291d186334f6101",
+        loadMacros = true,
+        loadParsers = false);
+    }
+
+    /**
+     * Run passes of the compiler.
+     */
+    // Parse-only classification for hosts: no typechecking, macro expansion or IL emission.
+    public ClassifyScriptInput() : int
+    {
+      unless (Options.Script != null) throw System.ArgumentException("A script configuration is required");
+      Instance = this;
+      InitCompiler(); LoadExternalLibraries(); Hierarchy = TypesManager(this);
+      try
+      {
+        foreach (source in Options.Sources)
+        {
+          def lex = LexerString(this, Nemerle.Compiler.NitraShared.NitraSourceScan.BlankForeign(source.GetText(), Options.IndentationSyntax), Location(source.FileIndex, 1, 1)); lex.Keywords = LexerBase.BaseKeywords;
+          mutable ended = false;
+          while (!ended)
+          {
+            def token = lex.GetToken();
+            match (token)
+            {
+              | Token.EndOfFile => ended = true;
+              | Token.WhiteSpace | Token.NewLine | Token.Comment | Token.Indent => ();
+              | _ => Options.Script.LastInputToken = token;
+            }
+          }
+          _ = Parser.Parse(source);
+        }
+      }
+      catch { | _ => when (!Options.Script.IncompleteInput) Options.Script.InvalidInput = true; }
+      if (Options.Script.InvalidInput) 2
+      else if (Options.Script.IncompleteInput) 1
+      else if (Message.SeenError) 2 else 0
+    }
+
+    /// Host entry point: initializes compiler scope (core environment, references, type hierarchy) without
+    /// compiling. With the previous grammar design parked (OLD_GRAMMAR_DESIGN) no recognition runs and the result is empty.
+    public ParseGrammarSources() : GrammarParseResult
+    {
+      def previous = Instance;
+      try
+      {
+        Instance = this; InitCompiler(); LoadExternalLibraries(); Hierarchy = TypesManager(this);
+        when (Options.FileModules) FileModuleRegistry.IndexSources();
+#if OLD_GRAMMAR_DESIGN
+        GrammarParsing.ParseSources(this, Options.Sources, Options.SourceRoot ?? Options.ProjectPath)
+#else
+        GrammarParseResult()
+#endif
+      }
+      finally { Instance = previous; }
+    }
+
+    /// Resolve local dependencies against the same reference universe as compilation, without parsing or emitting.
+    public ResolveSourceFiles() : void
+    {
+      Instance = this;
+      InitCompiler();
+      LoadExternalLibraries();
+      FileModuleRegistry.DiscoverSources();
+    }
+
+    public Run () : void
+    {
+      Instance = this;
+
+      try
+      {
+        when (Options.InspectNitraSyntax)
+        {
+          when (Options.CompileToMemory)
+            Nemerle.Compiler.MessageMacros.FatalError("Nitra declaration inspection cannot be combined with in-memory compilation.");
+          foreach (file in Options.Sources)
+          {
+            def document = NitraSyntax.Read(file.GetText(), Location.GetFileName(file.FileIndex));
+            System.Console.Out.WriteLine(document.ToJson());
+            foreach (diagnostic in document.Diagnostics)
+              Message.Error(diagnostic.File + "@" + diagnostic.Offset.ToString() + ": " + diagnostic.Message);
+          }
+          Message.MaybeBailout();
+          return;
+        }
+
+#if OLD_GRAMMAR_DESIGN
+        when (Options.ExperimentalGrammarIR)
+        {
+          when (Options.ParseGrammarSpaces || Options.CompileToMemory)
+            Nemerle.Compiler.MessageMacros.FatalError("Experimental grammar archive mode cannot be combined with recognition or in-memory compilation.");
+          unless (System.String.Equals(System.IO.Path.GetExtension(Options.OutputFileName), ".dll", System.StringComparison.OrdinalIgnoreCase))
+            Nemerle.Compiler.MessageMacros.FatalError("Experimental grammar archive mode requires an explicit .dll output path.");
+          def archive = GrammarArchives.Collect(Options.Sources, Options.SourceRoot ?? Options.ProjectPath);
+          foreach (diagnostic in archive.Diagnostics)
+            Message.Error(diagnostic.File + "@" + diagnostic.Offset.ToString() + ": " + diagnostic.Message);
+          Message.MaybeBailout();
+          GrammarArchives.WriteDll(archive, Options.OutputFileName, Options.StrongAssemblyKeyName, Options.EmitDebug);
+          System.Console.Out.WriteLine("Experimental compiler archive emitted; source behavior is inactive: " + Options.OutputFileName);
+          return;
+        }
+
+#endif
+        InitCompiler ();
+
+        try
+        {
+          ProgressBar (1);
+
+          LoadExternalLibraries ();
+
+          ProgressBar (2);
+
+          Hierarchy = TypesManager (this);
+          // members a continued binary makes visible are also reachable at run time: CoreCLR skips access checks into an
+          // assembly named by IgnoresAccessChecksTo, an attribute type the calling assembly defines (internal here)
+          mutable accessType = null;
+          foreach (path in ContinueFrom)
+          {
+            def store = Nemerle.Compiler.continuation.ContinuationStore.FromImage(IO.File.ReadAllBytes(path));
+            when (store != null && store.Types.Count > 0)
+            {
+              when (accessType == null)
+              {
+                accessType = CoreEnv.EnterIntoNamespace(["System", "Runtime", "CompilerServices"]).Define(<[ decl:
+                  [System.AttributeUsage(System.AttributeTargets.Assembly, AllowMultiple = true)]
+                  internal sealed class IgnoresAccessChecksToAttribute : System.Attribute
+                  {
+                    public this(assemblyName : string) { AssemblyName = assemblyName }
+                    public AssemblyName : string { get; }
+                  }
+                ]>);
+                accessType.Compile();
+              }
+              def name = System.Reflection.AssemblyName.GetAssemblyName(IO.Path.GetFullPath(path)).Name;
+              Hierarchy.AddAssemblyAttribute(CoreEnv, <[ System.Runtime.CompilerServices.IgnoresAccessChecksTo($(name : string)) ]>);
+            }
+          }
+          when (Options.AssemblyVersion != null)
+            Hierarchy.AddAssemblyAttribute(CoreEnv, <[ System.Reflection.AssemblyVersion($(Options.AssemblyVersion : string)) ]>);
+          // what this compiler compiles reads macro colors per thread (MacroColorizator.CurrentColor): its code may run on
+          // -parallel's workers (a compiler, or macros, made by an older one reads the compiling thread's, see ThreadSafe)
+          Hierarchy.AddAssemblyAttribute(CoreEnv, <[ System.Reflection.AssemblyMetadata("Nemerle.ThreadSafeColors", "1") ]>);
+
+          when (Options.AutoResolveSources) FileModuleRegistry.DiscoverSources();
+          when (Options.FileModules) FileModuleRegistry.IndexSources();
+          Message.MaybeBailout();
+#if OLD_GRAMMAR_DESIGN
+          when (Options.ParseGrammarSpaces)
+          {
+            def parsed = GrammarParsing.ParseSources(this, Options.Sources, Options.SourceRoot ?? Options.ProjectPath);
+            System.Console.Out.WriteLine(parsed.ToJson());
+            foreach (diagnostic in parsed.Diagnostics)
+              Message.Error(diagnostic.File + "@" + diagnostic.Offset.ToString() + ": " + diagnostic.Message);
+            Message.MaybeBailout();
+            return;
+          }
+#endif
+          def skipped = SharedModules();
+          def parseResults = Options.Sources.Filter(s => !skipped.Contains(s.FileIndex)).Map(Parser.Parse);
+          Incremental = if (Options.IncrementalDir == null) null else Nemerle.Compiler.incremental.Incremental(this, Options.IncrementalDir);
+          Incremental?.Fingerprint(Options.Sources, parseResults);
+          ShareContinuedTypes(parseResults.Map(r => r.TopDeclarations).:Flatten());
+          when (Options.FileModules)
+          {
+            FileModuleRegistry.ReportImportCycles();
+            FileModuleRegistry.CheckExportConflicts(parseResults.Map(r => r.TopDeclarations).:Flatten());
+          }
+
+          Message.MaybeBailout();    // we have detected multiple files already
+
+          ProgressBar (5);
+
+          // create N.C.TypeBuilders for all parsed types and add them to namespace hierarchy
+          Hierarchy.Scanning = true;
+          try
+          {
+            foreach (result in parseResults)
+              foreach (topDecl in result.TopDeclarations)
+                ScanningPipeline(topDecl);
+            // what `extend' adds to a type, after every file's own declarations
+            FileModuleRegistry.AddExtensions(ScanningPipeline);
+          }
+          finally Hierarchy.Scanning = false;
+          when (Options.FileModules) FileModuleRegistry.MakeAsyncFiles();
+
+          when (Options.DoNotLoadStdlib) InternalType.InitNemerleTypes ();
+
+          ProgressBar (8);
+
+          Hierarchy.Run ();
+        }
+        finally { OnTypeTreeBuildFinish(); }
+
+        when (Message.SeenError)
+          NameTree.CheckReferencedNamespaces ();
+
+        //Message.MaybeBailout();
+
+        Hierarchy.CreateAssembly ();
+
+        ProgressBar (10);
+
+        Hierarchy.EmitAuxDecls ();
+        Hierarchy.CompleteClrTypes();
+
+        when (Message.SeenError)
+          NameTree.CheckReferencedNamespaces ();
+
+        //Message.MaybeBailout();
+
+        NameTree.CheckReferencedNamespaces ();
+
+        Hierarchy.EmitDecls ();
+        when (Options.FileModules)
+        {
+          Nemerle.Compiler.file_module_registry.StateMacro.CheckReads(this);
+          Nemerle.Compiler.file_module_registry.StateMacro.FinishThreads(this);
+        }
+        Hierarchy.CompleteClrTypes();
+        Message.MaybeBailout();
+
+        NameTree.FinishMacroContextClass ();
+
+        Hierarchy.CheckForUnusedGlobalSymbols ();
+        Hierarchy.CheckFinalization ();
+
+        when (Options.XmlDocOutputFileName != null)
+        {
+          def docs = XmlDoc(DocComments, Options.XmlDocOutputFileName);
+
+          foreach (x in Hierarchy.TopTypeBuilders())
+            Nemerle.Compiler.UtilMacros.locate(x.Location, docs.DumpType(x));
+
+          docs.Save();
+        }
+
+        OnBeforeSaveAssembly();
+        
+        unless (Options.CompileToMemory)
+        {
+          Hierarchy.SaveAssembly ();
+          // (what the next compile needs, once this one stands)
+          when (Incremental != null && !Message.SeenError)
+            Incremental.Save(Options.OutputFileName, NameTree.macro_contexts.KeyValuePairs)
+        }
+        
+        ShowStatistics();
+
+        Message.MaybeBailout();
+
+        KillProgressBar ();
+        Stats.Run (this);
+      }
+      finally
+      {
+        CleanUp();
+
+        when (Options.PersistentLibraries)
+          Hierarchy.RemoveProgramTypes();
+      }
+    }
+    public Lookup (typeName : string) : TypeInfo
+    {
+      def res = LookupTypeInfo(typeName);
+      res
+    }
+
+    //[NemerleMacros.Memoize(Synchronized = true)]
+    public LookupTypeInfo (typeName : string) : TypeInfo
+    {
+      match (NameTree.LookupExactType(typeName))
+      {
+        | Some (ty) => ty
+        | None => Nemerle.Compiler.UtilMacros.ice($"internal type $typeName not found")
+      }
+    }
+
+    public Lookup (typeName : string, argsCount : int) : TypeInfo
+    {
+      def res = LookupTypeInfo(typeName, argsCount);
+      res
+    }
+
+    //[NemerleMacros.Memoize]
+    public LookupTypeInfo (typeName : string, argsCount : int) : TypeInfo
+    {
+      match (NameTree.LookupExactType(typeName, argsCount))
+      {
+        | Some (ty) => ty
+        | None => throw ArgumentException($"internal type $typeName with $argsCount type arguments not found")
+      }
+    }
+
+    //[NemerleMacros.Memoize]
+    public LookupSystemType (typeName : string) : System.Type
+    {
+      match (NameTree.LookupSystemType(typeName))
+      {
+        | Some (ty) => ty
+        | None => Nemerle.Compiler.UtilMacros.ice($"internal type $typeName not found")
+      }
+    }
+
+    /// Return true if 'method' is extension method.
+    protected internal virtual IsExtensionMethod (method : IMethod, tyVar2 : TypeVar) : bool
+    {
+      _= tyVar2;
+      _ = method;
+      throw System.NotImplementedException ();
+    }
+
+    /// Process completion.
+    protected internal virtual Complete (expression : PExpr, expected : TypeVar, typer : Typer, env : GlobalEnv) : TExpr
+    {
+      ignore (expression); ignore (expected); ignore (typer); ignore (env);
+      throw System.NotImplementedException ();
+    }
+
+    /// Process completion in patterns.
+    protected internal virtual CompletePattern (
+      expression         : PExpr,
+      matched_value_type : TypeVar,
+      patternTyper       : Typer.PatternTyper,
+      env                : GlobalEnv
+    )
+      : void
+    {
+      ignore (expression); ignore (matched_value_type); ignore (patternTyper); ignore (env);
+      throw System.NotImplementedException ();
+    }
+
+    static TypeKeywords : array[string * string] = array[
+        ("void", "System.Void"), ("array", "System.Array")
+      ];
+
+    /// Process completion in type reference.
+    protected internal virtual CompleteTypeRef (
+      expression     : PExpr,
+      curTypeBuilder : TypeBuilder,
+      env            : GlobalEnv
+    )
+      : void
+    {
+      ignore (curTypeBuilder); ignore (env);
+
+      match (expression)
+      {
+        | PExpr.ToComplete (name) with obj = null
+        | PExpr.Member(obj, Nemerle.Compiler.Parsetree.Splicable.HalfId (name)) =>
+          def obj   = obj;
+          def name  = name;
+          def elems = SCG.List();
+
+          def nss = this.CoreEnv.NameTree.NamespaceTree
+            :: name.GetEnv(this.CoreEnv).OpenNamespaces;
+          Completion.AddTypesAndNamespaces (elems, nss, obj, name, true, true);
+
+          foreach ((kwd, info) when Completion.MatchName(kwd, name.Id) in TypeKeywords)
+            elems.Add(Elem.Simple(kwd, info, 0));
+
+          when (curTypeBuilder != null)
+            foreach (tp when Completion.MatchName(tp.Name, name.Id) in curTypeBuilder.Typarms ?? [])
+              elems.Add(Elem.Simple(tp.Name, "Type parameter", 0));
+
+          throw CompletionResult(elems, name.Id, name.Location, obj != null) <- (Env = env);
+
+        | _ => ()
+      }
+    }
+
+    protected CleanUpTypes() : void
+    {
+      def resetChildren(children)
+      {
+        foreach (node in children.Values)
+        {
+          when (node.Children != null)
+            resetChildren(node.Children);
+
+          match (node.Value)
+          {
+            | Cached(typeInfo) => typeInfo.CleanUp();
+            | CachedAmbiguous(typeInfos) =>
+              foreach (ti in typeInfos)
+                ti.CleanUp();
+
+            | _                          => ()
+          }
+        }
+      }
+
+      when (NameTree.NamespaceTree.Children != null)
+        resetChildren(NameTree.NamespaceTree.Children);
+    }
+  }

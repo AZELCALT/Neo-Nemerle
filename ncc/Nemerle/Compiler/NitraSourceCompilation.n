@@ -1,0 +1,1144 @@
+using System.IO;
+using System;
+using SCG = System.Collections.Generic;
+using Nemerle.Collections;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Imperative;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.MacroClassGen;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.nitra_compilation;
+using Nemerle.Compiler.NitraDialectServices;
+using Nemerle.Compiler.nitra_inactive_syntax;
+using Nemerle.Compiler.NitraRecognition;
+using Nemerle.Compiler.NitraShared;
+using Nemerle.Compiler.NitraSourceBoundaries;
+using Nemerle.Compiler.NitraStructures;
+using Nemerle.Compiler.nitra_syntax;
+using Nemerle.Compiler.NitraSyntaxModel;
+using Nemerle.Compiler.Source;
+using Nemerle.Compiler.syntax_definition;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.Utility;
+
+/// Optional legacy callbacks; the default path uses native declared mappings.
+public sealed class NitraSourceConfiguration
+{
+  mutable configureDialects : object;
+  public ConfigureDialects : Action[NitraDialectRegistry]
+  { get { configureDialects :> Action[NitraDialectRegistry] } set { configureDialects=value; } }
+  public mutable Dialects : NitraDialectRegistry;
+  public CreateContext : Func[Typer,string,NitraCompilationContext];
+  public mutable ResolveStructure : Func[NitraStructuralChoice,int];
+  public InactiveConstructs : SCG.List[NitraInactiveConstruct] = SCG.List();
+  /// Optional: supplies the native semantic host for a set of grammar definitions (an editor caches hosts by grammar
+  /// text this way). Null: the host is loaded and initialized for every compilation (NitraSourceSession.CreateNativeHost).
+  public mutable ProvideHost : Func[ManagerClass,SCG.List[NitraDocument],INitraNativeSourceHost];
+  /// Optional, for embedding hosts: an assignable Nemerle expression (such as a static field) that receives the value
+  /// of each top-level space instead of discarding it. A program reads a space through scopes and dials; a host that
+  /// tests a grammar's mapping reads the value here.
+  public mutable SpaceValueTarget : string;
+  public this() { CreateContext=null; }
+  public this(createContext : Func[Typer,string,NitraCompilationContext])
+  {
+    when(createContext==null) throw ArgumentNullException("createContext"); CreateContext=createContext;
+  }
+  [Obsolete("grammar/space compilation is no longer experimental; use the constructor without the flag")]
+  public this(_experimental : bool) { this() }
+  [Obsolete("grammar/space compilation is no longer experimental; use the constructor without the flag")]
+  public this(createContext : Func[Typer,string,NitraCompilationContext], _experimental : bool) { this(createContext) }
+}
+// The native semantic compiler (Integrated.Nitra.Compiler.dll next to Nemerle.Compiler.dll) implements this bridge.
+// It is loaded only when a source contains a grammar or space block.
+public interface INitraNativeSourceHost
+{
+  Initialize(manager : ManagerClass, definitions : SCG.IEnumerable[NitraDocument]) : void;
+  Modules(owner : string) : array[string];
+  Prepare(modules : SCG.IEnumerable[string]) : NitraPreparedGrammar;
+  Expand(rule : string, selected : NitraStructure, typer : Typer, location : Location, context : NitraDialectContext) : PExpr;
+}
+/// A native host that maps a space before typing (so it may declare). Its own interface, so an older host still loads.
+public interface INitraEarlyHost
+{
+  /// The mapping, before typing, when the space's root mapping takes no context (it needs no typer); null otherwise.
+  ExpandEarly(rule : string, selected : NitraStructure, location : Location, context : NitraDialectContext) : PExpr;
+}
+/// A native host that keeps the bytes of the grammar image it compiled (for the continuation section).
+public interface INitraGrammarImageHost
+{
+  Image : array[byte] { get; }
+  /// Adds a grammar image stored in a continuation section; no compilation.
+  AddImage(manager : ManagerClass, image : array[byte]) : void;
+  /// Drops alternatives of a loaded grammar's rule, which a patch grammar replaces.
+  RemoveAlternatives(owner : string, rule : string, names : array[string]) : void;
+}
+internal sealed class NitraSourceZone
+{
+  public mutable Id : int;
+  public mutable File : int;
+  public mutable Start : int;
+  public mutable End : int;
+  public mutable Body : int;
+  public mutable Source : string;
+  public Names : SCG.List[string] = SCG.List();
+  public mutable Grammar : NitraPreparedGrammar;
+  public mutable Rule : string;
+  public mutable Owner : string;
+  public mutable FileOwner : string;
+  public mutable Alias : string;
+  public mutable Space : NitraDialectSpace;
+  /// A space of a continued binary: indexed for its dials and resolver, never placed in a source.
+  public mutable Continued : bool;
+  /// A continued space's stored path (its grammars are in Names).
+  public mutable Path : string;
+  public Scopes : SCG.List[string] = SCG.List();
+  public mutable Dialect : string;
+}
+internal sealed class NitraSourceSession
+{
+  manager : ManagerClass;
+  configuration : NitraSourceConfiguration;
+  definitions : SCG.Dictionary[string,NitraDocument] = SCG.Dictionary();
+  owners : SCG.Dictionary[string,int] = SCG.Dictionary();
+  files : SCG.Dictionary[int,string] = SCG.Dictionary();
+  zones : SCG.List[NitraSourceZone] = SCG.List();
+  markSources : SCG.Dictionary[string,NitraDocument*int*int] = SCG.Dictionary();
+  continuedNames : SCG.HashSet[string] = SCG.HashSet();
+  patchedNames : SCG.HashSet[string] = SCG.HashSet();
+  removals : SCG.List[string*string*array[string]] = SCG.List();
+  /// Per redefined stored grammar, what changed against its stored marks.
+  public ContinuationDiffs : SCG.Dictionary[string,Nemerle.Compiler.continuation.ContinuationDiff] = SCG.Dictionary();
+  mutable nativeHost : INitraNativeSourceHost;
+  // grammar name, file index, block start (keyword), block end
+  internal GrammarBlocks : SCG.List[string * int * int * int] = SCG.List();
+  // Editors index repeatedly with one manager: no expansion macros are registered then.
+  internal mutable IndexOnly : bool;
+  internal Zones : SCG.List[NitraSourceZone] { get { zones } }
+  internal Definitions : SCG.Dictionary[string,NitraDocument] { get { definitions } }
+  internal NativeHost : INitraNativeSourceHost { get { nativeHost } }
+  internal Configuration : NitraSourceConfiguration { get { configuration } }
+  internal Text(file : int) : string { if(files.ContainsKey(file)) files[file] else null }
+  public this(manager : ManagerClass)
+  { this.manager=manager; configuration=manager.Options.NitraSources; }
+  handlers : SCG.Dictionary[string,SCG.List[string]] = SCG.Dictionary();
+  importsOf : SCG.Dictionary[int,SCG.List[string]] = SCG.Dictionary();
+  imports(file : int) : SCG.List[string]
+  { unless(importsOf.ContainsKey(file)) importsOf[file]=SCG.List(); importsOf[file] }
+  /// The full name (`file.A`) of the scope that `path` names in `file`: the file's own scope, else one of the files
+  /// it imports (`using`), or `path` itself when it is a full name. With `create` (a binding is being added), a scope
+  /// nothing declares is reported as undeclared.
+  internal ScopeKey(file : int, path : string, create : bool) : string
+  {
+    def dialects=configuration.Dialects;
+    def local=FileOwner(file)+"."+path;
+    if(dialects.HasScope(local)) local
+    else if(path.Contains(".") && dialects.HasScope(path)) path
+    else
+    {
+      def found=SCG.List.[string]();
+      foreach(name in imports(file)) when(dialects.HasScope(name+"."+path) && !found.Contains(name+"."+path)) found.Add(name+"."+path);
+      if(found.Count==1) found[0]
+      else if(found.Count>1) throw ArgumentException("scope "+path+" is declared in "+String.Join(" and ",found.ToArray())+"; name one, as scope."+found[0]+".x")
+      // a scope is created by its declaration only: a binding on one nothing declares says to declare it
+      else if(create) throw ArgumentException("scope "+path+" is not declared: write `scope "+path+";' at the top level of this file (the declaration creates the scope), or `using' the file that declares it")
+      else throw ArgumentException("unknown shared scope: "+path+" (a scope is created by its declaration, `scope "+path+";', in this file or one it imports with `using')")
+    }
+  }
+  /// The grammars a handler `grammar (A, B)` brings together, or null when `name` is not a handler (a continued
+  /// binary's handler is known by its name, the sorted grammars joined by `__`).
+  HandlerMembers(name : string) : SCG.List[string]
+  {
+    if(handlers.ContainsKey(name)) handlers[name]
+    else if(name.Contains("__"))
+    {
+      def parts=SCG.List(name.Split(array["__"],StringSplitOptions.None));
+      if(parts.Count>1 && parts.TrueForAll(p => definitions.ContainsKey(p))) parts else null
+    }
+    else null
+  }
+  /// The grammar name of `grammar (A, B)`: the grammars, sorted, so the order does not matter.
+  internal static HandlerName(names : SCG.IEnumerable[string]) : string
+  {
+    def sorted=SCG.List(names); sorted.Sort(StringComparer.Ordinal);
+    String.Join("__",sorted.ToArray())
+  }
+  private IsBlockHeader(text : string, file : string, start : int, keyword : string, indented : bool) : bool
+  {
+    try
+    {
+      def reader=GReader(text,file,start,text.Length); reader.Need(keyword);
+      if(reader.Eat("("))
+      { _=reader.Name(); while(reader.Eat(",")) _=reader.Name(); reader.Need(")"); }
+      else unless(reader.Is("{") || (indented && reader.Is(":")) || reader.Is("[") || reader.Is("as")) _=reader.Name();
+      when(reader.Eat("as")) _=reader.Name();
+      when(reader.Eat("[")) { _=reader.Name(); while(reader.Eat(",")) _=reader.Name(); reader.Need("]"); }
+      reader.Is("{") || (indented && reader.Is(":"))
+    }
+    catch { | _ is ArgumentException => false }
+  }
+  // the scopes the sources declare, by (file, short name): their full names, for the declarations' macro
+  declaredScopes : SCG.Dictionary[int*string,string]=SCG.Dictionary();
+  /// The full name (`file.A') of the scope `name' declared in a file; null when it declares none of that name.
+  public DeclaredScope(file : int, name : string) : string
+  { mutable full; if(declaredScopes.TryGetValue((file,name),out full)) full else null }
+  private Blank(chars : array[char], start : int, end : int) : void
+  { for(mutable i=start;i<end;++i) unless(chars[i]=='\n' || chars[i]=='\r') chars[i]=' '; }
+  private Insert(chars : array[char], start : int, end : int, tokens : array[string]) : void
+  {
+    mutable p=start;
+    foreach(token in tokens)
+    {
+      mutable placed=false;
+      while(p+token.Length<=end && !placed)
+      {
+        mutable fits=true; for(mutable i=0;i<token.Length;++i) when(chars[p+i]=='\n' || chars[p+i]=='\r') fits=false;
+        if(fits) { token.CopyTo(0,chars,p,token.Length); p=p+token.Length; placed=true; } else ++p;
+      }
+      unless(placed) throw ArgumentException("space envelope is too short for internal expansion");
+    }
+  }
+  public Index() : void
+  {
+    configuration.InactiveConstructs.Clear();
+    configuration.Dialects=NitraDialectRegistry();
+    configuration.Dialects.PrepareSpace=(space,typer) => when(space.Resolver==null && !preparing.Contains(space.Zone)) _=Context(space,typer,space.Location);
+    foreach(source in manager.Options.Sources)
+    {
+      def text=source.GetText(); def chars=text.ToCharArray(); def file=Location.GetFileName(source.FileIndex);
+      def indented=manager.Options.IndentationSyntax || NitraSourceScan.HasIndentPragma(text);
+      def r=GReader(text,file,0,text.Length); mutable depth=0; mutable previous="";
+      while(!r.Is("<eof>"))
+      {
+        def t=r.Take();
+        if(!t.Quoted && previous!="." && t.Text=="grammar" && depth==0)
+        {
+          // `grammar (A, B) { ... }` is the handler of how grammars A and B work together (as Objective-C++ needs more
+          // than the syntax of each language): its rules apply in `space (A, B)`, whatever the order
+          def name=if(r.Eat("("))
+                   {
+                     def names=SCG.List.[string](); names.Add(r.Name()); while(r.Eat(",")) names.Add(r.Name()); r.Need(")");
+                     when(names.Count<2) r.Fail("grammar (...) names the two or more grammars it brings together");
+                     handlers[HandlerName(names)]=names; HandlerName(names)
+                   }
+                   else r.Name();
+          when(definitions.ContainsKey(name)) throw ArgumentException("duplicate source grammar: "+name);
+          def block=r.Block();
+          // the grammar as the native compiler reads it: `namespace Name {' in place of `grammar Name {', on the same
+          // line as in the file (the line breaks before it and between the name and `{' kept), so a position in it is
+          // the file's line and column
+          def breaks(from : int, to : int) : string { mutable n=0; for(mutable i=from;i<to;++i) when(text[i]=='\n') ++n; string('\n',n) }
+          def prefix=breaks(0,t.Start)+"namespace "+name+breaks(t.Start,block.Start)+" {";
+          def nativeSource=prefix+text.Substring(block.Start+1,block.End-block.Start-2)+"}";
+          def document=if(configuration.CreateContext!=null) NitraSyntax.ReadSourceGrammar(nativeSource,file)
+                       else
+                       {
+                         // Automatic hosting obtains modules and rules from
+                         // native semantics. Do not recognize definitions once
+                         // for inspection and again to construct their fields.
+                         def d=NitraDocument(); d.Source=nativeSource; d.File=file;
+                         _=NitraInactiveSyntax.Filter(nativeSource,file,d.InactiveConstructs); d
+                       };
+          unless(document.Success) throw ArgumentException(document.ToJson());
+          foreach(c in document.InactiveConstructs)
+          {
+            def record=NitraInactiveConstruct(); record.Kind=c.Kind; record.File=file; record.Text=c.Text;
+            record.Start=block.Start+1+c.Start-prefix.Length;
+            record.End=record.Start+c.End-c.Start; configuration.InactiveConstructs.Add(record);
+          }
+          // the continuation's mark trace needs every declaration's span, read textually (cheap) and
+          // moved from the wrapped grammar text to positions in the source file
+          when(manager.Options.ContinuationSection || !manager.ContinueFrom.IsEmpty)
+            markSources[name]=(Nemerle.Compiler.NitraDeclarations.NitraDeclarationReader(nativeSource,file).Read(),block.Start+1-prefix.Length,block.Start+1);
+          definitions.Add(name,document); owners.Add(name,source.FileIndex); GrammarBlocks.Add((name,source.FileIndex,t.Start,block.End)); Blank(chars,t.Start,block.End);
+        }
+        else if(!t.Quoted && previous!="." && t.Text=="space" && IsBlockHeader(text,file,t.Start,"space",indented))
+        {
+          // a space is a top-level declaration of the file: it talks to the program through scopes and dials, not as
+          // a value inside a function, type or expression. Inside braces it is never at the top level; at the top
+          // level, whether it is a statement of its own or part of an expression is decided on the parsed file
+          // (main_parser: its placeholder must be a top-level statement)
+          when(depth>0)
+          {
+            r.Pos=t.Start; r.Reset();
+            r.Fail("a space must be at the top level of the file, not inside a function or type; use scope bindings and dials to communicate with it");
+          }
+          def z=NitraSourceZone(); z.Id=zones.Count; z.File=source.FileIndex; z.Start=t.Start; z.Source=text;
+          if(r.Eat("(")) { z.Names.Add(r.Name()); while(r.Eat(",")) z.Names.Add(r.Name()); r.Need(")"); }
+          else unless(r.Is("{") || (indented && r.Is(":")) || r.Is("[") || r.Is("as")) z.Names.Add(r.Name());
+          when(r.Eat("as")) z.Alias=r.Name();
+          when(r.Eat("[")) { z.Scopes.Add(r.Name()); while(r.Eat(",")) z.Scopes.Add(r.Name()); r.Need("]"); }
+          z.FileOwner=FileOwner(source.FileIndex);
+          def colon=indented && r.Is(":");
+          def block=if(colon) r.IndentedBlock(t.Start) else r.SpaceBlock();
+          z.Body=block.Start+1; z.End=if(colon) block.End else block.End-1; zones.Add(z);
+          Blank(chars,t.Start,block.End); Insert(chars,t.Start,block.End,array["__g","(",z.Id.ToString(),")",";"]);
+        }
+        else if(!t.Quoted && previous!="." && t.Text=="scope" && depth==0 && !r.Is("."))
+        {
+          def name=r.Name(); def full=FileOwner(source.FileIndex)+"."+name; _=configuration.Dialects.RegisterScope(full);
+          def end=if(r.Eat(";")) r.Pos else { def block=r.Block(); when(block.End-block.Start>2 && !String.IsNullOrWhiteSpace(text.Substring(block.Start+1,block.End-block.Start-2))) r.Fail("scope declarations must be empty; use scope.name.registery to add bindings"); block.End };
+          // the declaration creates the scope, where it is written: `__s(A);' (never longer than `scope A;')
+          declaredScopes[(source.FileIndex,name)]=full;
+          Blank(chars,t.Start,end); Insert(chars,t.Start,end,array["__s","(",name,")",";"]);
+        }
+        else
+        {
+          // a file's `using`s: the scopes of the files it imports are reachable by their short names
+          when(!t.Quoted && previous!="." && t.Text=="using" && depth==0)
+          {
+            def probe=GReader(text,file,r.Peek().Start,text.Length);
+            try { def name=probe.Name(); when(probe.Is(";")) imports(source.FileIndex).Add(name); }
+            catch { | _ is ArgumentException => () }
+          }
+          unless(t.Quoted) { when(t.Text=="{") ++depth; when(t.Text=="}") --depth; }
+        }
+        previous=t.Text;
+      }
+      files.Add(source.FileIndex,string(chars));
+    }
+    // grammars stored in the continuation sections of the binaries this compilation continues from. A grammar the
+    // sources define themselves wins; its stored image is not used (E3 will diff the marks instead).
+    def continued=SCG.List.[array[byte]]();
+    def storedSpaces=SCG.List.[string*SCG.List[Nemerle.Compiler.continuation.ContinuationSpace]]();
+    when(configuration.CreateContext==null)
+      foreach(path in manager.ContinueFrom)
+      {
+        mutable store=Nemerle.Compiler.continuation.ContinuationStore.FromImage(System.IO.File.ReadAllBytes(path));
+        // shared scopes come first: they are plain bindings, valid whatever compiler wrote them
+        when(store!=null) storedSpaces.Add((path,store.Spaces));
+        when(store!=null)
+          foreach(scope in store.Scopes)
+          {
+            def shared=configuration.Dialects.RegisterScope(scope.Name);
+            foreach(binding when !shared.Contains(binding.Name) in scope.Bindings)
+            {
+              // the layout only: the values are in the storage when the program runs
+              // a typed slot keeps its type; an untyped one may still get one from a space here
+              def clr=if(binding.Clr!="object") binding.Clr else null;
+              def bound=shared.Register(binding.Name,NitraDialectType(binding.Type,clr),Location.Default);
+              bound.SlotType=clr;
+              bound.Continued=true;
+            }
+          }
+        // a grammar image is bound to the compiler and Nitra build that made it: another build's images are not used
+        def version=(typeof(ManagerClass).Assembly.GetName().Version :> System.Version).ToString();
+        when(store!=null && store.GrammarImage!=null && store.CompilerVersion!=version)
+        {
+          when(Environment.GetEnvironmentVariable("NEMERLE_CONTINUATION_DIFF")=="1")
+            Console.Error.WriteLine("continuation skipped "+path+": grammar image of compiler "+store.CompilerVersion+", this is "+version);
+          store=null;
+        }
+        // a stored grammar the source redefines is diffed against the stored marks (the compile still falls back
+        // to compiling the grammar in full)
+        when(store!=null)
+          foreach(stored when definitions.ContainsKey(stored.Name) && markSources.ContainsKey(stored.Name) in store.Grammars)
+          {
+            def (marks,delta,bodyStart)=markSources[stored.Name];
+            def current=Nemerle.Compiler.continuation.ContinuationGrammar(); current.Name=stored.Name;
+            current.Marks.AddRange(Nemerle.Compiler.continuation.ContinuationStore.Marks(marks,delta,bodyStart));
+            def diff=Nemerle.Compiler.continuation.ContinuationStore.Diff(stored,current);
+            ContinuationDiffs[stored.Name]=diff;
+            def trace=Environment.GetEnvironmentVariable("NEMERLE_CONTINUATION_DIFF")=="1";
+            when(trace) Console.Error.WriteLine("continuation diff "+stored.Name+": "+diff.ToString());
+            // when only alternatives of extensible rules changed, compile a patch grammar of just those over the
+            // stored image instead of the whole grammar
+            if(diff.IsClean)
+            {
+              // nothing that matters changed: the stored image serves the grammar as it is
+              _=definitions.Remove(stored.Name);
+              when(trace) Console.Error.WriteLine("continuation reuse "+stored.Name+": unchanged, stored image used");
+            }
+            else match(PatchGrammar(stored,current,diff))
+            {
+              | Some((patch,drop)) when store.GrammarImage!=null =>
+                def document=NitraDocument(); document.Source=patch; document.File=definitions[stored.Name].File;
+                definitions[stored.Name]=document; _=patchedNames.Add(stored.Name); removals.AddRange(drop);
+                when(trace) Console.Error.WriteLine("continuation patch "+stored.Name+": "+drop.Count.ToString()+" stale alternative(s) dropped, patch compiled alone");
+              | _ => when(trace) Console.Error.WriteLine("continuation fallback "+stored.Name+": full grammar compile");
+            }
+          }
+        when(store!=null && store.GrammarImage!=null && !store.Grammars.Exists(g => definitions.ContainsKey(g.Name) && !patchedNames.Contains(g.Name)))
+        {
+          continued.Add(store.GrammarImage);
+          foreach(g when !patchedNames.Contains(g.Name) in store.Grammars)
+          {
+            def placeholder=NitraDocument(); placeholder.File=g.Owner; placeholder.Source="";
+            continuedNames.Add(g.Name); definitions.Add(g.Name,placeholder);
+          }
+        }
+      }
+    // the continued binaries' spaces come with their scopes: each is indexed as a space of its file there (never
+    // placed in this source), so dials reach it and its mapping can register its resolver again. A space whose
+    // grammar is not available here (another compiler build's image) is left out.
+    // a file this compilation compiles is that file itself, newer than the continued build: its old spaces are not
+    // loaded (dial paths are unique, since the file is the namespace)
+    def compiled=SCG.HashSet.[string](); foreach(source in manager.Options.Sources) _=compiled.Add(FileOwner(source.FileIndex));
+    foreach((path,spaces) in storedSpaces)
+      foreach(stored when !compiled.Contains(stored.File) && stored.Names.TrueForAll(n => definitions.ContainsKey(n)) in spaces)
+      {
+        def z=NitraSourceZone(); z.Id=zones.Count; z.Continued=true; z.File=Location.GetFileIndex(path);
+        z.Source=stored.Body; z.Start=0; z.Body=0; z.End=stored.Body.Length; z.FileOwner=stored.File; z.Alias=stored.Alias;
+        z.Names.AddRange(stored.Names); z.Path=stored.Path;
+        z.Scopes.AddRange(stored.Scopes); zones.Add(z);
+      }
+    def sourceDefinitions=SCG.List.[NitraDocument]();
+    foreach(pair when !continuedNames.Contains(pair.Key) in definitions) sourceDefinitions.Add(pair.Value);
+    when(configuration.CreateContext==null && (definitions.Count>0 || zones.Count>0))
+    {
+      def inputs=sourceDefinitions;
+      // continued images are loaded first, so that source grammars compile against (and may extend) those copies
+      nativeHost=if(configuration.ProvideHost!=null) configuration.ProvideHost.Invoke(manager,inputs)
+                 else if(continued.Count>0) CreateEmptyNativeHost()
+                 else CreateNativeHost(manager,inputs);
+      foreach(image in continued)
+        match(nativeHost) { | host is INitraGrammarImageHost => host.AddImage(manager,image) | _ => throw ArgumentException("the native host cannot load continuation grammar images") }
+      foreach((owner,rule,names) in removals)
+        match(nativeHost) { | host is INitraGrammarImageHost => host.RemoveAlternatives(owner,rule,names) | _ => () }
+      when(configuration.ProvideHost==null && continued.Count>0 && inputs.Count>0) nativeHost.Initialize(manager,inputs);
+      // the compiled grammar image and the marks of every declaration go into the continuation section
+      when(manager.Options.ContinuationSection && !IndexOnly && patchedNames.Count==0) // a patched compile does not store its grammar yet
+        match(nativeHost)
+        {
+          | host is INitraGrammarImageHost when host.Image!=null =>
+            manager.Continuation.GrammarImage=host.Image;
+            foreach(pair when !continuedNames.Contains(pair.Key) in definitions)
+            {
+              def g=Nemerle.Compiler.continuation.ContinuationGrammar();
+              g.Name=pair.Key; g.Owner=if(owners.ContainsKey(pair.Key) && files.ContainsKey(owners[pair.Key])) Location.GetFileName(owners[pair.Key]) else "";
+              when(markSources.ContainsKey(pair.Key))
+              {
+                def (marks,delta,bodyStart)=markSources[pair.Key];
+                g.Marks.AddRange(Nemerle.Compiler.continuation.ContinuationStore.Marks(marks,delta,bodyStart));
+              }
+              manager.Continuation.Grammars.Add(g);
+            }
+          | _ => ()
+        }
+    }
+    // an error about a space is reported where the space stands
+    mutable current : NitraSourceZone=null;
+    try
+    {
+    foreach(z in zones)
+    {
+      current=z;
+      def documents=SCG.List(NitraSyntax.BaselineDefinitions()); foreach(d in definitions.Values) documents.Add(d);
+      def modulesOf(name : string) : SCG.List[string]
+      {
+        unless(definitions.ContainsKey(name)) throw ArgumentException("unknown source grammar: "+name);
+        def modules=SCG.List.[string]();
+        if(nativeHost!=null) modules.AddRange(nativeHost.Modules(name)) else foreach(m in definitions[name].Modules) modules.Add(m.Name);
+        modules
+      }
+      // the space's grammars, in sorted order: those it names, or for the plain space those of its file
+      mutable selected=SCG.List.[string]();
+      if(z.Names.Count==0) foreach(pair in owners) when(pair.Value==z.File && HandlerMembers(pair.Key)==null) selected.Add(pair.Key);
+      else selected.AddRange(z.Names);
+      selected.Sort(StringComparer.Ordinal);
+      // the layers: the grammars, then the joint set (every handler `grammar (A, B)` whose grammars are all here, as
+      // extensions under that condition), then the exclusive grammar (the handler of exactly this set)
+      def layers(grammars : SCG.List[string]) : SCG.List[string]*string
+      {
+        def names=SCG.List(grammars);
+        def exclusive=if(grammars.Count>1 && definitions.ContainsKey(HandlerName(grammars))) HandlerName(grammars) else null;
+        def joint=SCG.List.[string]();
+        foreach(name in definitions.Keys)
+          match(HandlerMembers(name))
+          {
+            | null => ()
+            | members => when(name!=exclusive && members.TrueForAll(m => grammars.Contains(m))) joint.Add(name)
+          }
+        joint.Sort(StringComparer.Ordinal); names.AddRange(joint); when(exclusive!=null) names.Add(exclusive);
+        (names,exclusive)
+      }
+      // where the space starts: the exclusive grammar's start rule, else the first grammar in sorted order with one
+      def startOf(grammar : NitraPreparedGrammar, grammars : SCG.List[string], exclusive : string) : SCG.List[string]
+      {
+        def startsIn(name : string) : SCG.List[string]
+        {
+          def found=SCG.List.[string]();
+          foreach(rule in grammar.StartRules) foreach(mod in modulesOf(name))
+            when(rule.StartsWith(mod+".",StringComparison.Ordinal) && !found.Contains(rule)) found.Add(rule);
+          found
+        }
+        mutable result=if(exclusive!=null) startsIn(exclusive) else SCG.List();
+        foreach(name in grammars) when(result.Count==0) result=startsIn(name);
+        result
+      }
+      def prepare(grammars : SCG.List[string]) : SCG.List[string]*NitraPreparedGrammar*SCG.List[string]
+      {
+        def (names,exclusive)=layers(grammars);
+        def modules=SCG.List.[string](); foreach(name in names) modules.AddRange(modulesOf(name));
+        def grammar=if(nativeHost!=null) nativeHost.Prepare(modules) else NitraSyntax.Prepare(documents,modules);
+        (names,grammar,startOf(grammar,grammars,exclusive))
+      }
+      mutable prepared=if(selected.Count==0) (SCG.List(),null,SCG.List()) else prepare(selected);
+      // a plain space looks across grammars: when its file's grammars give it no start rule, it uses every grammar
+      // it can see (other files, continued binaries)
+      when(z.Names.Count==0)
+      {
+        def (_,_,found)=prepared;
+        when(found.Count==0)
+        {
+          def all=SCG.List.[string](); foreach(name when HandlerMembers(name)==null in definitions.Keys) all.Add(name);
+          all.Sort(StringComparer.Ordinal);
+          when(all.Count>selected.Count) { selected=all; prepared=prepare(all); }
+        }
+      }
+      when(selected.Count==0) throw ArgumentException("space has no selected source grammars");
+      def (modules,grammar,starts)=prepared;
+      z.Grammar=grammar;
+      z.Owner=String.Join(",",selected.ToArray()); z.Dialect=selected[0];
+      // a space's path: the file's plain space is `file`, `space G` is `file.G`, the mixing `space (A, B)` is
+      // `file.(A,B)` in any order; each exists once per file, and `as Name` adds `file.Name` (dial:.path::member)
+      def owner=if(z.Path!=null) z.Path
+                else if(z.Names.Count==0) z.FileOwner
+                else if(z.Names.Count==1) z.FileOwner+"."+z.Names[0]
+                else NitraDialectRegistry.Canonical(z.FileOwner+".("+String.Join(",",z.Names.ToArray())+")");
+      z.Space=NitraDialectSpace(z.Dialect,owner,if(z.Continued) Location(z.File,1,1) else At(z.File,z.Start),z.Scopes.ToArray(),z.Id);
+      z.Space.Names=selected.ToArray(); z.Space.File=z.FileOwner; z.Space.Alias=z.Alias; z.Space.Continued=z.Continued;
+      z.Space.Body=z.Source.Substring(z.Body,z.End-z.Body);
+      configuration.Dialects.AddSpace(z.Space);
+      when(z.Alias!=null) configuration.Dialects.AddPath(z.FileOwner+"."+z.Alias,z.Space);
+      _=modules;
+      unless(starts.Count==1)
+        throw ArgumentException(if(starts.Count==0) "the space's grammars have no start rule"
+                                else "a grammar of the space has several start rules: "+String.Join(", ",starts.ToArray()));
+      z.Rule=starts[0];
+    }
+    }
+    catch
+    {
+      | e is ArgumentException when !(e is NitraSourceException) && current!=null && !current.Continued =>
+        throw NitraSourceException(Location.GetFileName(current.File),current.Source,current.Start,e.Message)
+    }
+    when(configuration.ConfigureDialects!=null) configuration.ConfigureDialects.Invoke(configuration.Dialects);
+    foreach(source in manager.Options.Sources) files[source.FileIndex]=RewriteBoundaries(files[source.FileIndex],source.FileIndex);
+    // a space's `[A]` names scopes as its file sees them: their full names are known once every scope is
+    foreach(z when !z.Continued && z.Space!=null in zones)
+      try { z.Space.Scopes=z.Scopes.ConvertAll(name => ScopeKey(z.File,name,false)).ToArray(); }
+      catch { | e is ArgumentException when !(e is NitraSourceException) => throw NitraSourceException(Location.GetFileName(z.File),z.Source,z.Start,e.Message) }
+    unless(IndexOnly)
+    {
+      manager.MacrosRegistry.RegisterMacro(NitraSpaceMacro(this));
+      manager.MacrosRegistry.RegisterMacro(NitraScopeMacro(this));
+      manager.MacrosRegistry.RegisterMacro(NitraBoundaryMacro(this));
+      // a grammar's mappings run in the compiler: what a referenced library needs (its support library) is found
+      // beside it, as when it is used anywhere else
+      foreach(reference in manager.ReferencedAssemblies)
+        when(reference.Assembly!=null && !String.IsNullOrEmpty(reference.Assembly.Location))
+          lock(besideReferences) _=besideReferences.Add(Path.GetDirectoryName(reference.Assembly.Location));
+      unless(resolvingBeside) { resolvingBeside=true; AppDomain.CurrentDomain.AssemblyResolve+=ResolveBeside; }
+      // a space that declares is mapped before the members are added, so what it declares is there for every file
+      when(nativeHost is INitraEarlyHost) manager.ExecBeforeAddMembers(fun() { foreach(z when !z.Continued && z.Space!=null in zones) _=MapEarly(z) });
+    }
+  }
+
+  // the folders of the libraries the compilations referenced (a library's dependency is looked for there)
+  static besideReferences : SCG.HashSet[string] = SCG.HashSet(StringComparer.Ordinal);
+  static mutable resolvingBeside : bool;
+  static ResolveBeside(_ : object, args : ResolveEventArgs) : System.Reflection.Assembly
+  {
+    def name=System.Reflection.AssemblyName(args.Name).Name;
+    mutable found=null;
+    lock(besideReferences)
+      foreach(folder in besideReferences)
+        when(found==null && File.Exists(Path.Combine(folder,name+".dll")))
+          found=System.Reflection.Assembly.LoadFrom(Path.Combine(folder,name+".dll"));
+    found
+  }
+
+  // ---- spaces mapped before typing (they may declare; SpaceFiles) ----
+  // a space's statements, once mapped early (its `__g' is typed as them); the spaces being mapped; what each exported
+  early : SCG.Dictionary[int,PExpr] = SCG.Dictionary();
+  mappingNow : SCG.HashSet[int] = SCG.HashSet();
+  exported : SCG.Dictionary[int,SCG.Dictionary[string,object]] = SCG.Dictionary();
+  private BodyLocation(z : NitraSourceZone) : Location
+  {
+    mutable line=1; mutable column=1;
+    for(mutable i=0;i<z.Body;++i) if(z.Source[i]=='\n') { ++line; column=1; } else ++column;
+    Location(z.File,line,column)
+  }
+  /// Maps `z' before typing, unless its mapping needs a typer: its declarations become its file module's members,
+  /// its statements wait for its `__g'. True when it is mapped (or being mapped).
+  private MapEarly(z : NitraSourceZone) : bool
+  {
+    if(early.ContainsKey(z.Id) || mappingNow.Contains(z.Id)) true
+    else
+    {
+      def location=BodyLocation(z);
+      def selected=NitraSyntax.StructureCompact(z.Grammar,z.Rule,z.Source.Substring(z.Body,z.End-z.Body),configuration.ResolveStructure);
+      if(!selected.Success) false // (reported when its `__g' is typed)
+      else
+      {
+        _=mappingNow.Add(z.Id);
+        def exports=SCG.Dictionary.[string,object](StringComparer.Ordinal); exported[z.Id]=exports;
+        def context=NitraDialectContext(configuration.Dialects,z.Space,null,location);
+        def (previous,importOf,exportTo,moduleOf)=(NitraDialectContext.Active,SpaceFiles.ImportOf,SpaceFiles.ExportTo,SpaceFiles.ModuleOf);
+        mutable result=null;
+        try
+        {
+          NitraDialectContext.Active=context;
+          SpaceFiles.ImportOf=name => Import(z,name); SpaceFiles.ExportTo=exports; SpaceFiles.ModuleOf=z.FileOwner;
+          result=(nativeHost :> INitraEarlyHost).ExpandEarly(z.Rule,selected.Root,location,context);
+        }
+        finally
+        {
+          NitraDialectContext.Active=previous;
+          SpaceFiles.ImportOf=importOf; SpaceFiles.ExportTo=exportTo; SpaceFiles.ModuleOf=moduleOf;
+          _=mappingNow.Remove(z.Id);
+        }
+        if(result==null) { _=exported.Remove(z.Id); false }
+        else
+        {
+          // `<[ decl: ... ]>' members, wherever the result's blocks hold them, are the file module's
+          mutable members=[];
+          def statements(e : PExpr) : PExpr
+          {
+            def declares(x : PExpr) : bool
+            { | PExpr.Quoted(SyntaxElement.ClassMember) => true | PExpr.Sequence(items) => items.Exists(declares) | _ => false }
+            match(e)
+            {
+              | PExpr.Quoted(SyntaxElement.ClassMember(m)) => members::=m; <[ () ]>
+              | PExpr.Sequence(items) when items.Exists(declares) => PExpr.Sequence(e.Location,items.Map(statements))
+              | _ => e
+            }
+          }
+          def code=statements(result);
+          unless(members.IsEmpty)
+            match(manager.CoreEnv.LookupType(z.FileOwner.Split('.').:NToList()))
+            {
+              | Some(tb is Nemerle.Compiler.type_builder.TypeBuilder) =>
+                // (the types it declares are built once all its members are there, as a macro builds its types)
+                def types=SCG.List();
+                foreach(m in members.Rev())
+                  match(m)
+                  {
+                    | ClassMember.TypeDeclaration(td) as declared when !(td is TopDeclaration.Delegate) =>
+                      // a type the mapping names outside a macro has no environment: the file's, as if written there
+                      match(td.name) { | Splicable.Name(n) when n.context==null => td.name=Splicable.Name(Name(n.Id,n.color,tb.GlobalEnv)) | _ => () }
+                      types.Add(tb.DefineNestedType(declared))
+                    | _ => tb.Define(m)
+                  }
+                foreach(nested in types) nested.Compile()
+              | _ => Message.Error(location,"a space that declares must be in a file module ("+z.FileOwner+" is none)")
+            }
+          early[z.Id]=code; true
+        }
+      }
+    }
+  }
+  /// What `SpaceFiles.Import(name)' gives the space `from': the file module `name' names from its file, and what that
+  /// module's space exported (mapped first, when it is not yet; partly, when it is being mapped)
+  private Import(from : NitraSourceZone, name : string) : SpaceImport
+  {
+    def answer=SpaceImport();
+    def path=try { manager.FileModuleRegistry.ResolveUsing(name.Split('.').:NToList(),Location(from.File,1,1)) } catch { | _ => name.Split('.').:NToList() };
+    def full=String.Join(".",path.ToArray());
+    mutable target=null;
+    // (the module's case need not be the name's: a Pascal unit's name is any case)
+    foreach(z when !z.Continued && z.Space!=null && String.Equals(z.FileOwner,full,StringComparison.OrdinalIgnoreCase) in zones)
+      when(target==null || z.Dialect==from.Dialect && target.Dialect!=from.Dialect || z.FileOwner==full && target.FileOwner!=full) target=z;
+    when(target!=null)
+    {
+      answer.Module=target.FileOwner; answer.HasSpace=target.Dialect==from.Dialect;
+      answer.InProgress=mappingNow.Contains(target.Id);
+      _=MapEarly(target);
+      mutable exports; when(exported.TryGetValue(target.Id,out exports)) foreach(pair in exports) answer.Exports[pair.Key]=pair.Value;
+    }
+    when(target==null && manager.CoreEnv.LookupType(path).IsSome) answer.Module=full;
+    answer
+  }
+  /// A patch grammar holding only the changed and added alternatives of a stored grammar, as
+  /// `extend syntax` blocks over the stored modules, and the stale stored alternatives to drop. None when the change is
+  /// anything else (a rule, a module, usings, a precedence group): then the grammar compiles in full.
+  static PatchGrammar(stored : Nemerle.Compiler.continuation.ContinuationGrammar, current : Nemerle.Compiler.continuation.ContinuationGrammar,
+                      diff : Nemerle.Compiler.continuation.ContinuationDiff) : option[string*SCG.List[string*string*array[string]]]
+  {
+    def marks(g : Nemerle.Compiler.continuation.ContinuationGrammar) { g.Marks }
+    // the alternative a mark belongs to, with its rule and module, when the rule is extensible and has no precedence groups
+    def place(g : Nemerle.Compiler.continuation.ContinuationGrammar, index : int) : option[int*int*int]
+    {
+      mutable i=index;
+      while(i>=0 && marks(g)[i].Kind!="alternative") i=marks(g)[i].Parent;
+      if(i<0) None()
+      else
+      {
+        def rule=marks(g)[i].Parent;
+        def moduleAt=if(rule<0) -1 else marks(g)[rule].Parent;
+        def precedences=marks(g).Exists(m => m.Kind=="precedence" && m.Parent==rule);
+        if(rule<0 || moduleAt<0 || marks(g)[rule].Kind!="syntax" || marks(g)[moduleAt].Kind!="module" || marks(g)[moduleAt].Parent>=0 || precedences) None()
+        else Some((i,rule,moduleAt))
+      }
+    }
+    if(diff.IsClean) None()
+    else
+    {
+      mutable ok=true;
+      def alternatives=SCG.List.[int*int*int]();   // in current: (alternative, rule, module)
+      def drop=SCG.Dictionary.[string,SCG.List[string]]();
+      def dropAt(g : Nemerle.Compiler.continuation.ContinuationGrammar, a : int, r : int, m : int) : void
+      {
+        def key=g.Name+"."+marks(g)[m].Name+"\n"+marks(g)[r].Name;
+        unless(drop.ContainsKey(key)) drop[key]=SCG.List();
+        unless(drop[key].Contains(marks(g)[a].Name)) drop[key].Add(marks(g)[a].Name);
+      }
+      def dirty=SCG.List(diff.Changed); dirty.AddRange(diff.Added);
+      foreach(mark in dirty)
+        match(place(current,current.Marks.IndexOf(mark)))
+        {
+          | Some((a,r,m)) => unless(alternatives.Exists((x,_,_) => x==a)) alternatives.Add((a,r,m));
+          | None => ok=false
+        }
+      foreach(mark in diff.Removed)
+        match(place(stored,stored.Marks.IndexOf(mark))) { | Some((a,r,m)) => dropAt(stored,a,r,m) | None => ok=false }
+      // a changed alternative replaces the stored one of the same name
+      foreach((a,r,m) in alternatives)
+        when(stored.Marks.Exists(s => s.Kind=="alternative" && s.Name==current.Marks[a].Name)) dropAt(current,a,r,m);
+      if(!ok || alternatives.Count==0 && drop.Count==0) None()
+      else
+      {
+        def text(i : int) { current.Marks[i].Declaration.Text }
+        def b=Text.StringBuilder("namespace "+current.Name+"\n{\n");
+        foreach(i in [0 .. current.Marks.Count-1]) when(current.Marks[i].Parent<0 && current.Marks[i].Kind=="using") _=b.Append(text(i)).Append("\n");
+        def modules=SCG.List.[int]();
+        foreach((_,_,m) in alternatives) unless(modules.Contains(m)) modules.Add(m);
+        foreach(m in modules)
+        {
+          def moduleName=current.Marks[m].Name;
+          _=b.Append("syntax module "+moduleName+"__Patch\n{\n");
+          foreach(i in [0 .. current.Marks.Count-1]) when(current.Marks[i].Parent==m && current.Marks[i].Kind=="using") _=b.Append(text(i)).Append("\n");
+          _=b.Append("using "+current.Name+"."+moduleName+";\n");
+          def rules=SCG.List.[int]();
+          foreach((_,r,mm) in alternatives) when(mm==m && !rules.Contains(r)) rules.Add(r);
+          foreach(r in rules)
+          {
+            _=b.Append("extend syntax "+current.Marks[r].Name+"\n{\n");
+            foreach((a,rr,_) in alternatives) when(rr==r) _=b.Append(text(a)).Append("\n");
+            _=b.Append("}\n");
+          }
+          _=b.Append("}\n");
+        }
+        _=b.Append("}\n");
+        def result=SCG.List();
+        foreach(pair in drop) { def parts=pair.Key.Split('\n'); result.Add((parts[0],parts[1],pair.Value.ToArray())); }
+        Some((b.ToString(),result))
+      }
+    }
+  }
+  /// The native host without compiled definitions (only continuation images are added to it).
+  static CreateEmptyNativeHost() : INitraNativeSourceHost
+  {
+    def directory=System.IO.Path.GetDirectoryName(typeof(ManagerClass).Assembly.Location);
+    def assembly=System.Reflection.Assembly.LoadFrom(System.IO.Path.Combine(directory,"Integrated.Nitra.Compiler.dll"));
+    Activator.CreateInstance(assembly.GetType("Nitra.Compiler+NativeSourceHost",true)) :> INitraNativeSourceHost
+  }
+  /// Loads the native semantic compiler next to Nemerle.Compiler.dll and compiles the grammar definitions with it.
+  public static CreateNativeHost(manager : ManagerClass, definitions : SCG.List[NitraDocument]) : INitraNativeSourceHost
+  {
+    def directory=System.IO.Path.GetDirectoryName(typeof(ManagerClass).Assembly.Location);
+    def hostPath=System.IO.Path.Combine(directory,"Integrated.Nitra.Compiler.dll");
+    unless(System.IO.File.Exists(hostPath))
+      throw ArgumentException("grammar and space blocks need the Nitra runtime (Integrated.Nitra.Compiler.dll and its Integrated.* dependencies) next to Nemerle.Compiler.dll in "+directory);
+    def assembly=System.Reflection.Assembly.LoadFrom(hostPath);
+    def type=assembly.GetType("Nitra.Compiler+NativeSourceHost",true); // nested in the file module Nitra.Compiler
+    def host=Activator.CreateInstance(type) :> INitraNativeSourceHost;
+    host.Initialize(manager,definitions); host
+  }
+  public Rewrite(source : ISource) : string
+  { unless(files.ContainsKey(source.FileIndex)) throw ArgumentException("source was not indexed in native grammar compilation"); files[source.FileIndex] }
+  public SpaceLocation(id : int) : Location
+  { if(id>=0 && id<zones.Count) At(zones[id].File,zones[id].Start) else Location.Default }
+  public Expand(typer : Typer, id : int) : PExpr
+  {
+    when(id<0 || id>=zones.Count) throw ArgumentException("invalid internal space identity");
+    def z=zones[id];
+    mutable line=1; mutable column=1;
+    for(mutable i=0;i<z.Body;++i) if(z.Source[i]=='\n') { ++line; column=1; } else ++column;
+    def location=Location(z.File,line,column);
+    mutable mapped; when(early.TryGetValue(id,out mapped)) return Statement(typer,mapped,location);
+    when(nativeHost!=null)
+    {
+      def selected=NitraSyntax.StructureCompact(z.Grammar,z.Rule,z.Source.Substring(z.Body,z.End-z.Body),configuration.ResolveStructure);
+      unless(selected.Success)
+      {
+        // where the recognizer got to, as the file's line and column (the message's offset is into the body)
+        def at=if(selected.Recognition!=null) At(z.File,z.Body+selected.Recognition.Furthest) else location;
+        foreach(message in selected.Diagnostics) ReportOnce(id,at,OffsetFree.Replace(message,""));
+        return <[ () ]>; // (reported: see Statement)
+      }
+      def context=NitraDialectContext(configuration.Dialects,z.Space,typer,location);
+      foreach(name in z.Space.Scopes) _=context.Scope(name);
+      def previous=NitraDialectContext.Active;
+      // a space stands as a top-level statement: its own value is discarded
+      try { NitraDialectContext.Active=context; return Statement(typer,nativeHost.Expand(z.Rule,selected.Root,typer,location,context),location); }
+      finally { NitraDialectContext.Active=previous; }
+    }
+    def context=configuration.CreateContext.Invoke(typer,z.Owner);
+    when(context==null || context.Typer : object != typer : object) throw ArgumentException("source context must use the current typer");
+    context.Location=location;
+    def compiled=NitraCompilation.Compile(z.Grammar,z.Rule,z.Source.Substring(z.Body,z.End-z.Body),context,configuration.ResolveStructure);
+    unless(compiled.Success) { foreach(message in compiled.Diagnostics) ReportOnce(id,context.Location,message); return <[ () ]>; }
+    Statement(typer,compiled.Expression,context.Location)
+  }
+  // (a body is typed again when the typer restarts it, and its space expanded again: each error is said once)
+  reported : SCG.HashSet[int*string] = SCG.HashSet();
+  static OffsetFree : System.Text.RegularExpressions.Regex = System.Text.RegularExpressions.Regex(@" at offset \d+$");
+  private ReportOnce(zone : int, at : Location, message : string) : void
+  { when(reported.Add((zone,at.ToString()+message))) Message.Error(at,message); }
+  private Statement(typer : Typer, value : PExpr, location : Location) : PExpr
+  {
+    // (a space whose error was reported stands as nothing: typing its error again would add a bare "parse error")
+    if(value is PExpr.Error) <[ () ]>
+    else if(String.IsNullOrEmpty(configuration.SpaceValueTarget)) <[ _ = $value ]>
+    else { def target=Nemerle.Compiler.main_parser.MainParser.ParseExpr(typer.Env,configuration.SpaceValueTarget,location,false); <[ $target = $value ]> }
+  }
+
+  // ---- merged from parsing/NitraSourceBoundaries.n ----
+  boundaries : SCG.List[NitraBoundary] = SCG.List();
+  preparing : SCG.HashSet[int] = SCG.HashSet();
+  private At(file : int, offset : int) : Location
+  {
+    mutable text=""; foreach(source in manager.Options.Sources) when(source.FileIndex==file) text=source.GetText();
+    mutable line=1; mutable column=1;
+    for(mutable i=0;i<offset;++i) if(text[i]=='\n') { ++line; column=1; } else ++column;
+    Location(file,line,column)
+  }
+  private FileOwner(file : int) : string
+  {
+    def path=Path.GetFullPath(Location.GetFileName(file));
+    if(manager.Options.FileModules && manager.Options.FileNameNamespaces) Path.GetFileNameWithoutExtension(path)
+    else if(manager.Options.FileModules)
+    {
+      def root=manager.FileModuleRegistry.Root;
+      def prefix=root.TrimEnd(array[Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar])+Path.DirectorySeparatorChar;
+      unless(path.StartsWith(prefix,StringComparison.Ordinal)) throw ArgumentException("dialect source is outside the source root: "+path);
+      def relative=path.Substring(prefix.Length);
+      (Path.ChangeExtension(relative,null) :> string).Replace(Path.DirectorySeparatorChar,'.').Replace(Path.AltDirectorySeparatorChar,'.')
+    }
+    else Path.GetFileNameWithoutExtension(path)
+  }
+  private EndOfValue(text : string, file : string, start : int) : int
+  {
+    def r=GReader(text,file,start,text.Length); mutable depth=0;
+    while(!r.Is("<eof>"))
+    {
+      def t=r.Peek();
+      when(!t.Quoted && depth==0 && (t.Text==";" || t.Text=="," || t.Text=="}" || t.Text==")" || t.Text=="]")) return t.Start;
+      _=r.Take(); unless(t.Quoted)
+      { when(t.Text=="(" || t.Text=="[" || t.Text=="{") ++depth; when(t.Text==")" || t.Text=="]" || t.Text=="}") --depth; }
+    }
+    text.Length
+  }
+  private RewriteBoundaries(text : string, file : int) : string
+  {
+    def edits=SCG.List.[NitraBoundaryEdit]();
+    // scans [from, to) of the text; the splices `$(...)` of a `$"..."` string are scanned too
+    def scan(from : int, to : int) : void
+    {
+    def r=GReader(text,Location.GetFileName(file),from,to);
+    mutable previous="";
+    while(!r.Is("<eof>"))
+    {
+      def t=r.Take();
+      when(t.Quoted && t.Start>0 && text[t.Start-1]=='$')
+      {
+        mutable i=t.Start+1;
+        while(i<t.End-1)
+        {
+          if(text[i]=='$' && text[i+1]=='(')
+          {
+            mutable depth=0; mutable j=i+1; mutable close = -1;
+            while(j<t.End-1 && close<0) { when(text[j]=='(') ++depth; when(text[j]==')') { --depth; when(depth==0) close=j; } ++j; }
+            if(close>0) { scan(i+2,close); i=close+1; } else i=t.End;
+          }
+          else ++i;
+        }
+      }
+      when(!t.Quoted && previous!="." && t.Text.Length>0 && (char.IsLetter(t.Text[0]) || t.Text[0]=='_'))
+      {
+        mutable boundary : NitraBoundary=null;
+        if(t.Text=="scope" && r.Eat("."))
+        {
+          // scope.A.x, or scope.file.A.x with the full name of a scope; what follows the slot is the value's own
+          def chain=SCG.List.[GLexeme](); chain.Add(r.Take());
+          mutable more=true;
+          while(more && r.Is("."))
+          {
+            def dot=r.Peek().Start; _=r.Take();
+            if(r.Peek().Text.Length>0 && (char.IsLetter(r.Peek().Text[0]) || r.Peek().Text[0]=='_')) chain.Add(r.Take())
+            else { r.Pos=dot; r.Reset(); more=false; }
+          }
+          mutable split=1;
+          for(mutable k=2;k<chain.Count;++k)
+          {
+            def names=SCG.List.[string](); for(mutable i=0;i<k;++i) names.Add(chain[i].Text);
+            when(configuration.Dialects.HasScope(String.Join(".",names.ToArray()))) split=k;
+          }
+          when(chain.Count<2) r.Fail("expected scope.A.name");
+          def path=SCG.List.[string](); for(mutable i=0;i<split;++i) path.Add(chain[i].Text);
+          def member=chain[split]; r.Pos=member.End; r.Reset();
+          def scope=GLexeme(); scope.Text=String.Join(".",path.ToArray());
+          boundary=NitraBoundary(); boundary.Owner=scope.Text; boundary.Member=member.Text; boundary.File=file;
+          boundary.Kind=if(member.Text=="registery") "register" else "scope";
+          // `scope.A.x = e` writes the slot (`==` is a comparison)
+          when(r.Is("=") && { def at=r.Peek().Start; at+1>=text.Length || text[at+1]!='=' }) { _=r.Take(); boundary.Kind="set"; }
+          // a slot registered with literal arguments joins the scope's layout now, so every use of it in the
+          // compilation sees its type, whatever order the code is typed in
+          when(boundary.Kind=="register")
+          {
+            def literal() : option[string*string]
+            {
+              // from the next token (the reader may have looked past it already)
+              def probe=GReader(text,r.File,r.Peek().Start,text.Length);
+              try
+              {
+                if(!probe.Eat("(")) None()
+                else
+                {
+                  def name=probe.Take();
+                  if(!(name.Quoted && probe.Eat(",") && probe.Take().Text=="type" && probe.Eat("("))) None()
+                  else { def type=probe.Take(); if(type.Quoted && probe.Eat(")") && probe.Is(")")) Some((name.Value,type.Value)) else None() }
+                }
+              }
+              catch { | _ is ArgumentException => None() }
+            }
+            match(literal())
+            {
+              | Some((name,type)) =>
+                try { _=configuration.Dialects.Scope(ScopeKey(file,scope.Text,true)).Register(name,NitraDialectType(type),At(file,t.Start)); }
+                catch { | e is ArgumentException when !(e is NitraSourceException) => throw NitraSourceException(r.File,text,t.Start,e.Message) }
+                boundary.Registered=true;
+              | None => ()
+            }
+          }
+        }
+        else
+        {
+          // only `dial:.path::member` is a dial: dial:.file (the plain space), dial:.file.G, dial:.file.(A, B)
+          def probe=GReader(text,r.File,t.Start,text.Length);
+          when(t.Text=="dial" && { _=probe.Take(); probe.Eat(":") } && probe.Eat("."))
+          {
+            boundary=NitraBoundary(); boundary.Kind="dialect"; boundary.Dialect="dial";
+            mutable owner=probe.Take().Text;
+            while(probe.Eat("."))
+              if(probe.Eat("("))
+              {
+                def names=SCG.List.[string](); names.Add(probe.Name()); while(probe.Eat(",")) names.Add(probe.Name()); probe.Need(")");
+                owner=NitraDialectRegistry.Canonical(owner+".("+String.Join(",",names.ToArray())+")");
+              }
+              else owner=owner+"."+probe.Take().Text;
+            boundary.Owner=owner; probe.Need(":"); probe.Need(":"); boundary.Member=probe.Take().Text;
+            r.Pos=probe.Pos; r.Reset();
+          }
+        }
+        when(boundary!=null)
+        {
+          boundary.Location=At(file,t.Start); def id=boundaries.Count; boundaries.Add(boundary);
+          if(boundary.Kind=="set")
+          {
+            def end=EndOfValue(text,r.File,r.Pos);
+            // the closing `)` is inserted after the value: the prefix keeps one character free for it, so later
+            // positions (diagnostics, editor tokens) stay where they are in the source
+            def prefix=NitraBoundaryEdit(t.Start,r.Pos,"__b("+id.ToString()+","); prefix.Reserve=1; edits.Add(prefix);
+            edits.Add(NitraBoundaryEdit(end,end,")"));
+          }
+          else
+          {
+            boundary.IsCall=r.Eat("(");
+            def end=if(boundary.IsCall) r.Pos else r.Peek().Start;
+            def prefix=if(boundary.IsCall) "__b("+id.ToString()+(if(r.Is(")")) "" else ",") else "__b("+id.ToString()+")";
+            edits.Add(NitraBoundaryEdit(t.Start,end,prefix));
+          }
+        }
+      }
+      previous=t.Text;
+    }
+    }
+    scan(0,text.Length);
+    // Keep every original newline, including multiline qualified prefixes.
+    edits.Sort((a,b) => b.Start.CompareTo(a.Start)); mutable result=text;
+    foreach(edit in edits)
+    {
+      def original=text.Substring(edit.Start,edit.End-edit.Start);
+      mutable replacement=edit.Text;
+      foreach(c in original) when(c=='\n' || c=='\r') replacement=replacement+c.ToString();
+      when(replacement.Length<original.Length-edit.Reserve) replacement=replacement+string(' ',original.Length-edit.Reserve-replacement.Length);
+      result=result.Substring(0,edit.Start)+replacement+result.Substring(edit.End);
+    }
+    result
+  }
+  private Context(space : NitraDialectSpace, typer : Typer, location : Location) : NitraDialectContext
+  {
+    when(space.Resolver==null)
+    {
+      unless(preparing.Add(space.Zone)) throw ArgumentException("recursive dialect resolver initialization: dial:."+space.Owner);
+      try { _=Expand(typer,space.Zone); } finally { _=preparing.Remove(space.Zone); }
+    }
+    NitraDialectContext(configuration.Dialects,space,typer,location)
+  }
+  private ResolveBoundary(boundary : NitraBoundary, typer : Typer, args : array[PExpr]) : NitraDialectResolution
+  {
+    def space=configuration.Dialects.Space(boundary.Owner);
+    def context=Context(space,typer,boundary.Location); def previous=NitraDialectContext.Active;
+    try { NitraDialectContext.Active=context; context.Resolve(boundary.Member,args,boundary.IsCall) }
+    finally { NitraDialectContext.Active=previous; }
+  }
+  public BoundaryLocation(id : int) : Location
+  { if(id>=0 && id<boundaries.Count) boundaries[id].Location else Location.Default }
+  public Boundary(typer : Typer, id : int, args : list[PExpr]) : PExpr
+  {
+    when(id<0 || id>=boundaries.Count) throw ArgumentException("invalid internal boundary identity");
+    def b=boundaries[id];
+    if(b.Kind=="dialect")
+    {
+      def space=configuration.Dialects.Space(b.Owner); def context=Context(space,typer,b.Location);
+      def previous=NitraDialectContext.Active;
+      try
+      {
+        NitraDialectContext.Active=context;
+        def request=NitraDialectRequest(context,b.Member,args.ToArray(),b.IsCall);
+        def answer=context.Resolve(b.Member,request.Arguments,b.IsCall);
+        when(answer.Lower==null) throw ArgumentException("dialect member has no lowering: "+b.Member);
+        def output=answer.Lower.Invoke(request); when(output==null) throw ArgumentException("dialect lowering returned no expression: "+b.Member); output
+      }
+      finally { NitraDialectContext.Active=previous; }
+    }
+    else if(b.Kind=="register")
+    {
+      match(args)
+      {
+        | [PExpr.Literal(Literal.String(name)), PExpr.Call(PExpr.Ref(typeName), [PExpr.Literal(Literal.String(type))])] when(typeName.ToString()=="type") =>
+          def scope=configuration.Dialects.Scope(ScopeKey(b.File,b.Owner,true));
+          unless(b.Registered) { _=scope.Register(name,NitraDialectType(type),b.Location); b.Registered=true; }
+          scope.RegisterCode(name,typer)
+        | [PExpr.Literal(Literal.String(name)), PExpr.Call(PExpr.Ref(macroName), [PExpr.Literal(Literal.Integer(value,false,_))])] when(macroName.ToString()=="__b" && value<int.MaxValue :> ulong) =>
+          def reference=boundaries[value :> int];
+          unless(reference.Kind=="dialect" && !reference.IsCall) throw ArgumentException("scope registration requires a dialect member reference");
+          def resolved=ResolveBoundary(reference,typer,array[]);
+          def scope=configuration.Dialects.Scope(ScopeKey(b.File,b.Owner,true));
+          unless(b.Registered)
+          {
+            _=scope.Register(name,NitraDialectReference(reference.Dialect,reference.Owner,reference.Member,resolved),b.Location);
+            b.Registered=true;
+          }
+          // the slot also holds the member's value in the storage, for code that reaches the scope from elsewhere
+          // (a plugin); calls here still resolve through the dial
+          def member(isCall : bool, args : list[PExpr]) : PExpr
+          {
+            def call=NitraBoundary(); call.Kind="dialect"; call.Dialect=reference.Dialect; call.Owner=reference.Owner;
+            call.Member=reference.Member; call.IsCall=isCall; call.Location=b.Location;
+            def slot=boundaries.Count; boundaries.Add(call); Boundary(typer,slot,args)
+          }
+          if(scope.SlotType(name,typer)!="object") scope.Write(name,member(false,[]),typer)
+          else
+          {
+            // several forms: each becomes a delegate of its signature, and the slot's Content calls the one that fits
+            def typeOf(text : string) : PExpr { Nemerle.Compiler.main_parser.MainParser.ParseExpr(manager.CoreEnv,text,b.Location,false) }
+            mutable forms=[];
+            foreach(types in scope.ReferenceForms(scope.Get(name).Reference,typer))
+            {
+              def result=typeOf(types[types.Count-1]);
+              mutable parameters=[]; mutable arguments=[]; mutable delegateTypes=[result];
+              for(mutable i=types.Count-2;i>=0;--i)
+              {
+                def argument=Util.tmpname("argument"); def type=typeOf(types[i]);
+                parameters = <[ parameter: $(argument : dyn) : $type ]> :: parameters;
+                arguments = <[ $(argument : dyn) ]> :: arguments; delegateTypes=type :: delegateTypes;
+              }
+              def body=member(true,arguments);
+              forms = <[ (System.Func.[..$delegateTypes](fun (..$parameters) : $result { $body }) : System.Delegate) ]> :: forms;
+            }
+            <[ $(scope.RegisterCode(name,typer)); Nemerle.Scopes.Scope.Access($(scope.Name : string)).Set($(name : string), Nemerle.Scopes.Content(array[..$(forms.Rev())] : array[System.Delegate])) ]>
+          }
+        | _ => throw ArgumentException("expected scope.A.registery(\"name\", type(\"type\")) or a dialect member reference");
+      }
+    }
+    else if(b.Kind=="set")
+    {
+      match(args)
+      { | [value] =>
+          def scope=configuration.Dialects.Scope(ScopeKey(b.File,b.Owner,false));
+          when(scope.Get(b.Member).Reference!=null) throw ArgumentException("scope."+b.Owner+"."+b.Member+" is a dial reference, not a storage slot");
+          scope.Write(b.Member,value,typer)
+        | _ => throw ArgumentException("scope assignment requires one value"); }
+    }
+    else
+    {
+      def scope=configuration.Dialects.Scope(ScopeKey(b.File,b.Owner,false));
+      def binding=scope.Get(b.Member);
+      match(if(binding.Reference!=null) binding.Reference : object else scope.Read(b.Member,typer))
+      {
+        | reference is NitraDialectReference =>
+          def call=NitraBoundary(); call.Kind="dialect"; call.Dialect=reference.Dialect; call.Owner=reference.Owner;
+          call.Member=reference.Name; call.IsCall=b.IsCall; call.Location=b.Location;
+          def slot=boundaries.Count; boundaries.Add(call); Boundary(typer,slot,args)
+        | expression is PExpr when b.IsCall && scope.SlotType(b.Member,typer)=="object" => <[ $expression.Call(..$args) ]>
+        | expression is PExpr => if(b.IsCall) PExpr.Call(expression,args) else expression
+        | _ => throw ArgumentException("scope binding cannot be read: scope."+b.Owner+"."+b.Member);
+      }
+    }
+  }
+}
+/// `__s(A)', what `scope A;' becomes: the creation of the file's scope A where the declaration is written.
+internal sealed class NitraScopeMacro : IMacro
+{
+  session : NitraSourceSession;
+  public this(session : NitraSourceSession) { this.session=session; }
+  public GetName() : string { "__s" }
+  public GetNamespace() : string { "Nemerle.Core" }
+  public IsInherited : bool { get { false } }
+  public IsTailRecursionTransparent : bool { get { false } }
+  public Keywords : list[string] { get { [] } }
+  public Usage : MacroUsageAttribute { get { null } }
+  public Location : Location { get { Location.Default } }
+  public SyntaxExtension() : GrammarElement * (list[SyntaxElement] -> list[SyntaxElement]) { (null,null) }
+  public CallTransform(args : list[PExpr]) : list[SyntaxElement] { args.Map(e => SyntaxElement.Expression(e) : SyntaxElement) }
+  public Run(_ctx : Typer, args : list[SyntaxElement]) : PExpr
+  {
+    match(args)
+    {
+      | [SyntaxElement.Expression(PExpr.Ref(name) as at)] =>
+        match(session.DeclaredScope(at.Location.FileIndex,name.Id))
+        {
+          | null => Message.Error(at.Location,"invalid internal scope declaration"); PExpr.Error(at.Location)
+          | full => <[ _ = Nemerle.Scopes.Scope.Declare($(full : string)) ]>
+        }
+      | _ => Message.Error("invalid internal scope declaration"); PExpr.Error()
+    }
+  }
+}
+internal sealed class NitraSpaceMacro : IMacro
+{
+  session : NitraSourceSession;
+  public this(session : NitraSourceSession) { this.session=session; }
+  public GetName() : string { "__g" }
+  public GetNamespace() : string { "Nemerle.Core" }
+  public IsInherited : bool { get { false } }
+  public IsTailRecursionTransparent : bool { get { false } }
+  public Keywords : list[string] { get { [] } }
+  public Usage : MacroUsageAttribute { get { null } }
+  public Location : Location { get { Location.Default } }
+  public SyntaxExtension() : GrammarElement * (list[SyntaxElement] -> list[SyntaxElement]) { (null,null) }
+  public CallTransform(args : list[PExpr]) : list[SyntaxElement] { args.Map(e => SyntaxElement.Expression(e) : SyntaxElement) }
+  public Run(ctx : Typer, args : list[SyntaxElement]) : PExpr
+  {
+    mutable location=Location.Default;
+    try
+    {
+      match(args)
+      {
+        | [SyntaxElement.Expression(PExpr.Literal(Literal.Integer(value,false,_)))] when(value<=int.MaxValue :> ulong) =>
+          location=session.SpaceLocation(value :> int); session.Expand(ctx,value :> int)
+        | _ => throw ArgumentException("invalid internal native space invocation");
+      }
+    }
+    catch
+    {
+      | exception =>
+        mutable error=exception;
+        while(error is System.Reflection.TargetInvocationException && error.InnerException!=null) error=error.InnerException;
+        Message.Error(location,error.Message); PExpr.Error(location)
+    }
+  }
+}

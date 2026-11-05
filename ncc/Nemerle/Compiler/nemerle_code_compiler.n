@@ -1,0 +1,278 @@
+//
+// NemerleCodeCompiler.n
+//
+// Author:
+//  Atsushi Enomoto <atsushi@ximian.com>
+//  Kamil Skalski <nazgul@nemerle.org>
+//
+// Original: CSharpCodeCompiler.cs
+// Original Authors:
+//  Sean Kasun (seank@users.sf.net)
+//  Gonzalo Paniagua Javier (gonzalo@ximian.com)
+//
+// Copyright (c) Novell, Inc. (http://www.novell.com)
+//
+
+using System;
+using System.CodeDom;
+using System.CodeDom.Compiler;
+using System.Configuration;
+using System.IO;
+using System.Text;
+using System.Reflection;
+using System.Collections;
+using System.Collections.Specialized;
+using System.Diagnostics;
+using SCG = System.Collections.Generic;
+using Nemerle.Assertions;
+using Nemerle.Collections;
+using Nemerle.Utility;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.compilation_options;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.nemerle_code_generator;
+using Nemerle.Compiler.Source;
+using Nemerle.Compiler.Utility;
+
+public class NemerleCodeCompiler : NemerleCodeGenerator, ICodeCompiler
+{
+  public this ()  {  }
+
+  // CompilerOptions is a command line, not a whitespace-delimited list. In particular Windows reference paths
+  // commonly contain "Program Files". Preserve backslashes and strip only the surrounding quote delimiters.
+  static SplitOptions(text : string) : list[string]
+  {
+    def result = SCG.List.[string]();
+    def token = StringBuilder();
+    mutable quote = '\0';
+    mutable started = false;
+    foreach (c in text)
+      if (quote != '\0')
+      {
+        if (c == quote) quote = '\0' else _ = token.Append(c);
+      }
+      else if (c == '"' || c == '\'') { quote = c; started = true; }
+      else if (Char.IsWhiteSpace(c))
+      {
+        when (started) { result.Add(token.ToString()); token.Length = 0; started = false; }
+      }
+      else { _ = token.Append(c); started = true; }
+    when (quote != '\0') throw ArgumentException("Unterminated quote", "CompilerOptions");
+    when (started) result.Add(token.ToString());
+    result.:NToList()
+  }
+
+  public CompileAssemblyFromDom (options : CompilerParameters,
+                                 e : CodeCompileUnit) : CompilerResults
+  {
+    CompileAssemblyFromDomBatch (options, array [e]);
+  }
+  
+  public CompileAssemblyFromDomBatch (options : CompilerParameters,
+                                      ea : array [CodeCompileUnit]) : CompilerResults
+  {
+    def options = if (options == null) CompilerParameters () else options;
+    def assemblies = options.ReferencedAssemblies;
+    // A source file is its namespace: the namespaces of all units are merged by name and each is written to
+    // <root>/<Ns path>.n (types outside a namespace go to Global.n); assembly attributes get files of their own.
+    def root = NewSourceRoot (options);
+    def fileNames = SCG.List ();
+    def namespaces = SCG.Dictionary.[string, CodeNamespace] ();
+    def order = SCG.List ();
+    def generate (relative, write : TextWriter -> void) {
+      def path = Path.Combine (root, relative);
+      _ = Directory.CreateDirectory (Path.GetDirectoryName (path));
+      using (s = StreamWriter (path, false, Encoding.UTF8))
+        write (s);
+      options.TempFiles.AddFile (path, options.TempFiles.KeepFiles);
+      fileNames.Add (path);
+    }
+    mutable i = 0;
+    foreach (e : CodeCompileUnit in ea) {
+      when (e.ReferencedAssemblies != null) {
+        foreach (str in e.ReferencedAssemblies) {
+          when (!assemblies.Contains (str))
+            ignore (assemblies.Add (str));
+        }
+      }
+      when (e.AssemblyCustomAttributes.Count > 0) {
+        def attributes = CodeCompileUnit ();
+        attributes.AssemblyCustomAttributes.AddRange (e.AssemblyCustomAttributes);
+        generate ("AssemblyAttributes" + i.ToString () + ".n",
+                  s => (this : ICodeGenerator).GenerateCodeFromCompileUnit (attributes, s, CodeGeneratorOptions ()));
+      }
+      foreach (ns : CodeNamespace in e.Namespaces) {
+        def name = if (string.IsNullOrEmpty (ns.Name)) "Global" else ns.Name;
+        unless (namespaces.ContainsKey (name)) {
+          namespaces [name] = CodeNamespace (name);
+          order.Add (name);
+        }
+        def merged = namespaces [name];
+        foreach (import : CodeNamespaceImport in ns.Imports)
+          merged.Imports.Add (import);
+        merged.Types.AddRange (ns.Types);
+      }
+      ++i;
+    }
+    foreach (name in order)
+      generate (name.Replace ('.', Path.DirectorySeparatorChar) + ".n",
+                s => (this : ICodeGenerator).GenerateCodeFromNamespace (namespaces [name], s, CodeGeneratorOptions ()));
+    CompileAssemblyFromFileBatch (options, fileNames.ToArray (), root);
+  }
+
+  public CompileAssemblyFromFile (options : CompilerParameters,
+                                  fileName : string) : CompilerResults
+  {
+    CompileAssemblyFromFileBatch (options, array [fileName]);
+  }
+
+  /// The files are file modules: their namespaces are their paths under the source root (the current directory,
+  /// or -source-root in CompilerOptions).
+  public CompileAssemblyFromFileBatch (options : CompilerParameters,
+                                       fileNames : array [string]) : CompilerResults
+  {
+    CompileAssemblyFromFileBatch (options, fileNames, null);
+  }
+
+  [Requires (options != null && fileNames != null)]
+  CompileAssemblyFromFileBatch (options : CompilerParameters,
+                                fileNames : array [string], sourceRoot : string) : CompilerResults
+  {
+    def results = CompilerResults (options.TempFiles);
+    mutable succeeded = false;
+    mutable failed = false;
+    
+    def err_event (is_warning, loc : Location, msg) {
+      def loc = if (loc == Location.Default) LocationStack.Top() else loc;
+      def error = CompilerError ();
+      error.FileName = loc.File;
+      error.Line = loc.Line;
+      error.Column = loc.Column;
+      error.IsWarning = is_warning;
+      error.ErrorText = msg;
+      ignore (results.Errors.Add (error));
+    }
+
+    def cOptions = CompilationOptions ();
+    cOptions.SourceRoot = sourceRoot;
+    def man = ManagerClass (cOptions);
+
+    man.ErrorOccured += fun (loc : Location, msg) {
+      err_event (false, loc, msg);
+      failed = true;
+    }
+    man.WarningOccured += fun (loc : Location, msg) {
+      err_event (true, loc, msg);
+    }
+
+    def sources = SCG.List();
+    def opts = cOptions.GetCommonOptions () + [
+        Getopt.CliOption.NonOption (name = "",
+                help = "Specify file to compile",
+                handler = fun (s) { sources.Add(FileSource(s, cOptions.Warnings)) })
+        ];
+
+    unless (options.CompilerOptions == null)
+        Getopt.Parse (Message.Error, opts,
+            SplitOptions(options.CompilerOptions));
+
+    def fullOutput = System.IO.StringWriter ();
+    man.InitOutput (fullOutput);
+    cOptions.ProgressBar = false;
+    cOptions.IgnoreConfusion = true;
+    cOptions.ReferencedLibraries = [];
+    cOptions.TargetIsLibrary = !options.GenerateExecutable;
+    cOptions.EmitDebug = cOptions.EmitDebug || options.IncludeDebugInformation;
+
+    when (options.OutputAssembly == null)
+      options.OutputAssembly = GetTempFileNameWithExtension (options.TempFiles, "dll");
+    cOptions.OutputFileName = options.OutputAssembly;
+
+    when (null != options.ReferencedAssemblies)
+      foreach (import in options.ReferencedAssemblies)
+        cOptions.ReferencedLibraries ::= import;
+
+    if (fileNames.Length < 1)
+      Message.Error ("need at least one file to compile");
+    else
+    {
+      foreach(fileName in fileNames)
+        sources.Add(FileSource(fileName, cOptions.Warnings));
+      cOptions.Sources = sources.:ToNList();
+      def compilerThreadProc()
+      {
+        try
+        {
+          man.Run();
+          succeeded = !failed;
+        }
+        catch
+        {
+          | _e is System.IO.FileNotFoundException => Message.Error (_e.Message)
+          | _e is Recovery => succeeded = false;
+  //        | _e : System.ArgumentException =>  Message.Error (_e.Message);
+          | _e is MatchFailureException =>   Message.Error (_e.Message);
+          | _e is ICE =>  Message.Error (_e.Message);
+          | _e is AssertionException =>  Message.Error (_e.Message);
+          | _e is AssemblyFindException =>  Message.Error (_e.Message);
+          | _e is System.Exception =>  Message.Error (_e.Message);
+        }
+      };
+      
+      def stack_kilos = 20 * 1024 * if (System.IntPtr.Size == 8) 2 else 1;
+      def thread = System.Threading.Thread (compilerThreadProc, stack_kilos * 1024);
+      thread.Name = "Main compiler thread";
+      thread.Start ();
+      thread.Join ();              
+    }
+
+    if (succeeded)
+    {
+      results.NativeCompilerReturnValue = 0;
+      results.PathToAssembly = options.OutputAssembly;
+    }
+    else {
+      results.NativeCompilerReturnValue = 1;
+      results.CompiledAssembly = null;
+    }
+
+    results;
+  }
+
+  public CompileAssemblyFromSource (options : CompilerParameters,
+                                    source : string) : CompilerResults
+  {
+    CompileAssemblyFromSourceBatch (options, array [source]);
+  }
+
+  public CompileAssemblyFromSourceBatch (options : CompilerParameters,
+                                         sources : array [string]) : CompilerResults
+  {
+    // Each text is a file module Source<i> under a fresh source root.
+    def root = NewSourceRoot (options);
+    def fileNames = array (sources.Length);
+    mutable i = 0;
+    foreach (source in sources) {
+      fileNames [i] = Path.Combine (root, "Source" + i.ToString () + ".n");
+      File.WriteAllText (fileNames [i], source, UTF8Encoding (false));
+      options.TempFiles.AddFile (fileNames [i], options.TempFiles.KeepFiles);
+      ++i;
+    }
+    CompileAssemblyFromFileBatch (options, fileNames, root);
+  }
+
+  static NewSourceRoot (options : CompilerParameters) : string
+  {
+    def temp = options.TempFiles.TempDir;
+    def root = Path.Combine (if (string.IsNullOrEmpty (temp)) Path.GetTempPath () else temp,
+                             "nemerle-codedom-" + Guid.NewGuid ().ToString ("N"));
+    _ = Directory.CreateDirectory (root);
+    root
+  }
+
+  static GetTempFileNameWithExtension (temp_files : TempFileCollection,
+                                       extension : string) : string
+  {
+    temp_files.AddExtension (extension);
+  }
+}

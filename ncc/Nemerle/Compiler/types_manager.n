@@ -1,0 +1,1597 @@
+/*
+ * Copyright (c) 2003-2008 The University of Wroclaw.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *    3. The name of the University may not be used to endorse or promote
+ *       products derived from this software without specific prior
+ *       written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE UNIVERSITY ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN
+ * NO EVENT SHALL THE UNIVERSITY BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+ * TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Collections;
+using Nemerle.Utility;
+using System.Reflection;
+using System.IO;
+using System.Diagnostics.SymbolStore;
+using System.Diagnostics;
+using System.Security;
+using SRE = System.Reflection.Emit;
+using Nemerle.CompilerMacros;
+using Nemerle.Assertions;
+using SY = System;
+using PT = Nemerle.Compiler.Parsetree;
+using SR = System.Reflection;
+using SRI = System.Runtime.InteropServices;
+using SS = System.Security;
+using SSP = System.Security.Permissions;
+using Nemerle.Imperative;
+using System;
+using System.IO.File;
+using System.IO.Path;
+using SCG = System.Collections.Generic;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.macro_registry;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.namespace_tree;
+using Nemerle.Compiler.pretty_print;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_var_env;
+using Nemerle.Compiler.Utility;
+
+  /* ---------------------------------------------------------------------- */
+  /* -- GLOBAL PROCESSING OF ALL TYPEBUILDERS------------------------------ */
+  /* ---------------------------------------------------------------------- */
+  [ManagerAccess]
+  public class TypesManager : System.IDisposable
+  {
+    public mutable infos : list [TypeBuilder] = [];
+    mutable assembly_attributes : SCG.List [GlobalEnv * Nemerle.Compiler.Parsetree.PExpr] = SCG.List();
+    internal mutable run_phase : int;
+
+    // used to create fake source code for macro generated expressions
+    mutable _codeWriter : LocatingTextWriter;
+    //mutable generatedSourceLocation : Location;
+    
+    attribute_macros_queue : Nemerle.Collections.Heap [AttributeMacroExpansion] = Nemerle.Collections.Heap (100);
+
+    public Init() : void
+    {
+      RemoveProgramTypes();
+      infos = [];
+      assembly_attributes.Clear();
+      run_phase = 0;
+      _codeWriter = null;
+    }
+
+    [Record (Exclude = [AddedNr])]
+    internal protected class AttributeMacroExpansion : System.IComparable [AttributeMacroExpansion] 
+    {
+      public Target : MacroTargets;
+      public Phase : MacroPhase;
+      public Expression : Nemerle.Compiler.Parsetree.PExpr;
+      InitialParms : list [Nemerle.Compiler.Parsetree.SyntaxElement];
+      TBuilder : TypeBuilder;
+      CurrentMethod : MethodBuilder;
+      internal mutable AddedNr : int;
+    
+      /// we need the earlier expanded macros to get the highest values, as heap is returning max values first
+      public CompareTo (other : AttributeMacroExpansion) : int 
+      {
+        // larger phase values should be expanded later
+        if (Phase != other.Phase) (other.Phase :> int) - (Phase :> int)
+        else if (Target != other.Target) (other.Target :> int) - (Target :> int)
+        else other.AddedNr - AddedNr;
+      }
+
+      protected virtual GEnv : GlobalEnv {
+        get { TBuilder.GlobalEnv }
+      }
+
+      protected virtual TEnv : TypeVarEnv {
+        get { TBuilder.Tenv; }
+      }
+      
+      public override ToString () : string
+      {
+        def tb = if (TBuilder != null) TBuilder.ToString () else "";
+         $"$tb: $Expression - ($AddedNr) - $Target $Phase";
+      }
+      
+      public Expand () : bool
+      {
+        match (MacroRegistry.lookup_macro (GEnv, Expression, Suffix (Target, Phase))) {
+          | None => false
+          | Some ((name, imacro, exprs)) =>
+            def parms = InitialParms + exprs;
+
+            def tenv = if (CurrentMethod == null) TEnv else CurrentMethod.Header.tenv;
+            def env = name.GetEnv (GEnv);
+            
+            try {
+              GEnv.Manager.MacroColors.PushNewColor (name.color, env);
+              def res = Nemerle.Compiler.UtilMacros.locate (Expression.Location,
+                                     imacro.Run (GEnv.Manager.ComponentsFactory.CreateTyper (TBuilder, tenv, CurrentMethod, env), parms));
+              assert(res == null);
+            } finally {
+              GEnv.Manager.MacroColors.PopColor ();
+            }
+            true
+        }
+      }
+
+      public static Suffix (target : MacroTargets, stage : MacroPhase) : string
+      {
+        def targetStr = match (target) {
+          | Assembly => ":assembly"
+          | Class => ":type"
+          | Event => ":event"
+          | Field => ":field"
+          | Method => ":method"
+          | Parameter => ":param"
+          | Property => ":property"
+          | _ => throw System.ArgumentException ($"macro target $target is not allowed");
+        }
+        def stageStr = match (stage) {
+          | BeforeInheritance => ":postscan"
+          | BeforeTypedMembers => ":preadd"
+          | WithTypedMembers => ":postadd"
+          | _ => throw System.ArgumentException ($"not allowed $stage stage of macro")
+        }
+        targetStr + stageStr
+      }
+    }
+
+    [Record]
+    internal protected class AssemblyAttributeMacroExpansion : AttributeMacroExpansion
+    {
+      genv : GlobalEnv;
+
+      protected override GEnv : GlobalEnv { get { genv } }
+      protected override TEnv : TypeVarEnv
+      {
+        get { if (GEnv == null) null else GEnv.Manager.emptyTEnv }
+      }
+    }
+    
+    internal AddMacroExpansion (exp : AttributeMacroExpansion) : void
+    {
+      // set ordering
+      exp.AddedNr = Manager.AttributeMacroExpansion_global_nr;
+      unchecked (Manager.AttributeMacroExpansion_global_nr++);
+      
+      //Message.Debug ($"adding $exp");      
+      attribute_macros_queue.Add (exp);
+    }
+
+    private mutable is_expanding : bool = false;
+    /// The parsed declarations are being turned into TypeBuilders (ManagerClass.Run): an assembly macro expanded now
+    /// would run before later files' module classes exist.
+    internal mutable Scanning : bool;
+
+    internal ExpandMacros () : void
+    {
+      when (is_expanding)
+        return;      
+      
+      def stage = current_macro_phase;
+      is_expanding = true;
+
+      // File modules: an assembly macro runs once every file's module class exists (it may define types under a
+      // module's path, which nest in that module), not when scanning one file happens to expand macros.
+      def deferred = SCG.List();
+      try
+      {
+        while (!attribute_macros_queue.IsEmpty)
+        {
+          def first = attribute_macros_queue.Top();
+
+          when (first.Phase :> int > stage :> int) 
+            break;
+
+          if (Scanning && Manager.Options.FileModules && first is AssemblyAttributeMacroExpansion)
+            deferred.Add(attribute_macros_queue.ExtractFirst());
+          else
+            //Message.Debug ($"expanding $first");
+            _ = attribute_macros_queue.ExtractFirst().Expand();
+        }
+      }
+      finally
+      {
+        foreach (expansion in deferred) attribute_macros_queue.Add(expansion);
+        is_expanding = false;
+      }
+    }
+    
+    current_macro_phase : MacroPhase
+    {
+      get
+      {
+        match (run_phase)
+        {
+          | 0 | 1 | 2 | 3 | 4 =>  MacroPhase.BeforeInheritance
+          | 5 | 6 => MacroPhase.BeforeTypedMembers
+          | 7 | _ => MacroPhase.WithTypedMembers
+        }
+      }
+    }
+    
+    public CreateTypeBuilder (par : TypeBuilder, td : Nemerle.Compiler.Parsetree.TopDeclaration, 
+                              ns_node : NamespaceTree.Node) : TypeBuilder
+    {                          
+      def tb = TypeBuilder (this, par, td, ns_node);
+      infos ::= tb;
+      Manager.Incremental?.OnGenerated (tb, par == null);   // (made while a file's code compiles, -incremental)
+      tb
+    }
+
+    /**
+     * Clears the type tree from classes defined in currently analyzed program
+     */
+    public RemoveProgramTypes () : void
+    {
+      foreach (tb in infos)
+        tb.NamespaceNode.CleanUp ();
+    }
+    
+    /**
+     * Construct datastructures we use to check subtyping relations.
+     *
+     * <remarks>
+     *   This probably the hardest part of processing type declarations.
+     *
+     *   Each type directly subtypes types it extends or implements.  This
+     *   pass computes transitive closure of direct subtyping relation
+     *   and stores it [TypeBuilder.supertypes] map.  .NET generics doesn't allow
+     *   same type to be subtyped under different instantiations, so we
+     *   use map from (id of) subtyped TypeBuilder object to actual parameters
+     *   of subtyped type.
+     * </remarks>
+     */
+    determine_subtyping () : void
+    {
+      Iter(typeBuilder => typeBuilder.construct_subtyping_map());
+    }
+
+    Iter(builders : list [TypeBuilder], f : TypeBuilder -> void) : void
+    {
+      def working_on = Manager.GetNewId();
+      def done       = Manager.GetNewId();
+
+      def maybe_f(ti : TypeBuilder)
+      {
+        def ti = ti;
+        if (ti.phase == done) ()
+        else if (ti.phase == working_on)
+        {
+          ti.parent_type = null; // prevent crash the IntelliSense Engine
+          // TODO: Create and report cycle path.
+          Message.Error(ti.Location, "type definition for `" + ti.FullName + "' is cyclic")
+        }
+        else
+        {
+          ti.phase = working_on;
+          Nemerle.Compiler.UtilMacros.locate(ti.Location,
+            {
+              when (ti.iterate_first != null)
+                foreach (x in ti.iterate_first)
+                  maybe_f(x);
+              f(ti)
+            });
+
+          ti.phase = done
+        }
+      }
+
+      builders.Iter(maybe_f)
+    }
+
+    /**
+     * Iterate over all types defined in source code.
+     *
+     * Supertypes are always processed before subtypes otherwise
+     * source code order is retained.
+     */
+    /// The types whose values cross copies of them through the scopes' storage: those of this compilation that a
+    /// slot's type names, what their fields hold, their bases and the types derived from them. Each is recorded with
+    /// its shape in the continuation section (ContinuationIdentity), so that another copy of it (a plugin's, compiled
+    /// with the same code) is the same type to Nemerle when a slot is read (Nemerle.Scopes.Scope.Read). A type no
+    /// slot reaches records nothing.
+    RecordIdentities () : void
+    {
+      // (as .NET names it: nested with `+', a generic one with its arity, Box`1)
+      def clrName (ti : Nemerle.Compiler.type_info.TypeInfo) : string
+      {
+        def own = if (ti.DeclaringType == null) ti.FullName else clrName (ti.DeclaringType) + "+" + ti.Name;
+        def arity = ti.TyparmsCount - (if (ti.DeclaringType == null) 0 else ti.DeclaringType.TyparmsCount);
+        if (arity > 0 && !own.Contains ("`")) own + "`" + arity.ToString () else own
+      }
+      def typeName (t : FixedType) : string
+      {
+        | FixedType.Class (ti, []) => clrName (ti)
+        | FixedType.Class (ti, args) => clrName (ti) + "[" + string.Join (",", args.Map (a => typeName (a.Fix ())).ToArray ()) + "]"
+        | FixedType.Array (t, rank) => typeName (t.Fix ()) + "[" + string (',', rank - 1) + "]"
+        | t => t.ToString ()
+      }
+      def recorded = SCG.List.[TypeBuilder] ();
+      def reach (t : FixedType) : void
+      {
+        | FixedType.Class (tb is TypeBuilder, args) =>
+          unless (recorded.Contains (tb)) recorded.Add (tb);
+          foreach (a in args) reach (a.Fix ())
+        | FixedType.Class (_, args) | FixedType.Tuple (args) => foreach (a in args) reach (a.Fix ())
+        | FixedType.Array (t, _) => reach (t.Fix ())
+        | _ => ()
+      }
+      foreach (scope in Manager.Continuation.Scopes)
+        foreach (binding in scope.Bindings)
+          try { reach (Manager.CoreEnv.BindFixedType (Nemerle.Compiler.main_parser.MainParser.ParseExpr (Manager.CoreEnv, binding.Clr, Location.Default, false))) }
+          catch { | _ is System.Exception => () }   // (a type this compilation cannot name is not one of its own)
+      def all = SCG.List.[TypeBuilder] ();
+      Iter (all.Add);
+      def fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                   | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+      mutable done = 0;
+      mutable grew = true;
+      while (grew)
+      {
+        // (what the recorded types' fields hold and their bases; then the types derived from them, which a slot may hold)
+        for (; done < recorded.Count; done++)
+        {
+          def tb = recorded [done];
+          foreach (field in tb.GetFields (fields)) reach (field.GetMemType ());
+          match (tb.BaseType) { | null => () | b => reach (FixedType.Class (b, [])) }
+        }
+        def before = recorded.Count;
+        foreach (tb in all)
+          unless (recorded.Contains (tb))
+            when (tb.BaseType is TypeBuilder && recorded.Contains (tb.BaseType :> TypeBuilder)) recorded.Add (tb);
+        grew = recorded.Count > before || done < recorded.Count;
+      }
+      foreach (tb in recorded)
+      {
+        def identity = Nemerle.Compiler.continuation.ContinuationIdentity ();
+        identity.Name = clrName (tb);
+        identity.Base = match (tb.BaseType) { | null => "" | b => clrName (b) };
+        foreach (field in tb.GetFields (fields)) identity.Fields.Add ((field.Name, typeName (field.GetMemType ())));
+        identity.Code = Nemerle.Compiler.continuation.ContinuationStore.CodeHash (
+          Nemerle.Compiler.continuation.ContinuationStore.SourceText (tb.Location, false), tb.Name.Split ('`')[0]);
+        Manager.Continuation.Identities.Add (identity);
+      }
+      // (and the file modules that define them, by their file's code: the same file elsewhere is the same module)
+      def modules = SCG.HashSet ();
+      foreach (tb in recorded)
+      {
+        mutable owner = tb;
+        while (owner.DeclaringType is TypeBuilder) owner = owner.DeclaringType :> TypeBuilder;
+        when (owner : object != tb && Manager.FileModuleRegistry.IsModule (owner.Location.FileIndex) && modules.Add (owner.FullName))
+          Manager.Continuation.IdentityModules.Add ((owner.FullName, Nemerle.Compiler.continuation.ContinuationStore.CodeHash (
+            Nemerle.Compiler.continuation.ContinuationStore.SourceText (owner.Location, true), null)))
+      }
+    }
+
+    public Iter(f : TypeBuilder -> void) : void
+    {
+      Iter(infos.Reverse (), f);
+    }
+
+    public IterConditionally (f : TypeBuilder -> void, cond : TypeBuilder -> bool) : void
+    {
+      Iter(infos.Reverse (), b => 
+        when (cond (b)) 
+          f (b) 
+      );
+    }
+
+    public TopTypeBuilders() : list[TypeBuilder]
+    {
+      infos.RevFilter(x => x.DeclaringType == null)
+    }
+
+    /// Iterate over top level types in inheritance order.
+    public TopIter (f : TypeBuilder -> void) : void
+    {
+      def wrap (x : TypeBuilder) : void
+      {
+        when (x.DeclaringType == null)
+          Nemerle.Compiler.UtilMacros.locate (x.Location, f (x))
+      };
+
+      Iter(wrap);
+    }
+
+    /**
+     * Main function of type declaration handling pass.
+     *
+     * <remarks>
+     *   - constructing typing environments [TypeBuilder.make_tyenvs]
+     *   - binding types [TypeBuilder.bind_types]
+     *   - determining subtyping relations [TypeBuilder.determine_subtyping]
+     *   - checking subtyping constraints on types that are already bound
+     *     [TypeBuilder.check_bound_types]
+     *   - adding members [TypeBuilder.add_members]
+     *   - adding the variant/variant option special matching methods
+     * </remarks>
+     */
+    public Run() : void
+    {
+      foreach (typeBuilder in infos.Reverse())
+        typeBuilder.CalcAccessibility();
+
+      ExpandMacros();
+
+      foreach (x in infos.Reverse())
+        Nemerle.Compiler.UtilMacros.locate(x.Location, x.process_macro_attributes(MacroPhase.BeforeInheritance));
+
+      run_phase = 1;
+      foreach (x in TopTypeBuilders())
+        Nemerle.Compiler.UtilMacros.locate(x.Location, x.make_tyenvs());
+
+      run_phase = 2;
+      // We can't call bind_types() recursively, because we yet not receive a list of super-types for top-level types.
+      // Do it iterative...
+      mutable types = SCG.List(TopTypeBuilders());
+
+      while (types.Count > 0)
+      {
+        foreach (x in types)
+          Nemerle.Compiler.UtilMacros.locate(x.Location, x.bind_types());
+
+        def nestedTypes = SCG.List();
+
+        foreach (x in types)
+          nestedTypes.AddRange(x.DeclaredNestedTypes);
+
+        types = nestedTypes;
+      }
+
+      // add the _N_GetVariantCode methods to variants and variant options
+      Iter(fun(x : TypeBuilder) { x.add_special_variant_methods() });
+
+      run_phase = 3;
+      determine_subtyping();
+
+      run_phase = 4;
+      Iter(fun(x : TypeBuilder) { x.check_bound_types() });
+
+      run_phase = 5;
+      ExpandMacros ();
+      Iter(fun(x : TypeBuilder) { x.process_macro_attributes(MacroPhase.BeforeTypedMembers) });
+
+      Manager.OnBeforeAddMembers();
+
+      run_phase = 6;
+      Iter(fun(x : TypeBuilder) { x.AddEnumMembers() });
+      Iter(fun(x : TypeBuilder) { x.add_members() });
+
+      Manager.OnBeforeWithTypedMembers();
+      
+      run_phase = 7;
+      ExpandMacros ();
+      Iter(fun(x : TypeBuilder) { x.process_macro_attributes(MacroPhase.WithTypedMembers) });
+
+      // add constant object constructors for constant variant options
+      Iter(fun(x : TypeBuilder) { x.add_constant_variant_ctors() });
+
+      // propagate the SpecialName attribute if needed
+      Iter(fun(x : TypeBuilder) { 
+        when (x.Attributes %&& NemerleModifiers.SpecialName)
+          x.mark_members_with_special_name()
+      });
+
+      def check_method_implements (ti : TypeBuilder)
+      {
+        unless (ti.IsInterface)
+          ti.resolve_method_implements ();
+      };
+
+      Iter(check_method_implements);
+
+      Iter(fun (x : TypeBuilder) { x.check_ctor_constraints () });
+      
+      SaveGeneratedSourceFile();
+    }
+
+    private SaveGeneratedSourceFile() : void
+    {
+      when (_codeWriter != null)
+      {
+        try
+        {
+          def path = GetNameForGeneratedSourceFile();
+          def code = _codeWriter.ToString();
+
+          if (IO.File.Exists(path))
+          {
+            IO.File.SetAttributes(path, IO.FileAttributes.Normal);
+            IO.File.Delete(path);
+          }
+          else
+          {
+            def directory = IO.Path.GetDirectoryName(path);
+            unless (string.IsNullOrEmpty(directory))
+            unless (IO.Directory.Exists(directory))
+              _ = IO.Directory.CreateDirectory(directory);
+          }
+
+          WriteAllText(path, code, Text.Encoding.UTF8);
+          SetAttributes(path, IO.FileAttributes.ReadOnly);
+        }
+        catch { | e => Message.Warning("could not save generated source code file: " + e.Message) }
+      }
+    }
+
+    private GetNameForGeneratedSourceFile() : string
+    {
+      def outputFileName = Manager.Options.OutputFileName;
+      def dir = 
+        if (IsPathRooted(outputFileName))
+          GetFullPath(GetDirectoryName(outputFileName))
+        else
+          GetTempPath();
+          
+      def dir2 = 
+        if (Manager.IsIntelliSenseMode)
+          Combine(dir, "IDE")
+        else 
+          dir;
+      
+      Combine(dir2, "_N_GeneratedSource_" + GetFileNameWithoutExtension(outputFileName) + ".n")
+    }
+    
+    /** Called at the end of the finialization. */
+    internal CheckFinalization () : void
+    {
+        Iter(fun (x : TypeBuilder) {
+            when (x.type_builder != null)
+            if (x.CannotFinalize)
+                Nemerle.Compiler.MessageMacros.FatalError ($ "the type $(x) was not finalized, forgot the "
+                                    "TypeBuilder.Compile () on it?")
+            else
+                x.FinalizeType ();
+        });
+    }
+
+    /**
+    * This method iterates through all the known type builders,
+    * looking for unused global symbols.
+    */
+    internal CheckForUnusedGlobalSymbols () : void
+    {
+      when (Manager.Options.Warnings.IsEnabled(10003) || Manager.Options.Warnings.IsEnabled(649))
+        Iter(_.check_for_unused_global_symbols())
+    }
+    
+    public GenerateFakeSourceCode(owner : TypeBuilder, member : Nemerle.Compiler.Parsetree.ClassMember) : void
+    {
+      when (_codeWriter == null)
+        _codeWriter = LocatingTextWriter(System.Text.StringBuilder(),
+          Location(GetNameForGeneratedSourceFile(), 1, 1, 1, 1).AsFakeSorceAvailable());
+          
+      def begin_loc = _codeWriter.Loc;
+
+      when(null != owner)
+        _codeWriter.Write("// " + owner.ToString() + "\n");
+      _codeWriter.Write(member.HeaderToString());
+      _codeWriter.FetchUpdatedLocation(member, begin_loc);
+      member.PrintBody(_codeWriter);
+      _codeWriter.Write("\n\n");
+    }
+  
+    // ---- merged from generation/ClrPlatform.n ----
+    internal ClrEmitter : Nemerle.Platform.ClrEmission = Nemerle.Platform.ClrEmission();
+
+    internal CompleteClrTypes() : void
+    {
+      try { ClrEmitter.CompletePendingTypes() }
+      catch
+      {
+        | error is System.InvalidOperationException =>
+          Nemerle.Compiler.MessageMacros.FatalError(error.Message);
+      }
+    }
+  
+    // ---- merged from generation/HierarchyEmitter.n ----
+    /* -- PUBLIC CONSTRUCTORS ---------------------------------------------- */
+
+    // workaround MS.NET bugs with some specific value / generic types hierarchy
+    private resolve_hack (_ : object, _ : System.ResolveEventArgs) : Assembly
+    {
+      //Message.Debug ($ "resolve_hack: $(args.Name)");
+      _assembly_builder
+    }
+
+    public this (man : ManagerClass)
+    {
+      Manager = man;
+      ClrEmitter.PersistedOutput = !man.Options.CompileToMemory;
+      ClrEmitter.TargetReferenceDirectory = man.Options.TargetReferenceDirectory;
+      ClrEmitter.TargetLibraries = man.Options.ReferencedLibraries.ToArray ();
+      // the target framework: the one named, else the one the target references are for, else the host's
+      try
+      {
+        when (man.Options.TargetFramework != null) ClrEmitter.Target = Nemerle.Platform.ClrTarget.Parse(man.Options.TargetFramework);
+        def target = ClrEmitter.EffectiveTarget;
+        ClrEmitter.Target = target;
+        when (!target.SameAs(Nemerle.Platform.ClrTarget.Host) && man.Options.TargetReferenceDirectory != null)
+          man.TargetContracts = Nemerle.Platform.ClrTargetContracts(man.Options.TargetReferenceDirectory, target, man.Options.ReferencedLibraries.ToArray ());
+        when (!man.Options.TargetIsLibrary && !target.Executables)
+          Message.Error($"$target has libraries only: build a library (-target:library), or target a runtime such as net8.0 or net48");
+      }
+      catch { | e is System.ArgumentException => Message.Error(e.Message) }
+      _OutputFileName = Manager.Options.OutputFileName;
+
+      unless (Manager.Options.TargetIsLibrary)
+      {
+        _need_entry_point = true;
+        _entry_point = None ();
+      }
+
+      unless (Manager.IsIntelliSenseMode)
+        System.AppDomain.CurrentDomain.TypeResolve += resolve_hack;
+    }
+
+    public Dispose () : void
+    {
+      unless (Manager.IsIntelliSenseMode)
+        System.AppDomain.CurrentDomain.TypeResolve -= resolve_hack;
+    }
+
+    public CreateAssembly () : void
+    {
+      // we need to process global assembly attributes before creating assembly name
+      _assembly_name = CreateAssemblyName ();
+
+      _assembly_name.Name = Path.GetFileNameWithoutExtension (_OutputFileName);
+
+      def dir = Path.GetDirectoryName(Path.GetFullPath (_OutputFileName));
+      unless (Directory.Exists(dir))
+        Nemerle.Compiler.MessageMacros.FatalError($"specified output directory `$dir' does not exist");
+      try
+      {
+        _assembly_session = Nemerle.Platform.ClrAssemblySession(_assembly_name,
+          _OutputFileName, Manager.Options.CompileToMemory, Manager.Options.EmitDebug,
+          if (Nemerle.Platform.ClrAssemblySession.LegacySecurityAvailable)
+            GetLegacyAssemblyPermissions() else null);
+      }
+      catch { | e is System.NotSupportedException => Nemerle.Compiler.MessageMacros.FatalError(e.Message) }
+      _assembly_session.Target = ClrEmitter.Target;
+      _assembly_builder = _assembly_session.Builder;
+      _module_builder = _assembly_session.Module;
+      GetInformationalAssemblyAttributes().Iter(_assembly_builder.SetCustomAttribute);
+      when (Manager.Options.EmitDebug) _debug_emit = _assembly_session.GetSymbolWriter();
+    }
+
+    // Only the legacy backend calls this method; its permission types must never
+    // become dependencies of modern assembly creation.
+    private GetLegacyAssemblyPermissions() : array[object]
+    {
+#if MODERN_CLR
+      null
+#else
+      mutable required : PermissionSet;
+      mutable optional : PermissionSet;
+      mutable refused : PermissionSet;
+      foreach ((action, perm_set) in Manager.AttributeCompiler.GetPermissionSets(assembly_attributes))
+        match (action)
+        {
+          | Permissions.SecurityAction.RequestMinimum => required = perm_set
+          | Permissions.SecurityAction.RequestOptional => optional = perm_set
+          | Permissions.SecurityAction.RequestRefuse => refused = perm_set
+          | _ => Nemerle.Compiler.MessageMacros.FatalError($"$action is not valid here")
+        }
+      array [required : object, optional : object, refused : object]
+#endif
+    }
+
+    public IsEmitting : bool { get { _assembly_builder != null } }
+
+    add_resources_to_assembly () : void
+    {
+      def escape_resource (x : string) {
+        def cp = x.IndexOf (',');
+        if (cp != -1)
+          (x.Substring (0, cp), x.Substring (cp + 1))
+        else
+          // change name from /bar/bar/file.png to file.png namespace
+          (x, Path.GetFileName (x));
+      }
+
+      foreach (element in Manager.Options.EmbeddedResources)
+      {
+        def (file, name) = escape_resource(element);
+        try { _assembly_session.AddEmbeddedResource(name, file) }
+        catch { | e => Message.Error("Could not embed resource: " + e.Message) }
+      }
+      foreach (element in Manager.Options.LinkedResources)
+      {
+        def (file, name) = escape_resource(element);
+        try { _assembly_session.AddLinkedResource(name, file) }
+        catch { | e => Message.Error("Could not link resource: " + e.Message) }
+      }
+      def resource = Manager.Options.UnmanagedResource;
+      try
+      {
+        if (resource != null) _assembly_session.AddUnmanagedResource(resource)
+        else _assembly_session.AddVersionResource();
+      }
+      catch { | e => Message.Error("Could not write native resource: " + e.Message) }
+    }
+
+    /// Runs `f` on every type, a file module after the file modules it imports (`using`), each once.
+    InImportOrder(f : TypeBuilder -> void) : void
+    {
+      def all = System.Collections.Generic.List.[TypeBuilder]();
+      Iter(ti => all.Add(ti));
+      def byName = System.Collections.Generic.Dictionary.[string, TypeBuilder]();
+      foreach (ti in all) byName[ti.FullName] = ti;
+      def done = System.Collections.Generic.HashSet.[string]();
+      def visit(ti : TypeBuilder) : void
+      {
+        when (done.Add(ti.FullName))
+        {
+          when (Manager.FileModuleRegistry.Usings.Contains(ti.FullName))
+            foreach (imported in Manager.FileModuleRegistry.Usings[ti.FullName])
+              when (byName.ContainsKey(imported)) visit(byName[imported]);
+          f(ti)
+        }
+      }
+      foreach (ti in all) visit(ti);
+    }
+
+    /// The inference pass of a file module's top-level values (see compile_all_tyinfos).
+    InferModuleState(ti : TypeBuilder) : void
+    {
+      foreach (inference is MethodBuilder in ti.LookupMember("_N_state_types"))
+      {
+        // (inferred again, after the functions whose results it binds: from its code as written)
+        if (inferenceBodies.ContainsKey(ti)) inference.Body = inferenceBodies[ti] else inferenceBodies[ti] = inference.Body;
+        def prefix = ti.FullName + ".";
+        def forget()
+        {
+          def keys = System.Collections.Generic.List.[string]();
+          foreach (key in Manager.StateTypes.Keys) when (key.StartsWith(prefix, System.StringComparison.Ordinal)) keys.Add(key);
+          foreach (key in keys) _ = Manager.StateTypes.Remove(key);
+        }
+        def quietErrors = Manager.QuietErrors;
+        def undecided = Manager.FileModuleRegistry.UndecidedResults;
+        Manager.QuietMessages++;
+        Manager.StateInference++;
+        // (an `await' there waits by blocking: this copy is typed, never run)
+        Manager.UserData["Nemerle.AsyncMacros.blocking"] = true;
+        try
+        {
+          def typer = Manager.ComponentsFactory.CreateTyper(inference);
+          typer.StopAfterPhase = 1;
+          // (typed again when the flow of its values learns more, see typer_flow: what the last attempt recorded goes)
+          def run()
+          {
+            forget();
+            try typer.RunFullTyping() catch { | _ is RestartRunBodyTyperException => run() }
+          }
+          try { run() } catch { | _ => Manager.QuietErrors++ }
+        }
+        finally { Manager.QuietMessages--; Manager.StateInference--; Manager.UserData.Remove("Nemerle.AsyncMacros.blocking") }
+        inference.SkipEmiting = true;
+        // (code calling a function whose result is not decided yet: what it uses of that result is typed again, once
+        // the function is; its values of known types are decided now, as the functions reading them need)
+        def waits = Manager.FileModuleRegistry.UndecidedResults != undecided;
+        when (waits) _ = pendingModules.Add(ti);
+        when (Manager.QuietErrors == quietErrors || waits)
+        {
+          def learned = System.Collections.Generic.List.[string]();
+          foreach (key in Manager.StateTypes.Keys) when (key.StartsWith(prefix, System.StringComparison.Ordinal)) learned.Add(key);
+          // (one bound to such a result is decided once it is: the file infers again after those functions)
+          foreach (key in learned)
+            unless (waits && Manager.FileModuleRegistry.UndecidedStates.Contains(key))
+              DecideModuleState(ti, key, key.Substring(prefix.Length));
+        }
+      }
+    }
+
+    /// The return points of a function's body, each in `__function_result' (FunctionResultMacro): its last expression,
+    /// and in a branching one (if, match) each branch's.
+    static ResultPoints(e : PT.PExpr) : PT.PExpr
+    {
+      mutable index = 0;
+      def points(e : PT.PExpr) : PT.PExpr
+      {
+        match (e)
+        {
+          | PT.PExpr.Sequence(items) when !items.IsEmpty =>
+            def items = items.Rev();
+            PT.PExpr.Sequence(e.Location, (points(items.Head) :: items.Tail).Rev())
+          | <[ if ($cond) $whenTrue else $whenFalse ]> => <[ if ($cond) $(points(whenTrue)) else $(points(whenFalse)) ]>
+          | PT.PExpr.Match(subject, cases, location) =>
+            PT.PExpr.Match(e.Location, subject, cases.Map(c => { def r = PT.MatchCase(c.patterns, points(c.body)); r.disable_warnings = c.disable_warnings; r }), location)
+          | _ =>
+            // (each numbered: what a call with known arguments reaches, see Typer.FlowResultSet)
+            index++;
+            Nemerle.Compiler.UtilMacros.locate(e.Location, <[ Nemerle.Compiler.__function_result ($e, $(index : int)) ]>)
+        }
+      }
+      points(e)
+    }
+
+    /// The files whose top-level code binds the result of a function whose type was not decided yet, inferred again
+    /// after those functions; each file's inference copy as written.
+    pendingModules : System.Collections.Generic.HashSet[TypeBuilder] = System.Collections.Generic.HashSet();
+    inferenceBodies : System.Collections.Generic.Dictionary[TypeBuilder, PT.PExpr] = System.Collections.Generic.Dictionary();
+
+    /// The file functions written without their result's type (MethodBuilder.InferredResult), typed each after the
+    /// ones its body names.
+    TypeInferredResults() : void
+    {
+      def functions = System.Collections.Generic.List.[MethodBuilder]();
+      Iter(ti => foreach (m is MethodBuilder in ti.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance
+                                                             | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                                                             | System.Reflection.BindingFlags.DeclaredOnly))
+                   when (m.InferredResult) functions.Add(m));
+      def named(m : MethodBuilder) : System.Collections.Generic.HashSet[string]
+      {
+        def found = System.Collections.Generic.HashSet();
+        _ = Nemerle.Compiler.macros.Macros.TraverseExpr(None(), m.Body, false, (_, after, node) =>
+          {
+            match (node) { | PT.PExpr.Ref(n) when !after => _ = found.Add(n.Id) | PT.PExpr.Member(_, n) when !after => _ = found.Add(n.GetName().Id) | _ => () }
+            node
+          });
+        found
+      }
+      when (functions.Count > 0) Nemerle.Compiler.file_module_registry.FunctionResultMacro.Register(Manager);
+      def visiting = System.Collections.Generic.HashSet.[MethodBuilder]();
+      def type(m : MethodBuilder) : void
+      {
+        when (!m.ResultDecided && visiting.Add(m))
+        {
+          def names = named(m);
+          foreach (callee when callee : object != m && names.Contains(callee.Name) in functions) type(callee);
+          // (its return points, the result macro's: first typed to learn the types they give)
+          match (m.Body) { | null => () | body => m.Body = ResultPoints(body); m.ResultBody = m.Body }
+          m.RunBodyTyper();
+          m.ResultDecided = true
+        }
+      }
+      foreach (m in functions) type(m)
+    }
+
+    /// Gives a top-level value's field its type: the one type of all its bindings, else a Content.
+    DecideModuleState(ti : TypeBuilder, key : string, name : string) : void
+    {
+      def types = System.Collections.Generic.List.[FixedType]();
+      foreach (pair in Manager.StateTypes[key]) types.Add(pair.Value.Fix());
+      def first = types[0];
+      mutable same = true;
+      foreach (t in types) unless (t.Equals(first)) same = false;
+      foreach (field is FieldBuilder in ti.LookupMember(name))
+      {
+        if (same)
+        {
+          when (field.Ast.ty is <[ _ ]> || Manager.ModuleBindings.ContainsKey(key)) field.SetStateType(first);
+          Manager.StateStorage[key] = "typed";
+          _ = Manager.ModuleBindings.Remove(key);
+        }
+        else
+          match (Manager.CoreEnv.LookupType(["Nemerle", "Scopes", "Content"]))
+          {
+            | Some(content) =>
+              field.SetStateType(FixedType.Class(content, []));
+              Manager.StateStorage[key] = "content";
+              // (the types its content can be, said on the field: other languages see a Content)
+              when (Manager.CoreEnv.LookupType(["Nemerle", "Scopes", "ContentTypesAttribute"]) is Some(_))
+              {
+                def distinct = System.Collections.Generic.List.[FixedType]();
+                foreach (t in types) unless (distinct.Exists(d => d.Equals(t))) distinct.Add(t);
+                def typeofs = distinct.ConvertAll(t => <[ typeof($(t : typed)) ]>).ToArray().:NToList();
+                field.GetModifiers().AddCustomAttribute(<[ Nemerle.Scopes.ContentTypes(..$typeofs) ]>)
+              }
+              _ = Manager.ModuleBindings.Remove(key);
+            | None => ()
+          }
+      }
+    }
+
+    /**
+     *
+     */
+    public EmitAuxDecls () : void
+    {
+      compile_all_tyinfos (true)
+    }
+
+
+    /**
+     *
+     */
+    public EmitDecls () : void
+    {
+      // (-incremental: which files' code comes from the previous build, decided before any method is typed)
+      Manager.Incremental?.Decide();
+      Manager.Solver.Enqueue (fun () {
+        compile_all_tyinfos (false);
+        foreach ((attr, shouldEmit) when shouldEmit in Manager.AttributeCompiler.GetCompiledAssemblyAttributes (assembly_attributes))
+          ClrEmitter.SetAttribute(_assembly_builder, attr);
+
+        // emit debug attributes
+        when (Manager.Options.EmitDebug) {
+          def attr = Manager.AttributeCompiler.MakeEmittedAttribute (SystemTypeCache.DebuggableAttribute, array [SystemTypeCache.DebuggableAttribute_DebuggingModes],
+            DebuggableAttribute.DebuggingModes.DisableOptimizations | DebuggableAttribute.DebuggingModes.Default);
+          ClrEmitter.SetAttribute(_assembly_builder, attr);
+        }
+
+        // do not require string literals interning
+        def attr = Manager.AttributeCompiler.MakeEmittedAttribute (SystemTypeCache.CompilationRelaxationsAttribute, 8);
+        ClrEmitter.SetAttribute(_assembly_builder, attr);
+
+        // wrap non exception throws
+        /* uncomment it after we get dependency upon mono 1.1.10, since mono 1.1.9.x do not support this attribute
+        def (_, attr) = AttributeCompiler.CompileAttribute (GlobalEnv.Core, null, <[ System.Runtime.CompilerServices.RuntimeCompatibilityAttribute (WrapNonExceptionThrows=true) ]>);
+        ClrEmitter.SetAttribute(_assembly_builder, attr);
+        */
+      })
+    }
+
+    /**
+     * Returns generated assembly for runtime instantations of its types
+     */
+    public GeneratedAssembly : Assembly
+    {
+      get { if (_assembly_session == null) null else _assembly_session.ExecutableAssembly }
+    }
+
+
+    /**
+     * Saves the constructed assembly to a file
+     */
+    public SaveAssembly () : void
+    {
+      add_resources_to_assembly ();
+
+      // if there are some nemerle specific metadata encoded in attributes
+      when (contains_nemerle_specifics) {
+        def attr = Manager.AttributeCompiler.MakeEmittedAttribute (SystemTypeCache.Reflection_AssemblyConfigurationAttribute, "ContainsNemerleTypes");
+        this.ClrEmitter.SetAttribute(_assembly_builder, attr);
+      }
+
+      // set the entry point
+      match ((_need_entry_point, _entry_point))
+      {
+        | (true, Some (entry_point_method_info)) =>
+          _assembly_session.SetEntryPoint(entry_point_method_info, Manager.Options.TargetIsWinexe)
+        | (true, None) =>
+          Message.Error (if (Manager.Options.FileModules && Manager.FileModuleRegistry.TopLevel.Count > 0)
+                           "no suitable entry point (Main function) found: a program starts at main.n, or at the file -main:file names"
+                         else "no suitable entry point (Main function) found")
+        | _ => ()
+      }
+
+      // save the assembly
+      try
+      {
+        def (portableExecutableKind, imageFileMachine) = make_platform_flags (Manager.Options.Platform);
+        // the state machines, for the debug information: MoveNext and the function that starts it, and an async
+        // one's suspend and resume points
+        foreach ((move_next, kickoff) in Manager.StateMachines)
+          when (move_next.GetMethodInfo() != null)
+            _assembly_session.AddStateMachine(move_next.GetMethodInfo(), if (kickoff == null) null else kickoff.GetMethodInfo(),
+              if (Manager.AsyncStepping.ContainsKey(move_next)) Manager.AsyncStepping[move_next].ToArray() else null);
+        // an async file's public state: a property in the saved assembly, whose accessors wait for the file's
+        // top-level code (a field's read is one instruction, which can wait for nothing)
+        foreach (name in Manager.FileModuleRegistry.GuardedModules)
+          match (Manager.NameTree.LookupInternalType (NList.FromArray (name.Split ('.'))))
+          {
+            | type is TypeBuilder =>
+              foreach (field is FieldBuilder in type.GetFields (System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static
+                                                                | System.Reflection.BindingFlags.DeclaredOnly))
+                when (!field.Name.StartsWith ("_N_") && !field.IsLiteral)
+                  ClrEmitter.GuardStateField (type.FullName, field.Name, "_N_state_wait", field.IsMutable)
+            | _ => ()
+          }
+        // (-incremental: the reused files' code is copied from the previous output into this one)
+        def incremental = Manager.Incremental;
+        when (incremental != null && incremental.Stubs.Count > 0)
+        {
+          def types = System.Collections.Generic.List();
+          def members = System.Collections.Generic.List();
+          foreach (file in incremental.Reused)
+          {
+            def r = incremental.Record(file);
+            types.AddRange(r.GenTypes);
+            foreach ((t, name) in r.GenMembers) members.Add(System.Collections.Generic.KeyValuePair(t, name))
+          }
+          Nemerle.Compiler.incremental.Incremental.Time("typed and emitted");
+          ClrEmitter.ReuseFrom(incremental.PreviousOutput, incremental.Stubs, types, members)
+        }
+        _assembly_session.Save(portableExecutableKind, imageFileMachine);
+        ClrEmitter.CompleteAssembly(_OutputFileName, _assembly_name);
+        // shared scopes go next to the grammars, as their storage layout (slot names and types; the values live in
+        // the storage when the program runs); a slot holding a dial reference is a slot of the member's value there
+        when (Manager.Options.ContinuationSection && Manager.Continuation != null && Manager.Options.NitraSources != null
+              && Manager.Options.NitraSources.Dialects != null)
+          foreach (scope in Manager.Options.NitraSources.Dialects.Scopes)
+          {
+            def stored = Nemerle.Compiler.continuation.ContinuationScope();
+            stored.Name = scope.Name;
+            foreach (binding in scope.Bindings)
+            {
+              def b = Nemerle.Compiler.continuation.ContinuationBinding();
+              b.Name = binding.Name; b.Type = binding.Type.Name; b.Clr = scope.SlotType(binding.Name);
+              stored.Bindings.Add(b);
+            }
+            Manager.Continuation.Scopes.Add(stored);
+          }
+        when (Manager.Options.ContinuationSection && Manager.Continuation != null && Manager.Continuation.Scopes.Count > 0)
+          RecordIdentities ();
+        // the spaces go with the scopes, so that a continuing compilation (a plugin script) can dial into them;
+        // a space this compilation itself continued from belongs to that other binary
+        when (Manager.Options.ContinuationSection && Manager.Continuation != null && Manager.Options.NitraSources != null
+              && Manager.Options.NitraSources.Dialects != null)
+          foreach (space when !space.Continued && space.Names != null in Manager.Options.NitraSources.Dialects.AllSpaces)
+          {
+            def stored = Nemerle.Compiler.continuation.ContinuationSpace();
+            stored.Names.AddRange(space.Names); stored.Path = space.Owner; stored.File = space.File; stored.Alias = space.Alias;
+            stored.Scopes.AddRange(space.Scopes); stored.Body = space.Body;
+            Manager.Continuation.Spaces.Add(stored);
+          }
+        // the file modules' top-level code: which run it at a `using`, which start the program, what each imports
+        when (Manager.Options.ContinuationSection && Manager.Continuation != null && Manager.Options.FileModules)
+        {
+          def registry = Manager.FileModuleRegistry;
+          foreach (pair in registry.Usings)
+          {
+            def m = Nemerle.Compiler.continuation.ContinuationModule();
+            m.Module = pair.Key; m.Usings.AddRange(pair.Value);
+            when (registry.Exports.Contains(pair.Key)) m.Exports.AddRange(registry.Exports[pair.Key]);
+            foreach (key when key.StartsWith(pair.Key + ".", System.StringComparison.Ordinal) && key.IndexOf('.', pair.Key.Length + 1) < 0 in registry.State)
+              m.State.Add(key.Substring(pair.Key.Length + 1));
+            when (registry.TopLevel.Contains(pair.Key))
+            {
+              def r = registry.TopLevel[pair.Key];
+              m.Kind = r.Kind; m.File = System.IO.Path.GetFileName(r.File); m.Start = r.Start; m.End = r.End; m.Hash = r.Hash;
+            }
+            Manager.Continuation.Modules.Add(m);
+          }
+        }
+        // the continuation section is added last, because the metadata rewrite above would drop a custom section
+        when (Manager.Options.ContinuationSection && Manager.Continuation != null && !Manager.Continuation.IsEmpty)
+        {
+          Manager.Continuation.CompilerVersion = (typeof(ManagerClass).Assembly.GetName().Version :> System.Version).ToString();
+          // members of the relevant modules that a referencing compilation cannot see (macros may expand to them)
+          foreach (owner in continuation_modules)
+          {
+            def t = Nemerle.Compiler.continuation.ContinuationType();
+            def clrName(ty : Nemerle.Compiler.type_info.TypeInfo) : string
+            {
+              if (ty.DeclaringType == null) ty.FullName else clrName(ty.DeclaringType) + "+" + ty.Name
+            }
+            t.TypeName = clrName(owner);
+            foreach (member in owner.GetDirectMembers())
+              when (!(member.Attributes %&& NemerleModifiers.Public) && member.Name != ".ctor" && member.Name != ".cctor"
+                    && !(member is Nemerle.Compiler.type_info.TypeInfo) && !t.Members.Contains(member.Name))
+                t.Members.Add(member.Name);
+            when (t.Members.Count > 0) Manager.Continuation.Types.Add(t);
+          }
+          try { ClrEmitter.AppendCompilerSection(_OutputFileName, Manager.Continuation.Write()) }
+          catch { | e is System.NotSupportedException => Message.Warning($"continuation section not written: $(e.Message)") }
+        }
+        //when (_debug_emit != null) _debug_emit.Close ();
+      }
+      catch
+      {
+        | e is System.UnauthorizedAccessException =>
+          Message.Error ($"could not write to output file `$(this._OutputFileName)'"
+                         " -- `$(e.Message)'")
+
+        | e is IOException =>
+          Message.Error ($"could not write to output file `$(this._OutputFileName)'"
+                         " -- `$(e.Message)'")
+
+        | e is System.Runtime.InteropServices.COMException =>
+            Message.Error($"Problems saving assembly: $(e.Message)");
+
+        | e is System.ApplicationException =>
+          Message.Error (e.Message);
+
+        | e is Nemerle.Platform.ClrTargetException =>
+          // the output names what the target framework does not have: no binary
+          foreach (problem in e.Problems) Message.Error(problem);
+          try { File.Delete(_OutputFileName) } catch { | _ => () }
+
+        | e is System.NotSupportedException =>
+          Message.Error(e.Message);
+          try { File.Delete(_OutputFileName) } catch { | _ => () }
+      }
+    }
+
+    /* -- PRIVATE METHODS -------------------------------------------------- */
+
+
+    /**
+     * - create S.R.E.TypeBuilders for entire hierarchy of program
+     * - add members to those TypeBuilders (only stubs for methods)
+     * - emit bodies of methods
+     * - finalize value types
+     * - finalize all types
+     */
+    protected virtual compile_all_tyinfos (aux_phase : bool) : void
+    {
+      def allow_it(ti : TypeBuilder)
+      {
+        !ti.IsFinalized && is_aux_decl(ti) == aux_phase
+      }
+
+      def create_type_emit_builder(ti : TypeBuilder)
+      {
+        when (allow_it (ti))
+        {
+          //Message.Debug ("make type builder for " + ti.FullName);
+          ti.CreateEmitBuilder ();
+
+          when (ti.Attributes %&& NemerleModifiers.Macro
+                && (!Manager.Options.FileModules || ti.IsExternallyAccessible))
+          {
+            def attr = Manager.AttributeCompiler.MakeEmittedAttribute (SystemTypeCache.ContainsMacroAttribute, ti.GetTypeBuilder ().FullName);
+            ClrEmitter.SetAttribute(_assembly_builder, attr);
+            // the continuation section indexes the macro with its source span
+            when (Manager.Options.ContinuationSection && Manager.Continuation != null)
+            {
+              def m = Nemerle.Compiler.continuation.ContinuationMacro();
+              m.Name = ti.Name; m.TypeName = ti.GetTypeBuilder().FullName;
+              def loc = ti.Location;
+              m.File = loc.File;
+              def source = Manager.Options.Sources.Find(s => s.FileIndex == loc.FileIndex);
+              def text = match (source) { | Some(s) => s.GetText() | None => null };
+              def (start, end) = Nemerle.Compiler.continuation.ContinuationStore.Span(text, loc);
+              m.Start = start; m.End = end;
+              m.Hash = if (start >= 0 && end >= start) Nemerle.Compiler.continuation.ContinuationStore.Hash(Nemerle.Compiler.continuation.ContinuationStore.Normalize(text.Substring(start, end - start))) else 0UL;
+              Manager.Continuation.Macros.Add(m);
+              // the module defining the macro is in the relevant set
+              match (ti.DeclaringType) { | owner is TypeBuilder => _ = continuation_modules.Add(owner) | _ => () }
+            }
+          }
+        }
+      }
+      // create members' declarations in SRE.TypeBuilders
+      def emit_decls (ti : TypeBuilder)
+      {
+        when (allow_it(ti))
+        {
+          // Message.Debug ("generating declarations " + ti.FullName);
+          ti.CreateEmitDeclarations()
+        }
+      }
+      def emit_impl(ti : TypeBuilder)
+      {
+        when (allow_it(ti))
+        {
+          //Message.Debug ("generating code for " + ti.FullName);
+          Manager.MarkTypeBuilderCompiled();
+          ti.EmitImplementation()
+        }
+      }
+
+      when (!aux_phase)
+        _cgil_phase = 1;
+
+      Iter(create_type_emit_builder);
+      Iter(tb => when (allow_it(tb))
+                   tb.UpdateEmittedInheritance());
+
+      // (a script's functions written without their result's type: typed first, the bindings they read inferred where
+      // they read them, as the script's constructor infers its own)
+      when (!aux_phase && Manager.Options.Script != null) TypeInferredResults();
+      // Script bindings infer from ordinary typed initializers. Finalize those
+      // signatures before Reflection.Emit freezes field declarations.
+      when (!aux_phase && Manager.Options.Script != null && Manager.Options.Script.InferredInitializers.Count > 0)
+        Iter(ti => when (ti.FullName == Manager.Options.Script.TypeName)
+        {
+          // (the script's state first: what its constructor stores, a Content or a value of its type, is decided)
+          InferModuleState(ti);
+          foreach (constructor is MethodBuilder in ti.GetConstructors(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+            constructor.RunBodyTyper()
+        });
+      // a file module's top-level values: the inference pass types the inference copy of its top-level code
+      // quietly and only to learn types (no code), then gives each value's field its type, or a Content when its
+      // bindings differ in type
+      // (in import order: a file's values are inferred after those of the files it imports, whose types its code may
+      // use, so the outcome does not depend on the order of the files on the command line)
+      when (!aux_phase) InImportOrder(InferModuleState);
+      // a file's functions written without their result's type: typed now, after the inference that decides the
+      // top-level values they read and before the code that calls them, each after the ones it calls (a call into one
+      // being typed, as a recursion, sees a result of its own, which adds nothing); a top-level value bound to the
+      // result of one is a Content (DecideModuleState): it holds one of the types the function gives
+      when (!aux_phase)
+      {
+        TypeInferredResults();
+        // (then the files whose top-level code bound such a result infer again, knowing the types it gives)
+        foreach (ti in System.Collections.Generic.List(pendingModules)) InferModuleState(ti);
+      }
+      // a file module's top-level bindings infer from their initializers the same way: type its top-level code
+      // (the static constructor, or the start file's Main) before the field declarations are emitted
+      // (and a file whose top-level code calls macros, whose declarations there become its fields)
+      when (!aux_phase && (Manager.ModuleBindings.Count > 0 || Manager.TopLevelCallModules.Count > 0))
+        InImportOrder(ti =>
+          when (Manager.TopLevelCallModules.Contains(ti.FullName)
+                || { mutable has = false; foreach (k in Manager.ModuleBindings.Keys) when (k.StartsWith(ti.FullName + ".", System.StringComparison.Ordinal)) has = true; has })
+          {
+            foreach (constructor is MethodBuilder in ti.GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+              constructor.RunBodyTyper();
+            foreach (main is MethodBuilder in ti.LookupMember("Main")) main.RunBodyTyper();
+            // an async file's top-level code, as typed without waiting (FileModuleRegistry.MakeAsyncFiles); not emitted
+            foreach (flow is MethodBuilder in ti.LookupMember("_N_state_flow")) { flow.RunBodyTyper(); flow.SkipEmiting = true }
+          });
+
+      // a ref struct (Span[T]) lives on the stack only: no field holds one, and top-level values are fields
+      when (!aux_phase)
+        Iter(ti =>
+          foreach (field is FieldBuilder in ti.GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance
+                                                          | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+            when (Nemerle.Compiler.typer.Typer.IsSpanType(field.GetMemType()))
+              Message.Error(field.Location,
+                if (Manager.FileModuleRegistry.State.Contains(ti.FullName + "." + field.Name))
+                  $"`$(field.Name)' would be a top-level value holding a $(field.GetMemType()) (a ref struct, which lives on the stack only): "
+                  "a top-level value is the file's state, kept in a field; use it inside a function, or keep the array or string it views"
+                else $"the field `$(field.Name)' cannot hold a $(field.GetMemType()) (a ref struct, which lives on the stack only)"));
+
+      when (!aux_phase)
+        _cgil_phase = 2;
+
+      // first emit fields of enum types as it is required to compute their sizes,
+      // when they are used as fields
+      IterConditionally(emit_decls, (x : TypeBuilder) => x.IsEnum);
+      IterConditionally(emit_decls, (x : TypeBuilder) => !x.IsEnum);
+
+      when (!aux_phase)
+      {
+        _cgil_phase = 3;
+        Manager.Incremental?.AfterDecls();
+      }
+
+      // (-parallel: the methods' typing starts on workers; each one commits as it is reached below, in source order --
+      // when this compiler's own code may run on them, see ManagerClass.ThreadSafe; else they are typed in order)
+      when (!aux_phase && Manager.Options.ParallelTyping && !Manager.IsIntelliSenseMode
+            && ManagerClass.ThreadSafe(typeof(ManagerClass).Assembly))
+      {
+        def methods = System.Collections.Generic.List();
+        Iter(ti => when (allow_it(ti)) foreach (m is MethodBuilder in ti.GetDirectMembers()) when (m.CanPreType) methods.Add(m));
+        // (the primitives' conversions are added to their member tables on first use: here, before the workers read them)
+        def it = Manager.InternalType;
+        foreach (t in [it.SByte_tc, it.Int16_tc, it.Int32_tc, it.Int64_tc, it.Byte_tc, it.UInt16_tc, it.UInt32_tc,
+                       it.UInt64_tc, it.Char_tc, it.Single_tc, it.Double_tc])
+          when (t != null) _ = t.LookupMember("op_Implicit");
+        // (and string's `+', made on first use as well)
+        when (it.String_tc != null) _ = it.String_tc.LookupMember("op_Addition");
+        PreTypeInParallel(methods);
+      }
+
+      // we first finalize value types, because MS.NET runtime requires so
+      IterConditionally(emit_impl,
+        (x : TypeBuilder) => x.IsEnum || (x.IsValueType && x.DeclaringType == null));
+
+      // now we can finalize everything else
+      Iter(emit_impl);
+
+      // MaybeBailout inteferes with the Code Completion Engine
+      //unless (Manager.IsIntelliSenseMode)
+      //  Message.MaybeBailout ();
+
+      when (!aux_phase)
+        _cgil_phase = 4;
+    }
+
+    /// Types `methods' on worker threads (as many as processors, up to 8; NEMERLE_PARALLEL_THREADS), each with a stack
+    /// as large as the compiling thread's (typing recurses deeply).
+    PreTypeInParallel (methods : System.Collections.Generic.List[MethodBuilder]) : void
+    {
+      mutable next = -1;
+      def setting = System.Environment.GetEnvironmentVariable("NEMERLE_PARALLEL_THREADS");
+      mutable count;
+      unless (setting != null && int.TryParse(setting, out count) && count > 0)
+        count = System.Math.Min(System.Environment.ProcessorCount, 8);
+      def work ()
+      {
+        mutable i = System.Threading.Interlocked.Increment(ref next);
+        while (i < methods.Count)
+        {
+          methods[i].PreType();
+          i = System.Threading.Interlocked.Increment(ref next);
+        }
+      }
+      def threads = array(count);
+      for (mutable t = 0; t < count; t++)
+      {
+        threads[t] = System.Threading.Thread(work, 160 * 1024 * 1024);
+        threads[t].Start();
+      }
+      foreach (thread in threads) thread.Join();
+    }
+
+    internal EnsureEmitProgress (ti : TypeBuilder) : void
+    {
+      // Message.Debug ($"ma: $ti -> $mem ");
+      when (_cgil_phase >= 1)
+      {
+        ti.CreateEmitBuilder ();
+        ti.UpdateEmittedInheritance ();
+      }
+    }
+
+
+    internal MaybeCompile (ti : TypeBuilder, mem : MemberBuilder) : void
+    {
+      mem.CreateEmitBuilder (ti.GetTypeBuilder ());
+
+      when (_cgil_phase >= 3)
+        ti.DoBeforeFinalization(() => mem.Compile())
+    }
+
+
+    /**
+     * Check if declaration is auxiliary, used internally etc.
+     */
+    private static is_aux_decl (ti : TypeBuilder) : bool
+    {
+      // Nemerle.Internal (compiler helpers and the runtime attributes other types need) is emitted first. In the
+      // runtime written as file modules it is a class (module Nemerle.Internal) that encloses those types.
+      ti.FullName == "Nemerle.Internal" || ti.FullName.StartsWith("Nemerle.Internal.")
+    }
+
+    private static make_platform_flags (platform : string) : PortableExecutableKinds * ImageFileMachine
+    {
+      | "x86" =>
+        (PortableExecutableKinds.ILOnly | PortableExecutableKinds.Required32Bit
+        , ImageFileMachine.I386)
+
+      | "x64" =>
+        (PortableExecutableKinds.ILOnly | PortableExecutableKinds.PE32Plus
+        , ImageFileMachine.AMD64)
+
+      | ""
+      | "anycpu" =>
+        (PortableExecutableKinds.ILOnly
+        , ImageFileMachine.I386)
+
+      | "ia64" =>
+        (PortableExecutableKinds.ILOnly | PortableExecutableKinds.PE32Plus
+        , ImageFileMachine.IA64)
+
+      | _ =>
+        assert(false)
+    }
+
+    /* -- PRIVATE FIELDS --------------------------------------------------- */
+
+    private   mutable _assembly_session : Nemerle.Platform.ClrAssemblySession;
+    /// Modules that define macros (the relevant set of the continuation's type subsection).
+    private continuation_modules : SCG.HashSet[TypeBuilder] = SCG.HashSet();
+    private   mutable _assembly_name              : System.Reflection.AssemblyName;
+    private   mutable _assembly_builder           : Emit.AssemblyBuilder;
+    internal  mutable _module_builder             : Emit.ModuleBuilder;
+    public    mutable _debug_emit                 : ISymbolWriter;
+    internal  mutable contains_nemerle_specifics  : bool = false;
+
+    internal          _need_entry_point           : bool;
+    /** updated when method with static Main signature is met */
+    internal  mutable _entry_point                : option[MethodInfo];
+
+    private           _OutputFileName             : string;
+    private   mutable _cgil_phase                 : int;
+  
+    // ---- merged from hierarchy/CustomAttribute.n ----
+    private ConfigureSigning (loc : Location, assembly : SR.AssemblyName, name : string) : void
+    {
+      try {
+        ClrEmitter.ConfigureSigning(assembly, name)
+      }
+      catch {
+        | _ is DirectoryNotFoundException =>
+          Nemerle.Compiler.MessageMacros.FatalError (loc, "could not find directory of `" + name + "' with key pair for assembly")
+        | _ is FileNotFoundException =>
+          Nemerle.Compiler.MessageMacros.FatalError (loc, "could not find file `" + name + "' with key pair for assembly")
+      }
+    }
+
+    public AddAssemblyAttribute ([NotNull] env : GlobalEnv, [NotNull] attr : Nemerle.Compiler.Parsetree.PExpr) : void {
+      def add (phase) {
+        def suff = AttributeMacroExpansion.Suffix (MacroTargets.Assembly, phase);
+        match (MacroRegistry.lookup_macro (env, attr, suff)) {
+          | None => false
+          | Some =>
+              def expansion = AssemblyAttributeMacroExpansion (MacroTargets.Assembly, phase,
+                                                               attr, [], null, null, env);
+              AddMacroExpansion (expansion);
+              true
+        }
+      }
+      def b1 = add (MacroPhase.BeforeInheritance);
+      def b2 = add (MacroPhase.BeforeTypedMembers);
+      def b3 = add (MacroPhase.WithTypedMembers);
+      if (b1 || b2 || b3)
+        ()
+      else
+        assembly_attributes.Add (env, attr);
+    }
+
+    internal GetInformationalAssemblyAttributes() : list[SRE.CustomAttributeBuilder]
+    {
+      def attributeList = SCG.List.[SRE.CustomAttributeBuilder]();
+      def typeList = SCG.List.[System.Type]();
+      def ctorParameters = array[typeof(string)];
+
+      mutable hitFileVersion = false;
+      mutable hitAssemblyVersion = false;
+      mutable assemblyVersionString : string;
+      mutable location : Location;
+      foreach ((env, attr) in assembly_attributes)
+      {
+        /* store resolved attribute */
+        def (tc, parms) = Manager.AttributeCompiler.CheckAttribute(env, attr);
+
+        def take_string (pars) {
+          | [ <[ $(x : string) ]> ] => x
+          | _ =>
+              Nemerle.Compiler.MessageMacros.FatalError (attr.Location, "given attribute must have single string as parameter")
+        }
+
+        def addAttributeForType(type)
+        {
+          if(typeList.Contains(type))
+          {
+            Message.Warning (attr.Location, "given attribute is occurred more than once")
+          }
+          else
+          {		 
+            typeList.Add(type);
+          }
+
+        }
+        if (tc.Equals (InternalType.AssemblyCompanyAttribute_tc))
+        {
+          addAttributeForType(typeof(SR.AssemblyCompanyAttribute))
+        }
+        else if (tc.Equals (InternalType.AssemblyCopyrightAttribute_tc))
+        {
+           addAttributeForType(typeof(SR.AssemblyCopyrightAttribute)) 
+        }
+        else if (tc.Equals (InternalType.AssemblyDescriptionAttribute_tc))
+        {
+          addAttributeForType(typeof(SR.AssemblyDescriptionAttribute)) 
+        }
+        else 
+        if (tc.Equals (InternalType.AssemblyFileVersionAttribute_tc))
+        {
+           hitFileVersion = true;
+           addAttributeForType(typeof(SR.AssemblyFileVersionAttribute))
+        }
+        else
+        if (tc.Equals (InternalType.AssemblyProductAttribute_tc))
+        {
+           addAttributeForType(typeof(SR.AssemblyProductAttribute))
+        }
+        else if (tc.Equals (InternalType.AssemblyTitleAttribute_tc))
+        {
+          addAttributeForType(typeof(SR.AssemblyTitleAttribute))
+        }
+        else 
+        if (tc.Equals (InternalType.AssemblyVersionAttribute_tc))
+        {         
+          hitAssemblyVersion = true;
+          assemblyVersionString = take_string(parms);  
+          location = attr.Location;
+          //an.Version = ParseVersion(take_string(parms), attr.Location);
+        }
+        else
+        {
+
+        }
+
+      }
+      
+      when(!hitFileVersion && hitAssemblyVersion)
+      {
+        def type =  typeof(SR.AssemblyFileVersionAttribute);
+        def ctor = type.GetConstructor(ctorParameters);
+        def version = ParseVersion(assemblyVersionString, location).ToString();
+        def ctorArgs = array[version];
+        SRE.CustomAttributeBuilder(ctor, ctorArgs) |> attributeList.Add;
+        
+      }
+      attributeList.:NToList();
+
+    }
+
+    ParseVersion  (versionString : string, location : Location) : SY.Version
+    {
+      _ = this;
+        // spec for parsing version is quite interesting
+          // http://msdn.microsoft.com/library/en-us/cpref/html/frlrfsystemreflectionassemblyversionattributeclassctortopic.asp
+      def ver = NString.Split (versionString, array ['.']);
+
+      mutable version_object = null;
+      try
+      {
+        def verint = ver.Map(x => if (x == "*") -1 else (SY.UInt16.Parse(x) :> int));
+
+        version_object =
+                          match (verint) {
+                            | [x1] => SY.Version (x1.ToString ())
+                            | [x1, x2] => SY.Version (x1, x2)
+                            | [x1, x2, -1] =>
+                                def spanBuild = SY.DateTime.Now.Subtract (SY.DateTime (2000, 1, 1));
+                                def spanRevision = SY.DateTime.Now.Subtract (SY.DateTime.Today);
+                                SY.Version (x1, x2, spanBuild.Days, (spanRevision.Ticks / 20000000) :> int)
+                            | [x1, x2, x3] => SY.Version (x1, x2, x3)
+                            | [x1, x2, x3, -1] =>
+                                def spanRevision = SY.DateTime.Now.Subtract (SY.DateTime.Today);
+                                SY.Version (x1, x2, x3, (spanRevision.Ticks / 20000000) :> int)
+                            | [x1, x2, x3, x4] => SY.Version (x1, x2, x3, x4)
+                            | _ =>
+                                Message.Error (location, "invalid format of version attribute");
+                                SY.Version ();
+                          }
+      }
+      catch {
+        | _ is SY.OverflowException =>
+          Message.Error (location, "wrong format of version attribute");
+          version_object = SY.Version ();
+      }
+      version_object;
+    }
+    internal CreateAssemblyName () : SR.AssemblyName
+    {
+      /* create an assembly name and set its properties according to defined
+         global assembly attributes */
+      def an = SR.AssemblyName ();
+
+      when (Manager.Options.StrongAssemblyKeyName != null) {
+        ConfigureSigning(Location.Default, an, Manager.Options.StrongAssemblyKeyName);
+      }
+
+      foreach ((env, attr) in assembly_attributes)
+      {
+        /* store resolved attribute */
+        def (tc, parms) = Manager.AttributeCompiler.CheckAttribute (env, attr);
+
+        def take_string (pars) {
+          | [ <[ $(x : string) ]> ] => x
+          | _ =>
+              Nemerle.Compiler.MessageMacros.FatalError (attr.Location, "given attribute must have single string as parameter")
+        }
+        if (tc.Equals (InternalType.AssemblyVersionAttribute_tc))
+        {         
+          an.Version = ParseVersion(take_string(parms), attr.Location);
+        }
+        else if (tc.Equals (InternalType.AssemblyKeyFileAttribute_tc))
+             {
+               def key = take_string (parms);
+               if (ClrEmitter.HasSigningKey)
+                 Message.Warning (attr.Location, "AssemblyKeyFile attribute will be ignored, as key file was already specified")
+               else
+                 when (key != "") ConfigureSigning(attr.Location, an, key);
+             }
+             else when (tc.Equals (InternalType.AssemblyCultureAttribute_tc))
+                    an.CultureInfo = SY.Globalization.CultureInfo (take_string (parms));
+      }
+      an
+    }
+  }
