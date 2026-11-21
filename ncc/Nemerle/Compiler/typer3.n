@@ -31,6 +31,7 @@ using Nemerle.Utility;
 using PT = Nemerle.Compiler.Parsetree;
 using PExpr = Nemerle.Compiler.Parsetree.PExpr;
 using Nemerle.Compiler.Typedtree;
+using Nemerle.Imperative;
 using Nemerle.Compiler.SolverMacros;
 using Nemerle.Compiler.AST;
 using Nemerle.Compiler.ClassMembers;
@@ -135,6 +136,8 @@ using Nemerle.Compiler.Utility;
     mutable closure_parms : Hashtable [int, LocalValue];
     /// a function value made, by its function (a shared guard's function, emitted twice, is made once)
     functional_values : System.Collections.Generic.Dictionary [int, TExpr] = System.Collections.Generic.Dictionary ();
+    mutable owned_capture_fields : Hashtable[LocalValue,IField]=Hashtable();
+    mutable owned_closure_state : IField;
     /// In the MoveNext of a local function that is an iterator (an async lambda's): the fields of the enumerator that
     /// keep the closures of the functions around it (its own closure is the enumerator, `this').
     mutable enumerator_parents : Hashtable [int, IField];
@@ -159,6 +162,8 @@ using Nemerle.Compiler.Utility;
     {
       this (null, meth, pt, pt2);
     }
+
+    internal ApplySubstitution(substitution : Subst) : void {current_subst=substitution;}
 
 
     this (parent : Typer3, meth : MethodBuilder, pt : Typer = null, pt2 : Typer2 = null)
@@ -210,6 +215,24 @@ using Nemerle.Compiler.Utility;
     }
 
 
+    GuardOwnedInvocation(body : TExpr) : TExpr
+    {
+      when(owned_closure_state==null) return body;
+      def receiver=TExpr.This(local_function_type.GetMemType());
+      def state=TExpr.FieldMember(receiver.FixedType().TypeOfMember(owned_closure_state),receiver,owned_closure_state);
+      def enter=SingleMemberLookup(owned_closure_state.GetMemType().TypeInfo,"Enter") :> IMethod;
+      def disposable=match(Manager.CoreEnv.LookupType(["System","IDisposable"]))
+      { | Some(type) => type | _ => Nemerle.Compiler.UtilMacros.ice("missing IDisposable") };
+      def type=disposable.GetMemType();
+      def lease=LocalValue(current_local_fun,Util.tmpname("owned_closure_lease"),type,LocalValue.Kind.Plain(),false);
+      lease.Register(); lease.UseFrom(current_local_fun);
+      def acquire=TExpr.Call(type,TExpr.MethodRef(state.FixedType().TypeOfMember(enter),state,enter,[],false),[],false);
+      def dispose=SingleMemberLookup(disposable,"Dispose") :> IMethod;
+      def release=TExpr.Call(InternalType.Void,TExpr.MethodRef(dispose.GetMemType(),PlainRef(lease),dispose,[],false),[],false);
+      current_local_fun.uses_try_block=true;
+      TExpr.DefValIn(body.Type,lease,acquire,TExpr.TryFinally(body.Type,body,release))
+    }
+
     public Run () : void
     {
       when (ptyper != null)
@@ -225,7 +248,7 @@ using Nemerle.Compiler.Utility;
           | FunBody.Typed (originalBody) =>
             Nemerle.Compiler.UtilMacros.locate (originalBody.Location, {
             // FIXME?: Typed3
-            def body = BuildRevSequence (Walk(originalBody) :: initializers);
+            def body = GuardOwnedInvocation(BuildRevSequence (Walk(originalBody) :: initializers));
             def expr = TExpr.Label (body.Type, start_label, body);
             def expr =
               if (current_subst == null || current_subst.IsEmpty)
@@ -234,7 +257,13 @@ using Nemerle.Compiler.Utility;
                 SubstExpr (expr);
             unless (Message.SeenError)
               expr.CheckAfterT3 ();
-            current_local_fun.body = FunBody.Typed (expr);
+            // An inlined local function is not an emitted CLR body. Protect
+            // its accesses in the enclosing method after all inlining; an
+            // inner guard could put an iterator resume label inside a new EH
+            // region that its dispatch cannot legally enter.
+            def synchronized=if(the_method==null) expr else
+              Nemerle.Compiler.synchronization_lowering.SynchronizationLowering(Manager,current_local_fun,the_method.DeclaringType,start_label,the_method).Run(expr);
+            current_local_fun.body = FunBody.Typed (synchronized);
             when (Manager.Options.ShouldDump (current_local_fun))
               Message.Debug ($ "after T3: $CurrentType.$(current_local_fun.Name) "
                                "-> $(current_local_fun.ReturnType) : $body\n");
@@ -333,7 +362,7 @@ using Nemerle.Compiler.Utility;
       def fh_len = fh.Parameters.Length - closure_parm_count;
       if (parms.Length == 1 && fh_len > 1)
       {
-        def tupled = parms.Head.expr;
+        mutable tupled = parms.Head.expr;
         def cache =
           LocalValue (current_local_fun, Util.tmpname ("tupl_cache"),
                       tupled.Type, LocalValue.Kind.Plain (),
@@ -547,7 +576,7 @@ using Nemerle.Compiler.Utility;
       else if (current_method.is_in_closure_of != 0 && enumerator_parents != null
                && enumerator_parents.Contains (if (hd.Name == "_N_yielding_function") hd.decl.DefinedIn.id else hd.id))
       {
-        def field = enumerator_parents [if (hd.Name == "_N_yielding_function") hd.decl.DefinedIn.id else hd.id];
+        mutable field = enumerator_parents [if (hd.Name == "_N_yielding_function") hd.decl.DefinedIn.id else hd.id];
         TExpr.FieldMember (field.GetMemType (), TExpr.This (local_function_type.GetMemType ()), field)
       }
       else if (current_method.is_in_closure_of != 0)
@@ -571,7 +600,7 @@ using Nemerle.Compiler.Utility;
         }
         else
         {
-          def decl = closure_parms[hd2.id];
+          mutable decl = closure_parms[hd2.id];
           decl.UseFrom(current_local_fun);
           PlainRef(decl)
         }
@@ -581,7 +610,7 @@ using Nemerle.Compiler.Utility;
         def hd2 = if (hd.Name == "_N_yielding_function") hd.decl.DefinedIn else hd;
         Nemerle.Compiler.UtilMacros.cassert (closure_fields != null);
         Nemerle.Compiler.UtilMacros.cassert (closure_fields.Contains (hd2.id), $ "no closure for $(hd2.Name) from $(current_local_fun.Name)");
-        def field = closure_fields [hd2.id];
+        mutable field = closure_fields [hd2.id];
         // Message.Debug ($"cloref: $(hd2.name) from $(current_local_fun.name) $(field.GetMemType()) $field");
         TExpr.FieldMember (field.GetMemType (),
                            TExpr.This (local_function_type.GetMemType ()),
@@ -592,6 +621,12 @@ using Nemerle.Compiler.Utility;
 
     LocalRef (decl : LocalValue, for_store : bool = false) : TExpr
     {
+      when(!for_store && owned_capture_fields.Contains(decl))
+      {
+        mutable field=owned_capture_fields[decl];
+        def receiver=TExpr.This(local_function_type.GetMemType());
+        return TExpr.FieldMember(receiver.FixedType().TypeOfMember(field),receiver,field);
+      }
       // Message.Debug ($"local ref $decl $(decl.GetHashCode ()) $for_store");
       def decl =
         if (Redirects.Contains (decl))
@@ -790,7 +825,7 @@ using Nemerle.Compiler.Utility;
       }
 
       if (can_cache) {
-        def field = StaticProxies [meth];
+        mutable field = StaticProxies [meth];
         StaticRef (field)
       } else {
         def field = SingleMemberLookup (builder, "single_instance");
@@ -1312,7 +1347,7 @@ using Nemerle.Compiler.Utility;
         // where a dispatch goes for label `id', from within `try' `t' (null: the state machine's own dispatch)
         def next(id : int, t : TExpr) : TExpr.Goto
         {
-          def chain = chains[id] : list[TExpr];
+          mutable chain = chains[id] : list[TExpr];
           def past(c : list[TExpr]) : list[TExpr] { | c :: rest => if (same.Equals(c, t)) rest else past(rest) | [] => [] }
           def after = if (t == null) chain else past(chain);
           match (after)
@@ -1609,7 +1644,7 @@ using Nemerle.Compiler.Utility;
         _ = Manager.AsyncStateMachineTypes.Add (clo_type);
       when (kickoff != null)
       {
-        def cache = Manager.SystemTypeCache;
+        mutable cache = Manager.SystemTypeCache;
         def attribute = match (TargetAttribute (if (is_stream) "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute"
                                                                   else if (is_async) "System.Runtime.CompilerServices.AsyncStateMachineAttribute"
                                                                   else "System.Runtime.CompilerServices.IteratorStateMachineAttribute"))
@@ -1964,7 +1999,7 @@ using Nemerle.Compiler.Utility;
       mutable initializers = [];
 
       foreach (fp in current_local_fun.Parameters) {
-        def parm = fp.decl;
+        mutable parm = fp.decl;
         assert(parm != null);
 
         def parmtype = parm.Type.Fix ();
@@ -2466,6 +2501,11 @@ using Nemerle.Compiler.Utility;
       initializers = PrepareClosure ();
 
       initializers = LoadParameters () + initializers;
+      // Descendants use the invocation's ordinary display, initialized from
+      // this function object's independent capture cells.
+      foreach(capture in current_local_fun.OwnershipCaptures)
+        when(capture.Cell.InClosure && owned_capture_fields.Contains(capture.Cell))
+          initializers ::= TExpr.Assign(InternalType.Void,LocalRef(capture.Cell,for_store=true),LocalRef(capture.Cell));
 
       mutable ini = null;
       // store 'this' into closure object
@@ -2545,7 +2585,7 @@ using Nemerle.Compiler.Utility;
     {
       def (new_tp, subst) = CopyFunTyparms ();
       fn.TypeParameters = fn.TypeParameters + new_tp;
-      def closures = fn.used_closures;
+      mutable closures = fn.used_closures;
 
       // Message.Debug ($ "emit static $(fn.name) $(fn.typarms) subst=$subst");
 
@@ -2638,7 +2678,7 @@ using Nemerle.Compiler.Utility;
       def (parm_types, ret_type) =
         Option.UnSome (fn_mtype.FunReturnTypeAndParms ());
 
-      def identityClassInfo = Manager.InternalType.IdentityFunction_tc;
+      mutable identityClassInfo = Manager.InternalType.IdentityFunction_tc;
       def identityClass = FixedType.Class(identityClassInfo, parm_types + [ret_type]);
       def identityInstanceMember = match(identityClassInfo.LookupMember("Instance"))
       {
@@ -2649,10 +2689,44 @@ using Nemerle.Compiler.Utility;
       TExpr.StaticRef(fnty, identityClass, identityInstanceMember, [])
     }
 
+    PrepareOwnedFunction(builder : TypeBuilder, fn : TFunHeader, subst : Subst)
+      : list[PParameter] * list[PExpr] * list[Parm] * Hashtable[LocalValue,IField] * IField
+    {
+      mutable parms : list[PParameter]=[];
+      mutable assigns : list[PExpr]=[];
+      mutable arguments : list[Parm]=[];
+      def fields : Hashtable[LocalValue,IField]=Hashtable();
+      mutable stateField : IField=null;
+      unless(fn.OwnershipCaptures.IsEmpty)
+      {
+        def state=Macros.NewSymbol("owned_closure_state");
+        stateField=builder.DefineAndReturn(<[ decl:
+          private $(state : name) : Nemerle.ownership_runtime.OwnershipClosureState;
+        ]>) :> IField;
+        assigns=[<[ this.$(state : name)=Nemerle.ownership_runtime.OwnershipClosureState.Create() ]>];
+        foreach(capture in fn.OwnershipCaptures)
+        {
+          def name=Macros.NewSymbol("owned_capture");
+          def type=FixType(capture.CellType,subst);
+          fields[capture.Cell]=builder.DefineAndReturn(<[ decl: private $(name : name) : $(type : typed); ]>) :> IField;
+          parms=parms+[<[ parameter: $(name : name) : $(type : typed) ]>];
+          assigns=assigns+[<[ this.$(name : name) = $(name : name) ]>,
+            <[ this.$(state : name).Add(this.$(name : name)) ]>];
+          def create=SingleMemberLookup(capture.CellType.tycon,"Create") :> IMethod;
+          def function=TExpr.StaticRef(capture.CellType.TypeOfMember(create),capture.CellType,create,[]);
+          def source=Walk(capture.SourceExpression ?? PlainRef(capture.Source));
+          arguments=arguments+[Parm(TExpr.Call(capture.CellType,function,[Parm(source)],false))];
+        }
+        assigns=assigns+[<[ this.$(state : name).Activate() ]>];
+        builder.Define(<[ decl: public Dispose() : void { this.$(state : name).Dispose(); } ]>);
+      }
+      (parms,assigns,arguments,fields,stateField)
+    }
+
     EmitFunctionalValue (fn : TFunHeader, children : Queue [Typer3]) : TExpr
     {
       Manager.Stats.FirstClassFunctions++;
-      def closures = fn.used_closures;
+      mutable closures = fn.used_closures;
 
       Nemerle.Compiler.UtilMacros.cassert (fn.TypeParameters.IsEmpty, $"should be handled in T2, $(fn.Name)");
 
@@ -2698,14 +2772,20 @@ using Nemerle.Compiler.Utility;
 
       //Message.Debug ($"lambda: $lambda_name $new_tp : $lambda_base_type");
 
-      def builder = CurrentType.DefineNestedType (<[ decl:
+      def declaration=if(fn.OwnershipCaptures.IsEmpty) <[ decl:
         private sealed class $(lambda_name : name) : $(lambda_base_type : typed)
         {
           public override sealed $(apply_name : dyn) (.. $formal_parms) : $(fix_type (ret_type) : typed)
           {
           }
         }
-      ]>, false);
+      ]> else <[ decl:
+        private sealed class $(lambda_name : name) : $(lambda_base_type : typed), Nemerle.ownership_runtime.IOwnedClosure
+        {
+          public override sealed $(apply_name : dyn) (.. $formal_parms) : $(fix_type(ret_type) : typed) {}
+        }
+      ]>;
+      def builder = CurrentType.DefineNestedType(declaration,false);
       builder.DisableImplicitConstructor();
       builder.forced_typarms = new_tp;
       builder.is_lambda = true;
@@ -2713,13 +2793,13 @@ using Nemerle.Compiler.Utility;
 
       def clo_fields = Hashtable();
 
-      def (parms, assigns) =
+      def (closureParms, closureAssigns) =
         NList.Split(closures.Map(
           fun (hd)
           {
             def name = Macros.NewSymbol(hd.Name + "_closure");
             Nemerle.Compiler.UtilMacros.cassert(hd.closure_type != null, $"null closure for $(hd.Name)");
-            def clo_type = hd.closure_type;
+            mutable clo_type = hd.closure_type;
             //Message.Debug ($"add field $name to $lambda_name : $clo_type --> $(fix_type (clo_type)) new_tp=$new_tp $local_function_type->$(local_function_type.TypeParameters) $current_method->$(current_method.typarms)");
             def field = builder.DefineAndReturn(<[ decl: mutable $(name : name) : $(fix_type(clo_type) : typed) ]>) :> IField;
             clo_fields[hd.id] = field;
@@ -2727,6 +2807,9 @@ using Nemerle.Compiler.Utility;
              <[ this.$(name : name) = $(name : name) ]>)
           }));
 
+      def (ownedParms,ownedAssigns,captureArguments,ownedFields,stateField)=PrepareOwnedFunction(builder,fn,subst);
+      def parms=closureParms+ownedParms;
+      def assigns=closureAssigns+ownedAssigns;
       def ctor = builder.DefineAndReturn(<[ decl:
         public this(.. $parms)
         {
@@ -2751,13 +2834,15 @@ using Nemerle.Compiler.Utility;
 
       def child = Typer3(this, the_method);
       child.closure_fields = clo_fields;
+      child.owned_capture_fields=ownedFields;
+      child.owned_closure_state=stateField;
       child.current_subst = subst;
       children.Push(child);
 
       builder.MarkWithSpecialName();
       builder.Compile();
 
-      def ctor_parms = closures.Map(fun(hd) { Parm(ClosureRef(hd)) });
+      def ctor_parms = closures.Map(fun(hd) { Parm(ClosureRef(hd)) })+captureArguments;
 
       def from_type = FixedType.Class(builder, FunAndClassTyparmsRefs());
       def ctorty =
@@ -2781,7 +2866,7 @@ using Nemerle.Compiler.Utility;
     /// keeps the closures it uses, and its method (with the lambda's parameters, ref and out kept), for the delegate.
     EmitRefLambda (fn : TFunHeader, children : Queue [Typer3]) : TExpr * IMethod * FixedType
     {
-      def closures = fn.used_closures;
+      mutable closures = fn.used_closures;
       Nemerle.Compiler.UtilMacros.cassert (fn.TypeParameters.IsEmpty, $"should be handled in T2, $(fn.Name)");
       def (new_tp, subst) = CopyFunTyparms (add_class_tyvars = true);
       def fix_type (t) { FixType (t, subst) }
@@ -2789,21 +2874,27 @@ using Nemerle.Compiler.Utility;
       def formal_parms = fn.Parameters.Map (fp =>
         <[ parameter: $(fp.decl.Name : dyn) : $(fix_type (if (fp.kind != ParmKind.Normal) fp.ty else fp.decl.Type) : typed) ]>);
       def lambda_name = Macros.NewSymbol (fn.Name + "_");
-      def builder = CurrentType.DefineNestedType (<[ decl:
+      def declaration=if(fn.OwnershipCaptures.IsEmpty) <[ decl:
         private sealed class $(lambda_name : name)
         {
           public Invoke (.. $formal_parms) : $(fix_type (fn.ReturnType) : typed)
           {
           }
         }
-      ]>, false);
+      ]> else <[ decl:
+        private sealed class $(lambda_name : name) : Nemerle.ownership_runtime.IOwnedClosure
+        {
+          public Invoke(..$formal_parms) : $(fix_type(fn.ReturnType) : typed) {}
+        }
+      ]>;
+      def builder = CurrentType.DefineNestedType(declaration,false);
       builder.DisableImplicitConstructor();
       builder.forced_typarms = new_tp;
       builder.is_lambda = true;
       builder.FixupDefinedClass();
 
       def clo_fields = Hashtable();
-      def (parms, assigns) =
+      def (closureParms, closureAssigns) =
         NList.Split(closures.Map(fun (hd)
           {
             def name = Macros.NewSymbol(hd.Name + "_closure");
@@ -2811,12 +2902,17 @@ using Nemerle.Compiler.Utility;
             clo_fields[hd.id] = field;
             (<[ parameter: $(name : name) : $(fix_type(hd.closure_type) : typed) ]>, <[ this.$(name : name) = $(name : name) ]>)
           }));
+      def (ownedParms,ownedAssigns,captureArguments,ownedFields,stateField)=PrepareOwnedFunction(builder,fn,subst);
+      def parms=closureParms+ownedParms;
+      def assigns=closureAssigns+ownedAssigns;
       def ctor = builder.DefineAndReturn(<[ decl: public this(.. $parms) { { .. $assigns } } ]>);
 
       def the_method = SingleMemberLookup(builder, "Invoke") :> MethodBuilder;
       the_method.PrepareForEmission(fn, subst);
       def child = Typer3(this, the_method);
       child.closure_fields = clo_fields;
+      child.owned_capture_fields=ownedFields;
+      child.owned_closure_state=stateField;
       child.current_subst = subst;
       children.Push(child);
       builder.MarkWithSpecialName();
@@ -2824,7 +2920,7 @@ using Nemerle.Compiler.Utility;
 
       def from_type = FixedType.Class(builder, FunAndClassTyparmsRefs());
       def ctor_ref = TExpr.StaticRef(from_type.TypeOfMember(ctor), from_type, ctor, []);
-      (TExpr.Call(from_type, ctor_ref, closures.Map(hd => Parm(ClosureRef(hd))), false), the_method, from_type)
+      (TExpr.Call(from_type, ctor_ref, closures.Map(hd => Parm(ClosureRef(hd)))+captureArguments, false), the_method, from_type)
     }
 
 
@@ -3192,7 +3288,7 @@ using Nemerle.Compiler.Utility;
       // This code adds break point at the end of the match expr.
       when (Manager.Options.EmitDebug && m.Location.IsSourceAvailable)
       {
-        def l  = m.Location;
+        mutable l  = m.Location;
         def dl = Location (l.FileIndex, l.EndLine, l.EndColumn - 1, l.EndLine, l.EndColumn);
         def di = TExpr.DebugInfo (dl, null, TExpr.Literal (dl, InternalType.Void, Literal.Void ()), null);
 
@@ -3303,7 +3399,7 @@ using Nemerle.Compiler.Utility;
                 fun (parm, fp)
                   {
                     assert(parm.kind == ParmKind.Normal);
-                    def ty = fp.ty;
+                    mutable ty = fp.ty;
                     def conv = CheckedConversion (parm.expr, ty);
                     (fp.decl, conv)
                   });

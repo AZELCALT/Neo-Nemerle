@@ -1,0 +1,589 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.typer2;
+using Nemerle.Compiler.ownership_contracts;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+internal sealed class EffectReturnTarget
+{
+  public Slot : LocalValue;
+  public Function : LocalValue;
+  public Scope : LocalValue;
+  public this(slot : LocalValue, function : LocalValue, scope : LocalValue) {Slot=slot;Function=function;Scope=scope;}
+}
+
+// Direct-style expressions become explicit computations. Native CLR calls stay
+// native; resumable source calls use their separately emitted computation entry.
+// No exception is used to capture or replay an opaque CLR frame.
+internal sealed class EffectCps
+{
+  ctx : Typer;
+  runtime : TypeInfo;
+  step : FixedType;
+  locals : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
+  labels : SCG.Dictionary[int,LocalValue]=SCG.Dictionary();
+  labelScopes : SCG.Dictionary[int,LocalValue]=SCG.Dictionary();
+  returns : SCG.Dictionary[int,EffectReturnTarget]=SCG.Dictionary();
+  resumptions : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
+  functions : SCG.Dictionary[LocalValue,TFunHeader]=SCG.Dictionary();
+  mutable currentException : TExpr;
+  resumable : (TExpr.Call * TFunHeader) -> TExpr;
+
+  public this(ctx : Typer, resumable : (TExpr.Call * TFunHeader) -> TExpr)
+  {
+    this.ctx=ctx; this.resumable=resumable;
+    runtime=Lookup(["Nemerle","effect_runtime","EffectComputation"]);
+    step=Lookup(["Nemerle","effect_runtime","EffectStep"]).GetMemType();
+  }
+
+  Lookup(name : list[string]) : TypeInfo
+  {match(ctx.Manager.CoreEnv.LookupType(name))
+    { | Some(type) => type | _ => Nemerle.Compiler.MessageMacros.FatalError("the runtime is missing source effect support"); null }}
+
+  public BindLocal(source : LocalValue, target : LocalValue) : void {locals[source]=target;}
+  Ref(local : LocalValue) : TExpr {TExpr.LocalRef(local.Type,local)}
+  Void() : TExpr {TExpr.Literal(ctx.Manager.InternalType.Void,Literal.Void())}
+  ArrayValue(type : TypeVar, values : list[TExpr]) : TExpr
+  {TExpr.Array(type,values,[TExpr.Literal(ctx.Manager.InternalType.Int32,Literal.FromInt(values.Length))])}
+  IsVoid(type : TypeVar) : bool {type.Hint is Some(FixedType.Void)}
+  Local(owner : TFunHeader, type : TypeVar) : LocalValue
+  {
+    def local=LocalValue(owner,Util.tmpname("effect_value"),type,LocalValue.Kind.Plain(),true);
+    local.UseFrom(owner); local
+  }
+
+  Call(name : string, arguments : list[TExpr], typeArguments : list[TypeVar]=null) : TExpr
+  {RuntimeValue(name,arguments,step,typeArguments)}
+
+  RuntimeValue(name : string, arguments : list[TExpr], result : TypeVar, typeArguments : list[TypeVar]=null) : TExpr
+  {
+    def types=typeArguments ?? [];
+    def method=match(runtime.LookupMember(name).Find(member=>member is IMethod
+      && (member :> IMethod).GetParameters().Length==arguments.Length
+      && (member :> IMethod).Header.TypeParameters.Length==types.Length))
+    { | Some(member) => member :> IMethod | _ => Nemerle.Compiler.MessageMacros.FatalError("missing source effect runtime operation: "+name); null };
+    def signature=FixedType.ConstructFunctionType(arguments.Map(value=>value.Type),result);
+    TExpr.Call(result,TExpr.StaticRef(signature,runtime.GetMemType() :> FixedType.Class,method,types),
+      arguments.Map(value=>Parm(ParmKind.Normal,value,"",value.Type)),false)
+  }
+
+  Result(value : TExpr) : TExpr
+  {if(IsVoid(value.Type)) TExpr.Sequence(step,value,Call("Result",[])) else Call("Result",[value],[value.Type])}
+
+  Frame(owner : TFunHeader, arguments : list[TypeVar], build : (list[TExpr] * TFunHeader) -> TExpr) : TExpr
+  {
+    def parameters=arguments.Map(type=>TParameter(Util.tmpname("effect_argument"),0,type,AttributesAndModifiers(),ParmKind.Normal));
+    def header=TFunHeader(owner.Location,Util.tmpname("effect_continuation"),step,Location.Default,parameters,[],owner.tenv);
+    def references=parameters.Map(parameter=>
+    {
+      parameter.decl=LocalValue(header,parameter.Name,parameter.Type,LocalValue.Kind.FunParm(ParmKind.Normal),false);
+      parameter.decl.UseFrom(header); Ref(parameter.decl)
+    });
+    def type=FixedType.ConstructFunctionType(header);
+    def declaration=LocalValue(owner,header.Name,type,LocalValue.Kind.Function(header,owner::owner.GetParents()),false);
+    declaration.UseFrom(owner);
+    header.decl=declaration;
+    header.body=FunBody.Typed(build(references,header));
+    TExpr.DefFunctionsIn(type,[header],TExpr.LocalFunRef(type,declaration,[]))
+  }
+
+  Native(value : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    when(IsVoid(value.Type)) return TExpr.Sequence(step,value,next(Void(),owner));
+    // Save even a local read before evaluating a later argument or suspending.
+    // Otherwise its expression would be reevaluated after a resumption.
+    def saved=Local(owner,value.Type);
+    TExpr.DefValIn(step,saved,value,next(Ref(saved),owner))
+  }
+
+  Bind(computation : TExpr, type : TypeVar, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    def continuation=Frame(owner,[ctx.Manager.InternalType.Object],(arguments,frame)=>
+    {
+      def value=if(IsVoid(type)) Void() else TExpr.TypeConversion(type,arguments.Head,type,ConversionKind.DownCast(false));
+      Native(value,frame,next)
+    });
+    Call("Bind",[computation,continuation])
+  }
+
+  Many(values : list[TExpr], owner : TFunHeader, next : (list[TExpr] * TFunHeader) -> TExpr) : TExpr
+  {
+    match(values)
+    {
+      | [] => next([],owner)
+      | first::rest => Lower(first,owner,(value,frame)=>Many(rest,frame,(remaining,last)=>next(value::remaining,last)))
+    }
+  }
+
+  public Complete(expression : TExpr, owner : TFunHeader) : TExpr
+  {
+    // Constructing a computation does not run any user code. The runner enters
+    // the thunk, including its native exceptions, under the active handlers.
+    Call("Delay",[Frame(owner,[],(_,frame)=>Lower(expression,frame,(value,_)=>Result(value)))])
+  }
+
+  public RunComplete(expression : TExpr, owner : TFunHeader) : TExpr
+  {
+    def computation=Complete(expression,owner);
+    if(IsVoid(expression.Type)) RuntimeValue("RunVoid",[computation],expression.Type)
+    else RuntimeValue("Run",[computation],expression.Type,[expression.Type])
+  }
+
+  Jump(declaration : LocalValue, scope : LocalValue=null) : TExpr
+  {
+    def target=TExpr.LocalFunRef(declaration.Type,declaration,[]);
+    if(scope==null) Call("Delay",[target]) else Call("Exit",[Ref(scope),target])
+  }
+
+  ReturnJump(target : EffectReturnTarget, value : TExpr, owner : TFunHeader) : TExpr
+  {
+    def invoke=TExpr.Call(step,TExpr.LocalFunRef(target.Function.Type,target.Function,[]),[Parm(value)],false);
+    Call("Exit",[Ref(target.Scope),Frame(owner,[],(_,_)=>invoke)])
+  }
+
+  ReturnBlock(slot : LocalValue, body : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    match(Nemerle.Compiler.ownership.Ownership.Strip(body))
+    {
+      | TExpr.Sequence(TExpr.Assign(TExpr.LocalRef(store),value),TExpr.Label(id,TExpr.LocalRef(read)))
+          when store.Equals(slot) && read.Equals(slot) =>
+        when(IsVoid(slot.Type)) return Label(id,Void(),value,owner,next);
+        def parameter=TParameter(Util.tmpname("effect_returned"),0,slot.Type,AttributesAndModifiers(),ParmKind.Normal);
+        def header=TFunHeader(body.Location,Util.tmpname("effect_return"),step,Location.Default,[parameter],[],owner.tenv);
+        parameter.decl=LocalValue(header,parameter.Name,parameter.Type,LocalValue.Kind.FunParm(ParmKind.Normal),false);
+        parameter.decl.UseFrom(header);
+        def type=FixedType.ConstructFunctionType(header);
+        def function=LocalValue(owner,header.Name,type,LocalValue.Kind.Function(header,owner::owner.GetParents()),false);
+        function.UseFrom(owner);header.decl=function;
+        header.body=FunBody.Typed(next(Ref(parameter.decl),header));
+        def scopeType=Lookup(["Nemerle","effect_runtime","EffectControlScope"]).GetMemType();
+        def scope=Local(owner,scopeType);
+        def target=EffectReturnTarget(slot,function,scope);
+        mutable previous;
+        def hadPrevious=returns.TryGetValue(id,out previous);
+        returns[id]=target;
+        try
+        {
+          // A return value is passed into its branch, never through a shared
+          // mutable compiler result cell retained by multiple resumptions.
+          def enter=Call("Delay",[Frame(owner,[],(_,frame)=>Lower(value,frame,(result,last)=>ReturnJump(target,result,last)))]);
+          TExpr.DefValIn(step,scope,RuntimeValue("NewScope",[],scopeType),
+            TExpr.DefFunctionsIn(step,[header],Call("Scope",[Ref(scope),enter])))
+        }
+        finally {if(hadPrevious) returns[id]=previous; else _=returns.Remove(id);}
+      | _ => null
+    }
+  }
+
+  Label(id : int, body : TExpr, first : TExpr, owner : TFunHeader,
+        next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    def header=TFunHeader(body.Location,Util.tmpname("effect_label"),step,Location.Default,[],[],owner.tenv);
+    def type=FixedType.ConstructFunctionType(header);
+    def declaration=LocalValue(owner,header.Name,type,LocalValue.Kind.Function(header,owner::owner.GetParents()),false);
+    declaration.UseFrom(owner); header.decl=declaration;
+    def scopeType=Lookup(["Nemerle","effect_runtime","EffectControlScope"]).GetMemType();
+    def scope=Local(owner,scopeType);
+    mutable previous;
+    def hadPrevious=labels.TryGetValue(id,out previous);
+    mutable previousScope;
+    def hadScope=labelScopes.TryGetValue(id,out previousScope);
+    labels[id]=declaration;
+    labelScopes[id]=scope;
+    try
+    {
+      header.body=FunBody.Typed(Lower(body,header,next));
+      def enter=if(first==null) Jump(declaration) else
+        Call("Delay",[Frame(owner,[],(_,frame)=>Lower(first,frame,(_,_)=>Jump(declaration,scope)))]);
+      TExpr.DefValIn(step,scope,RuntimeValue("NewScope",[],scopeType),
+        TExpr.DefFunctionsIn(step,[header],Call("Scope",[Ref(scope),enter])))
+    }
+    finally
+    {
+      if(hadPrevious) labels[id]=previous; else _=labels.Remove(id);
+      if(hadScope) labelScopes[id]=previousScope; else _=labelScopes.Remove(id);
+    }
+  }
+
+  Lower(expression : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    match(expression)
+    {
+      | TExpr.LocalRef(local) =>
+        when(resumptions.ContainsKey(local)) Message.Error(expression.Location,"an escaping resumption requires an effect-qualified callable contract");
+        mutable replacement;
+        Native(if(locals.TryGetValue(local,out replacement)) Ref(replacement) else expression,owner,next)
+      | TExpr.LocalFunRef(local,_) =>
+        when(functions.ContainsKey(local))
+          Message.Error(expression.Location,"an escaping resumable local function requires an effect-qualified callable contract");
+        Native(expression,owner,next)
+      | TExpr.This | TExpr.Base | TExpr.Literal | TExpr.TypeOf | TExpr.DefaultValue
+      | TExpr.StaticRef | TExpr.OpCode | TExpr.MethodOf | TExpr.CtorOf | TExpr.FieldOf => Native(expression,owner,next)
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => Lower(inner,owner,next)
+      | TExpr.Sequence(first,TExpr.Label(id,body)) => Label(id,body,first,owner,next)
+      | TExpr.Sequence(first,last) =>
+        match(Nemerle.Compiler.ownership.Ownership.Strip(first),Nemerle.Compiler.ownership.Ownership.Strip(last))
+        {
+          | (TExpr.Assign(TExpr.LocalRef(slot),value),TExpr.Goto(id,_)) =>
+            mutable target;
+            when(returns.TryGetValue(id,out target) && target.Slot.Equals(slot))
+              return Lower(value,owner,(result,frame)=>ReturnJump(target,result,frame));
+          | _ => ();
+        }
+        Lower(first,owner,(_,frame)=>Lower(last,frame,next))
+      | TExpr.Label(id,body) => Label(id,body,null,owner,next)
+      | TExpr.Goto(id,_) =>
+        mutable target;
+        if(labels.TryGetValue(id,out target)) Jump(target,labelScopes[id])
+        else {Message.Error(expression.Location,"the resumable jump has no enclosing continuation label");Call("Result",[])}
+      | TExpr.DefValIn(source,value,body) =>
+        when(value is TExpr.DefaultValue)
+        {def block=ReturnBlock(source,body,owner,next);when(block!=null) return block;}
+        Lower(value,owner,(value,frame)=>
+        {
+          def local=Local(frame,source.Type);
+          mutable previous;
+          def hadPrevious=locals.TryGetValue(source,out previous);
+          locals[source]=local;
+          def rest=try {Lower(body,frame,next)}
+            finally {if(hadPrevious) locals[source]=previous; else _=locals.Remove(source);};
+          TExpr.DefValIn(step,local,value,rest)
+        })
+      | TExpr.TypeConversion(inner,type,kind,location) => Lower(inner,owner,(value,frame)=>
+          Native(TExpr.TypeConversion(expression.Type,value,type,kind,location),frame,next))
+      | TExpr.FieldMember(receiver,field) => Lower(receiver,owner,(value,frame)=>
+          Native(TExpr.FieldMember(expression.Type,value,field),frame,next))
+      | TExpr.TupleIndexer(receiver,index,length) => Lower(receiver,owner,(value,frame)=>
+          Native(TExpr.TupleIndexer(expression.Type,value,index,length),frame,next))
+      | TExpr.ArrayIndexer(receiver,indices) => Many(receiver::indices,owner,(values,frame)=>
+          Native(TExpr.ArrayIndexer(expression.Type,values.Head,values.Tail),frame,next))
+      | TExpr.Tuple(values) => Many(values,owner,(values,frame)=>Native(TExpr.Tuple(expression.Type,values),frame,next))
+      | TExpr.Array(values,dimensions) => Many(dimensions+values,owner,(all,frame)=>
+          Native(TExpr.Array(expression.Type,all.ChopFirstN(dimensions.Length),all.FirstN(dimensions.Length)),frame,next))
+      | TExpr.HasType(value,type) => Lower(value,owner,(value,frame)=>
+          Native(TExpr.HasType(expression.Type,value,type),frame,next))
+      | TExpr.Match(subject,cases) => Lower(subject,owner,(value,frame)=>
+        {
+          mutable alternatives : list[Pattern*TExpr*list[LocalValue*TExpr]*TExpr]=[];
+          foreach(branch in cases)
+            foreach((pattern,guard,assignments) in branch.patterns)
+              alternatives ::= (pattern,guard,assignments,branch.body);
+          MatchCases(value,alternatives.Rev(),frame,next)
+        })
+      | TExpr.If(condition,yes,no,yesLocation,noLocation) => Lower(condition,owner,(value,frame)=>
+          TExpr.If(step,value,Lower(yes,frame,next),Lower(no,frame,next),yesLocation,noLocation))
+      | TExpr.Throw(null) =>
+        if(currentException!=null) Call("Rethrow",[currentException])
+        else {Message.Error(expression.Location,"a resumable rethrow has no active catch");Call("Result",[])}
+      | TExpr.Throw(error) => Lower(error,owner,(value,_)=>Call("Raise",[value]))
+      | TExpr.Try(body,cases) =>
+        def exceptionType=Lookup(["System","Exception"]).GetMemType();
+        def handler=Frame(owner,[exceptionType],(arguments,frame)=>CatchCases(cases,arguments.Head,frame));
+        Bind(Call("Catch",[Complete(body,owner),handler]),expression.Type,owner,next)
+      | TExpr.TryFinally(body,cleanup) =>
+        def finish=Frame(owner,[],(_,frame)=>Lower(cleanup,frame,(value,_)=>Result(value)));
+        Bind(Call("Finally",[Complete(body,owner),finish]),expression.Type,owner,next)
+      | TExpr.HandleEffect(body,clauses) => Handle(expression.Type,body,clauses,owner,next)
+      | TExpr.DefFunctionsIn(declarations,body) => LocalFunctions(declarations,body,owner,next)
+      | TExpr.Assign(target,value) => Assign(target,value,owner,next)
+      | TExpr.Call as call => Invoke(call,owner,next)
+      | TExpr.SelfTailCall(function,arguments) => Invoke(TExpr.Call(expression.Type,function,arguments,false),owner,next,tail=true)
+      | _ =>
+        Message.Error(expression.Location,"source effect lowering has not handled this control-flow node: "+expression.GetType().Name);
+        Call("Result",[])
+    }
+  }
+
+  RewritePattern(pattern : Pattern, owner : TFunHeader) : Pattern
+  {
+    pattern.Walk(node=>
+      match(node)
+      {
+        | Pattern.As(child,source) =>
+          def local=Local(owner,source.Type);
+          locals[source]=local;
+          Pattern.As(node.Location,RewritePattern(child,owner),local)
+        | _ => null
+      })
+  }
+
+  MatchCases(subject : TExpr, alternatives : list[Pattern*TExpr*list[LocalValue*TExpr]*TExpr],
+             owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    match(alternatives)
+    {
+      | [] => Call("MatchFailure",[])
+      | (pattern,guard,assignments,body)::rest =>
+        // Both pattern failure and guard failure share this entry. Duplicating
+        // the remaining cases here would grow generated methods exponentially.
+        def remaining=Frame(owner,[],(_,frame)=>MatchCases(subject,rest,frame,next));
+        def remainingLocal=Local(owner,remaining.Type);
+        def fallbackStep() : TExpr {Call("Delay",[Ref(remainingLocal)])}
+        def savedBindings=SCG.Dictionary.[LocalValue,LocalValue](locals);
+        mutable rewritten : Pattern=null;
+        mutable matched : TExpr=null;
+        try
+        {
+          rewritten=RewritePattern(pattern,owner);
+          def initialize(pending : list[LocalValue*TExpr], frame : TFunHeader) : TExpr
+          {
+            match(pending)
+            {
+              | [] => Lower(body,frame,next)
+              | (source,value)::remaining => Lower(value,frame,(value,last)=>
+                {
+                  def local=Local(last,source.Type);
+                  mutable previous;
+                  def hadPrevious=locals.TryGetValue(source,out previous);
+                  locals[source]=local;
+                  def rest=try {initialize(remaining,last)}
+                    finally {if(hadPrevious) locals[source]=previous; else _=locals.Remove(source);};
+                  TExpr.DefValIn(step,local,value,rest)
+                })
+            }
+          }
+          matched=Lower(guard ?? TExpr.TrueLiteral(ctx.Manager),owner,(condition,frame)=>
+            TExpr.If(step,condition,initialize(assignments,frame),
+              fallbackStep(),Location.Default,Location.Default));
+        }
+        finally {locals.Clear();foreach(binding in savedBindings) locals[binding.Key]=binding.Value;}
+        def selected=Match_case([(rewritten,TExpr.TrueLiteral(ctx.Manager),[])],matched,true);
+        def fallback=Match_case([(Pattern.Wildcard(subject.Type),TExpr.TrueLiteral(ctx.Manager),[])],
+          fallbackStep(),true);
+        TExpr.DefValIn(step,remainingLocal,remaining,TExpr.Match(step,subject,[selected,fallback]))
+    }
+  }
+
+  LocalFunctions(declarations : list[TFunHeader], body : TExpr, owner : TFunHeader,
+                 next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    def previous=SCG.Dictionary.[LocalValue,TFunHeader](functions);
+    mutable entries : list[TFunHeader]=[];
+    try
+    {
+      // Publish every header before lowering bodies, including mutual calls.
+      foreach(source in declarations)
+      {
+        when(source.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal))
+          Message.Error(source.Location,"a resumable local function needs a ref/out storage lease");
+        def parameters=source.Parameters.Map(parameter=>TParameter(parameter.Name,parameter.Color,parameter.Type,
+          parameter.AttributesAndModifiers,parameter.Kind));
+        def header=TFunHeader(source.Location,Util.tmpname("effect_local_"+source.Name),step,Location.Default,
+          parameters,source.TypeParameters,source.tenv);
+        foreach(parameter in parameters)
+        {
+          parameter.decl=LocalValue(header,parameter.Name,parameter.Type,LocalValue.Kind.FunParm(parameter.Kind),false);
+          parameter.decl.UseFrom(header);
+        }
+        def declaration=LocalValue(owner,header.Name,FixedType.ConstructFunctionType(header),
+          LocalValue.Kind.Function(header,owner::owner.GetParents()),false);
+        declaration.UseFrom(owner);header.decl=declaration;
+        functions[source.decl]=header;
+        entries ::= header;
+      }
+      foreach(source in declarations)
+      {
+        mutable header=functions[source.decl];
+        def bindings=SCG.Dictionary.[LocalValue,LocalValue](locals);
+        try
+        {
+          Nemerle.Collections.NList.Iter2(source.Parameters,header.Parameters,
+            (original,parameter)=>locals[original.Declaration]=parameter.Declaration);
+          header.body=FunBody.Typed(Lower(source.TypedBody,header,(value,_)=>Result(value)));
+        }
+        finally {locals.Clear();foreach(binding in bindings) locals[binding.Key]=binding.Value;}
+      }
+      TExpr.DefFunctionsIn(step,entries.Rev(),Lower(body,owner,next))
+    }
+    finally {functions.Clear();foreach(entry in previous) functions[entry.Key]=entry.Value;}
+  }
+
+  CatchCases(cases : list[Try_case], error : TExpr, owner : TFunHeader) : TExpr
+  {
+    match(cases)
+    {
+      | [] => Call("Rethrow",[error])
+      | Try_case.Fault(handler)::_ => Lower(handler,owner,(_,_)=>Call("Rethrow",[error]))
+      | first::rest =>
+        def (source,filter,handler)=match(first)
+          { | Try_case.Catch(source,handler) => (source,null,handler)
+            | Try_case.Filter(source,filter,handler) => (source,filter,handler)
+            | _ => Nemerle.Compiler.MessageMacros.FatalError("invalid resumable catch clause"); (null,null,null) };
+        def local=Local(owner,source.Type);
+        mutable previous;
+        def hadPrevious=locals.TryGetValue(source,out previous);
+        mutable previousException=currentException;
+        locals[source]=local; currentException=error;
+        mutable matched : TExpr=null;
+        try
+        {
+          if(filter==null) matched=Lower(handler,owner,(value,_)=>Result(value));
+          else
+          {
+            // CLR filters treat their own exceptions as a failed match.
+            def recover=Frame(owner,[Lookup(["System","Exception"]).GetMemType()],(_,_)=>
+              Result(TExpr.FalseLiteral(ctx.Manager)));
+            def guarded=Call("Catch",[Complete(filter,owner),recover]);
+            matched=Bind(guarded,ctx.Manager.InternalType.Boolean,owner,(condition,frame)=>
+              TExpr.If(step,condition,Lower(handler,frame,(value,_)=>Result(value)),CatchCases(rest,error,frame),Location.Default,Location.Default));
+          }
+        }
+        finally
+        {
+          if(hadPrevious) locals[source]=previous; else _=locals.Remove(source);
+          currentException=previousException;
+        }
+        def value=TExpr.TypeConversion(source.Type,error,source.Type,ConversionKind.DownCast(false));
+        def selected=TExpr.DefValIn(step,local,value,matched);
+        TExpr.If(step,TExpr.HasType(ctx.Manager.InternalType.Boolean,error,source.Type.Fix()),selected,
+          CatchCases(rest,error,owner),Location.Default,Location.Default)
+    }
+  }
+
+  Handle(type : TypeVar, body : TExpr, clauses : list[Nemerle.Compiler.effect_handlers.EffectHandlerClause],
+         owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    def computation=Complete(body,owner);
+    def arrayType=FixedType.Array(ctx.Manager.InternalType.Object,1);
+    def continuationType=Lookup(["Nemerle","effect_runtime","EffectContinuation"]).GetMemType();
+    def clauseType=Lookup(["Nemerle","effect_runtime","EffectClause"]).GetMemType();
+    def entries=clauses.Map(clause=>
+    {
+      def header=clause.Header;
+      when(header==null) Nemerle.Compiler.MessageMacros.FatalError("the typed handler clause has no function header");
+      def invoke=Frame(owner,[arrayType,continuationType],(arguments,frame)=>
+      {
+        def savedBindings=SCG.Dictionary.[LocalValue,LocalValue](locals);
+        mutable previousResume;
+        def resume=header.Parameters.Last.Declaration;
+        def hadResume=resumptions.TryGetValue(resume,out previousResume);
+        resumptions[resume]=arguments.Nth(1);
+        try
+        {
+          def parameters=header.Parameters.FirstN(header.Parameters.Length-1);
+          mutable saved : list[LocalValue*TExpr]=[];
+          mutable index=0;
+          foreach(parameter in parameters)
+          {
+            def local=Local(frame,parameter.Type);
+            locals[parameter.Declaration]=local;
+            def item=TExpr.ArrayIndexer(ctx.Manager.InternalType.Object,arguments.Nth(0),
+              [TExpr.Literal(ctx.Manager.InternalType.Int32,Literal.FromInt(index))]);
+            saved ::= (local,TExpr.TypeConversion(parameter.Type,item,parameter.Type,ConversionKind.DownCast(false)) : TExpr);
+            index++;
+          }
+          mutable code=Lower(header.TypedBody,frame,(value,_)=>Result(value));
+          foreach((local,value) in saved) code=TExpr.DefValIn(step,local,value,code);
+          code
+        }
+        finally
+        {
+          locals.Clear(); foreach(entry in savedBindings) locals[entry.Key]=entry.Value;
+          if(hadResume) resumptions[resume]=previousResume; else _=resumptions.Remove(resume);
+        }
+      });
+      RuntimeValue("Clause",[TExpr.TypeOf(ctx.Manager.InternalType.Type,clause.Operation.Effect.GetMemType()),
+        TExpr.Literal(ctx.Manager.InternalType.String,Literal.String(clause.Operation.Identity)),invoke],clauseType)
+    });
+    Bind(Call("HandleCases",[computation,ArrayValue(FixedType.Array(clauseType,1),entries)]),type,owner,next)
+  }
+
+  Assign(target : TExpr, value : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    when(IsVoid(target.Type)) return Lower(value,owner,next);
+    def store(address : TExpr, frame : TFunHeader) : TExpr
+    {Lower(value,frame,(newValue,last)=>Native(TExpr.Assign(ctx.Manager.InternalType.Void,address,newValue),last,next))}
+    match(target)
+    {
+      | TExpr.LocalRef(local) =>
+        mutable replacement;
+        store(if(locals.TryGetValue(local,out replacement)) Ref(replacement) else target,owner)
+      | TExpr.StaticRef => store(target,owner)
+      | TExpr.FieldMember(receiver,field) => Lower(receiver,owner,(receiver,frame)=>
+          store(TExpr.FieldMember(target.Type,receiver,field),frame))
+      | TExpr.ArrayIndexer(receiver,indices) => Many(receiver::indices,owner,(values,frame)=>
+          store(TExpr.ArrayIndexer(target.Type,values.Head,values.Tail),frame))
+      | _ => Message.Error(target.Location,"this assignment target needs an effect-aware storage address"); Call("Result",[])
+    }
+  }
+
+  Invoke(call : TExpr.Call, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr, tail : bool=false) : TExpr
+  {
+    match(Nemerle.Compiler.ownership.Ownership.Strip(call.func))
+    {
+      | TExpr.LocalFunRef(local,types) =>
+        mutable header;
+        when(functions.TryGetValue(local,out header))
+          return Many(call.parms.Map(argument=>argument.expr),owner,(values,frame)=>
+          {
+            def function=TExpr.LocalFunRef(FixedType.ConstructFunctionType(header),header.decl,types);
+            def invoke=TExpr.Call(step,function,values.Map(value=>Parm(value)),false);
+            def delayed=Call("Delay",[Frame(frame,[],(_,_)=>invoke)]);
+            if(tail) delayed else Bind(delayed,call.Type,frame,next)
+          });
+      | TExpr.LocalRef(local) =>
+        mutable resume;
+        when(resumptions.TryGetValue(local,out resume))
+          return Many(call.parms.Map(argument=>argument.expr),owner,(values,frame)=>
+          {
+            def value=if(values.IsEmpty) TExpr.Literal(ctx.Manager.InternalType.Object,Literal.Null()) else
+              TExpr.TypeConversion(ctx.Manager.InternalType.Object,values.Head,ctx.Manager.InternalType.Object,
+                if(values.Head.Type.IsValueType || values.Head.Type.Hint is Some(FixedType.StaticTypeVarRef)) ConversionKind.Boxing()
+                else ConversionKind.UpCast());
+            def method=match(resume.Type.TypeInfo.LookupMember("Resume").Find(member=>member is IMethod))
+              { | Some(member) => member :> IMethod | _ => Nemerle.Compiler.MessageMacros.FatalError("missing runtime resumption"); null };
+            def signature=FixedType.ConstructFunctionType([ctx.Manager.InternalType.Object],step);
+            def invoke=TExpr.Call(step,TExpr.MethodRef(signature,resume,method,[],false),[Parm(value)],false);
+            Bind(invoke,call.Type,frame,next)
+          });
+      | _ => ();
+    }
+    def checkCaptures() : void
+    {
+      foreach(binding in call.SourceAffineBindings)
+        Message.Error(call.Location,"a multishot continuation cannot duplicate live affine binding `"+binding.Name+"'");
+    }
+    def invoke(function : TExpr, frame : TFunHeader) : TExpr
+    {
+      Many(call.parms.Map(argument=>argument.expr),frame,(arguments,last)=>
+      {
+        when(call.parms.Exists(argument=>argument.kind!=ParmKind.Normal))
+          Message.Error(call.Location,"a resumable call requires an explicit ref/out storage lease");
+        when(call.SourceEffectOperation!=null)
+        {
+          checkCaptures();
+          mutable operation=call.SourceEffectOperation;
+          def boxed=arguments.Map(value=>TExpr.TypeConversion(ctx.Manager.InternalType.Object,value,
+            ctx.Manager.InternalType.Object,if(value.Type.IsValueType || value.Type.Hint is Some(FixedType.StaticTypeVarRef))
+              ConversionKind.Boxing() else ConversionKind.UpCast()) : TExpr);
+          def arrayType=FixedType.Array(ctx.Manager.InternalType.Object,1);
+          def computation=Call("Request",[
+            TExpr.TypeOf(ctx.Manager.InternalType.Type,operation.Effect.GetMemType()),
+            TExpr.Literal(ctx.Manager.InternalType.String,Literal.String(operation.Identity)),ArrayValue(arrayType,boxed)]);
+          return Bind(computation,call.Type,last,next);
+        }
+        def prepared=TExpr.Call(call.Type,function,Nemerle.Collections.NList.Map2(call.parms,arguments,(parameter,value)=>
+          Parm(parameter.kind,value,parameter.name,parameter.required_type)),false);
+        def computation=resumable(prepared,last);
+        when(computation!=null) {checkCaptures();return if(tail) computation else Bind(computation,call.Type,last,next);}
+        Native(prepared,last,next)
+      })
+    }
+    match(call.func)
+    {
+      | TExpr.MethodRef(receiver,method,types,nonvirtual) => Lower(receiver,owner,(value,frame)=>
+          invoke(TExpr.MethodRef(call.func.Type,value,method,types,nonvirtual),frame))
+      | TExpr.StaticRef | TExpr.OpCode => invoke(call.func,owner)
+      | _ => Lower(call.func,owner,invoke)
+    }
+  }
+}

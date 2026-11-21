@@ -1,0 +1,258 @@
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+// Generic snapshots can retain the native representation of structurally
+// immutable data. Validate the actual closed CLR type as well: the runtime
+// copying APIs must not trust a caller's choice of result type.
+internal module SnapshotImmutableLayout
+{
+  cache : SCG.Dictionary[System.Type,bool]=SCG.Dictionary();
+
+  public Check(type : System.Type) : bool
+  {
+    lock(cache)
+    {
+      mutable cached;
+      when(cache.TryGetValue(type,out cached)) return cached;
+    }
+    def result=Layout(type,[],0);
+    lock(cache) cache[type]=result;
+    result
+  }
+
+  Layout(type : System.Type, parents : list[System.Type], depth : int) : bool
+  {
+    when(type==typeof(System.IntPtr) || type==typeof(System.UIntPtr) || type.IsPointer || type.IsByRef || type.IsArray) return false;
+    when(type.IsPrimitive || type.IsEnum || type==typeof(string) || type==typeof(decimal)
+      || type==typeof(System.DateTime) || type==typeof(System.TimeSpan) || type==typeof(System.Guid)) return true;
+    when(depth>64 || type.ContainsGenericParameters) return false;
+    when(parents.Contains(type)) return true;
+    when(type.IsInterface || typeof(System.IDisposable).IsAssignableFrom(type)
+      || typeof(System.Delegate).IsAssignableFrom(type) || !type.IsValueType && !type.IsSealed) return false;
+    when(type.IsGenericType && type.GetGenericTypeDefinition()==typeof(FrozenArray[object]).GetGenericTypeDefinition())
+      return Nemerle.Collections.NList.FromArray(type.GetGenericArguments()).ForAll(argument=>Layout(argument,type::parents,depth+1));
+    Fields(type,type::parents,depth+1)
+  }
+
+  Fields(type : System.Type, parents : list[System.Type], depth : int) : bool
+  {
+    when(depth>64) return false;
+    foreach(attribute in type.GetCustomAttributesData())
+      when(attribute.AttributeType==typeof(Nemerle.Internal.ReferenceOnlyAttribute)) return false;
+    def flags=System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+      | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+    foreach(method in type.GetMethods(flags)) when(method.Name=="Finalize") return false;
+    foreach(property in type.GetProperties(flags)) when(property.GetSetMethod(true)!=null) return false;
+    foreach(field in type.GetFields(flags))
+      unless(field.IsInitOnly && Layout(field.FieldType,parents,depth+1)) return false;
+    def parent=type.BaseType;
+    parent==null || parent==typeof(object) || parent==typeof(System.ValueType) || Fields(parent,parents,depth+1)
+  }
+}
+
+// A snapshot owns private storage and exposes only immutable element values.
+public sealed class FrozenArray[T] : SCG.IReadOnlyList[T]
+{
+  values : array[T];
+
+  private this(length : int) { values=array(length); }
+
+  public Length : int { [Nemerle.Internal.EffectContract("{}")] get { values.Length } }
+  public Count : int { [Nemerle.Internal.EffectContract("{}")] get { values.Length } }
+  public Item[index : int] : T { [Nemerle.Internal.EffectContract("{}")] get { values[index] } }
+
+  public GetEnumerator() : SCG.IEnumerator[T]
+  {
+    foreach(value in values) yield value;
+  }
+
+  private UntypedEnumerator() : System.Collections.IEnumerator
+    implements System.Collections.IEnumerable.GetEnumerator
+  { GetEnumerator() }
+
+  internal static Capture(source : System.Array, context : SnapshotContext) : FrozenArray[T]
+  {
+    when(source==null) return null;
+    unless(source.Rank==1 && source.GetLowerBound(0)==0)
+      throw System.NotSupportedException("An immutable vector snapshot needs a zero-based, one-dimensional array.");
+    def cached=context.Find(source);
+    when(cached!=null) return cached :> FrozenArray[T];
+    def result : FrozenArray[T]=FrozenArray(source.Length);
+    context.Remember(source,result);
+    for(mutable index=0;index<source.Length;index++)
+      result.values[index]=context.CopyElement(source.GetValue(index),typeof(T)) :> T;
+    result
+  }
+}
+
+public sealed class SnapshotContext
+{
+  private sealed class IdentityComparer : SCG.IEqualityComparer[object]
+  {
+    public new Equals(left : object, right : object) : bool { System.Object.ReferenceEquals(left,right) }
+    public GetHashCode(value : object) : int { System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(value) }
+  }
+
+  internal this() {}
+
+  copies : SCG.Dictionary[object,object]=SCG.Dictionary(IdentityComparer());
+
+  public Find(source : object) : object
+  {
+    mutable copy;
+    if(copies.TryGetValue(source,out copy)) copy else null
+  }
+
+  public Remember(source : object, copy : object) : void { copies.Add(source,copy); }
+
+  // Resolve the companion owned by the actual CLR class. Never fall back to
+  // copying only its base fields: that would discard state and virtual behavior.
+  ImageType(source : System.Type, preferNative : bool = true) : System.Type
+  {
+    when(preferNative && SnapshotImmutableLayout.Check(source)) return source;
+    when(System.Attribute.IsDefined(source,typeof(Nemerle.Internal.SnapshotOfAttribute),false)) return source;
+    when(source.IsArray && source.GetArrayRank()==1)
+      return typeof(FrozenArray[object]).GetGenericTypeDefinition().MakeGenericType(array[ImageType(source.GetElementType())]);
+    def tuple=typeof(Nemerle.Builtins.Tuple[object,object]).GetGenericTypeDefinition();
+    when(source.IsGenericType && source.Assembly==tuple.Assembly
+      && source.Namespace==tuple.Namespace && source.Name.StartsWith("Tuple`"))
+    {
+      def arguments : SCG.List[System.Type]=SCG.List();
+      foreach(argument in source.GetGenericArguments()) arguments.Add(ImageType(argument));
+      return source.GetGenericTypeDefinition().MakeGenericType(arguments.ToArray());
+    }
+    foreach(candidate in source.GetNestedTypes(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+      when((candidate.Name=="_N_ImmutableSnapshot" || candidate.Name.StartsWith("_N_ImmutableSnapshot`"))
+        && System.Attribute.IsDefined(candidate,typeof(Nemerle.Internal.SnapshotOfAttribute),false))
+      {
+        unless(candidate.ContainsGenericParameters) return candidate;
+        def arguments : SCG.List[System.Type]=SCG.List();
+        def originals=source.GetGenericArguments();
+        foreach(argument in originals) arguments.Add(argument);
+        foreach(argument in originals) arguments.Add(ImageType(argument));
+        unless(candidate.GetGenericArguments().Length==arguments.Count)
+          throw System.NotSupportedException("The derived snapshot has an incompatible generic schema.");
+        return candidate.MakeGenericType(arguments.ToArray());
+      }
+    throw System.InvalidCastException("A derived object needs its own immutable snapshot schema: "+source.FullName+".");
+  }
+
+  public CopyDerived(value : object, target : System.Type) : object
+  {
+    when(value==null) return null;
+    // The static base view requested a companion. A sealed readonly derived
+    // value may also have a native image, but that image does not inherit the
+    // base companion. Generic arguments still select their native images.
+    def image=ImageType(value.GetType(),false);
+    unless(target.IsAssignableFrom(image))
+      throw System.InvalidCastException("The derived value has an incompatible immutable snapshot shape.");
+    CopyElement(value,image)
+  }
+
+  internal ReadTupleField(source : object, name : string) : object
+  {
+    def field=source.GetType().GetField(name);
+    when(field==null) throw System.InvalidOperationException("The source tuple has no expected field.");
+    field.GetValue(source)
+  }
+
+  public CopyElement(value : object, target : System.Type) : object
+  {
+    when(value==null) return null;
+    when(target==typeof(System.IntPtr) || target==typeof(System.UIntPtr))
+      throw System.NotSupportedException("A native handle is reference-only.");
+    when(target.IsPrimitive || target.IsEnum || target==typeof(string) || target==typeof(decimal)
+         || target==typeof(System.DateTime) || target==typeof(System.TimeSpan) || target==typeof(System.Guid))
+    {
+      unless(target.IsInstanceOfType(value))
+        throw System.InvalidCastException("The snapshot element does not have the required immutable type.");
+      return value;
+    }
+    when(target.IsGenericType && target.GetGenericTypeDefinition()==typeof(FrozenArray[object]).GetGenericTypeDefinition())
+    {
+      when(target.IsInstanceOfType(value)) return value;
+      def source=value :> System.Array;
+      def capture=target.GetMethod("Capture",System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+      when(capture==null) throw System.InvalidOperationException("The immutable snapshot type has no capture method.");
+      try { return capture.Invoke(null,array[source : object,this : object]); }
+      catch
+      {
+        | error is System.Reflection.TargetInvocationException when error.InnerException!=null =>
+          System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerException).Throw();
+          throw;
+      }
+    }
+    def tupleDefinition=typeof(Nemerle.Builtins.Tuple[object,object]).GetGenericTypeDefinition();
+    when(target.IsGenericType && target.Assembly==tupleDefinition.Assembly
+         && target.Namespace==tupleDefinition.Namespace && target.Name.StartsWith("Tuple`"))
+    {
+      def sourceType=value.GetType();
+      unless(sourceType.IsGenericType && sourceType.GetGenericTypeDefinition()==target.GetGenericTypeDefinition())
+        throw System.InvalidCastException("The tuple does not match its immutable snapshot shape.");
+      def cached=Find(value);
+      when(cached!=null) return cached;
+      def capture=target.GetMethod("CaptureSnapshot",System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+      when(capture==null) throw System.InvalidOperationException("The tuple has no immutable capture constructor.");
+      try { return capture.Invoke(null,array[value,this : object]); }
+      catch
+      {
+        | error is System.Reflection.TargetInvocationException when error.InnerException!=null =>
+          System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerException).Throw();
+          throw;
+      }
+    }
+    def schema=System.Attribute.GetCustomAttribute(target,typeof(Nemerle.Internal.SnapshotOfAttribute),false) :> Nemerle.Internal.SnapshotOfAttribute;
+    when(schema!=null)
+    {
+      when(target.IsInstanceOfType(value)) return value;
+      def cached=Find(value);
+      when(cached!=null)
+      {
+        unless(target.IsInstanceOfType(cached))
+          throw System.InvalidCastException("The shared value has an incompatible immutable snapshot shape.");
+        return cached;
+      }
+      def capture=target.GetMethod("Capture",System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+      when(capture==null) throw System.InvalidOperationException("The immutable snapshot schema has no capture method.");
+      def parameters=capture.GetParameters();
+      unless(parameters.Length==2)
+        throw System.InvalidCastException("The value does not match its immutable snapshot schema.");
+      when(parameters[0].ParameterType!=value.GetType()) return CopyDerived(value,target);
+      try { return capture.Invoke(null,array[value,this : object]); }
+      catch
+      {
+        | error is System.Reflection.TargetInvocationException when error.InnerException!=null =>
+          System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerException).Throw();
+          throw;
+      }
+    }
+    when(target.IsInstanceOfType(value) && SnapshotImmutableLayout.Check(target))
+    {
+      def cached=Find(value);
+      when(cached!=null)
+      {
+        unless(target.IsInstanceOfType(cached))
+          throw System.InvalidCastException("The shared value has an incompatible immutable snapshot shape.");
+        return cached;
+      }
+      // Native immutable references still participate in graph identity. A
+      // later base-companion view must reject an incompatible representation,
+      // rather than silently producing a second object for the same source.
+      unless(target.IsValueType) Remember(value,value);
+      return value;
+    }
+    throw System.NotSupportedException("The snapshot has no immutable representation for " + target.FullName + ".");
+  }
+}
+
+[Nemerle.Internal.EffectContract("{State}")]
+public CopyArray[Source,Result](source : array[Source]) : FrozenArray[Result]
+{
+  FrozenArray[Result].Capture(source,SnapshotContext())
+}
+
+[Nemerle.Internal.EffectContract("{State}")]
+public CopyObject[Source,Result](source : Source) : Result
+{
+  SnapshotContext().CopyElement(source,typeof(Result)) :> Result
+}

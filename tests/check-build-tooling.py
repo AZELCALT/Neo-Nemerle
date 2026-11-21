@@ -19,6 +19,58 @@ spec.loader.exec_module(tooling)
 
 
 class BuildToolingChecks(unittest.TestCase):
+    def bootstrap_functions(self, namespace):
+        # Load the orchestration helpers without executing the bootstrap CLI.
+        import ast
+        source = pathlib.Path(__file__).resolve().parents[1] / 'build/bootstrap.py'
+        tree = ast.parse(source.read_text(), filename=str(source))
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ('step', 'finish')]
+        exec(compile(tree, str(source), 'exec'), namespace)
+        return namespace
+
+    def test_bootstrap_preserves_caller_paths_in_tmp(self):
+        import shutil
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory(prefix='nemerle-preserved-') as directory:
+            root = pathlib.Path(directory)
+            out, boot, refs = root / 'output', root / 'seed', root / 'references'
+            for path in (out, boot, refs):
+                path.mkdir()
+                (path / 'keep').write_text('caller artifact')
+            ns = self.bootstrap_functions(dict(pathlib=pathlib, shutil=shutil, sys=sys,
+                scratch=[str(root)], out=out, boot=boot, refs=refs, failures=[],
+                a=SimpleNamespace(update_boot=False, build_only=True), toolchain=out))
+            with self.assertRaises(SystemExit) as result:
+                ns['finish']()
+            self.assertEqual(result.exception.code, 0)
+            for path in (out, boot, refs):
+                self.assertEqual((path / 'keep').read_text(), 'caller artifact')
+
+    def test_bootstrap_accepts_optional_skip_but_not_required_skip(self):
+        import os
+        import re
+        import subprocess
+        import time
+        with tempfile.TemporaryDirectory(prefix='nemerle-skip-') as directory:
+            root = pathlib.Path(directory)
+            ns = self.bootstrap_functions(dict(pathlib=pathlib, os=os, re=re, subprocess=subprocess,
+                time=time, logs=root, repo=root, failures=[], scratch=[]))
+            # The real finish references broader orchestration state; replace it
+            # here so the required-step failure is observable without cleanup.
+            ns['finish'] = lambda: (_ for _ in ()).throw(RuntimeError('required step failed'))
+            ns['step']('optional', [sys.executable, '-c', 'raise SystemExit(77)'], required=False)
+            self.assertEqual(ns['failures'], [])
+            with self.assertRaisesRegex(RuntimeError, 'required step failed'):
+                ns['step']('required', [sys.executable, '-c', 'raise SystemExit(77)'])
+            self.assertEqual(ns['failures'], ['required'])
+
+    def test_windows_policy_reports_unavailable_powershell_as_skip(self):
+        import subprocess
+        result = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name('check-windows-install.py')), '--pwsh', ''],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+        self.assertIn('SKIP: PowerShell is unavailable', result.stdout)
+
     def test_runtime_ignores_newer_major_and_keeps_spaces(self):
         output = ('Microsoft.NETCore.App 11.0.0 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]\n'
                   'Microsoft.NETCore.App 10.0.9 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]\n'

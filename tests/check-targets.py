@@ -142,7 +142,13 @@ try:
         print('PASS: a net10.0-android library (Mono.Android), not usable from a plain .NET program')
     if platform('apple', 'kind = "library"\ntarget = "net10.0-ios"\n', {'apple.n': 'public Device() : string { UIKit.UIDevice.CurrentDevice.Name }\n'}, 'Microsoft.iOS'):
         print('PASS: a net10.0-ios library (Microsoft.iOS)')
-    check('has libraries only' in run('build', project('phone', 'target = "net10.0-android"\n', {'main.n': '()\n'}), ok=False), 'an Android program is the workload\'s')
+    phone = project('phone', 'target = "net10.0-android"\n', {'main.n': '()\n'})
+    cold_cache = str(work / 'empty-target-cache')
+    denied = subprocess.run(ncc + ['build', str(phone), '--offline'], cwd=work, capture_output=True, text=True,
+                            env=dict(os.environ, XDG_DATA_HOME=cold_cache, LOCALAPPDATA=cold_cache))
+    diagnostic = denied.stdout + denied.stderr
+    check(denied.returncode != 0 and 'has libraries only' in diagnostic,
+          "an Android program is the workload's, even with no reference pack: " + diagnostic)
     win = platform('win', 'target = "net10.0-windows"\n', {'main.n': 'def form = System.Windows.Forms.Form();\nform.Text = "Nemerle";\n'}, 'System.Windows.Forms')
     if win:
         config = (win / 'out/win.runtimeconfig.json').read_text()

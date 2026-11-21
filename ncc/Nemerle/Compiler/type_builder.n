@@ -88,6 +88,8 @@ public class TypeBuilder : TypeInfo
   internal mutable parent_type : FixedType.Class;
   internal mutable forced_typarms : list[StaticTypeVar];
   internal mutable reflection_inheritance_emitted : bool;
+  mutable reflection_inheritance_in_progress : bool;
+  emitted_interfaces : System.Collections.Generic.HashSet[System.Type]=System.Collections.Generic.HashSet();
   internal mutable is_lambda : bool;
   mutable t_implements : list[FixedType.Class];
   [Accessor(DeclaredNestedTypes)]
@@ -191,7 +193,7 @@ public class TypeBuilder : TypeInfo
         instance_ctor_occured = true;
         when (_declaringType != null)
         {
-          def var_opts = _declaringType.variant_options;
+          mutable var_opts = _declaringType.variant_options;
           VariantOptionCode = var_opts.Length;
           _declaringType.variant_options = this :: var_opts;
         }
@@ -527,6 +529,7 @@ public class TypeBuilder : TypeInfo
   public DefineNestedType(td : PT.ClassMember.TypeDeclaration, do_fixup : bool) : TypeBuilder
   {
     def typeBuilder = Manager.NameTree.AddType(this, namespace_nd, td.td);
+    when(!do_fixup) typeBuilder.CannotFinalize=true;
     
     typeBuilder.CalcAccessibility();
 
@@ -561,6 +564,27 @@ public class TypeBuilder : TypeInfo
   /**
    * Adds a definition and returns the new MemberBuilder, if available
    */
+  mutable deferDefinedMemberCompilation : bool;
+
+  // A mutually recursive generated entry needs its complete header registered
+  // before any body is lowered or emitted.
+  internal DefineDeferredMember(f : PT.ClassMember) : MemberBuilder
+  {
+    def previous=deferDefinedMemberCompilation;
+    deferDefinedMemberCompilation=true;
+    try
+    {
+      def member=DefineAndReturn(f);
+      when(member!=null && TyManager.IsEmitting && IsFinalized)
+      {
+        when(declared_members==null) declared_members=System.Collections.Generic.HashSet();
+        when(declared_members.Add(member)) member.CreateEmitBuilder(GetTypeBuilder());
+      }
+      member
+    }
+    finally {deferDefinedMemberCompilation=previous;}
+  }
+
   public DefineAndReturn(f : PT.ClassMember) : MemberBuilder
   {
     // properties added with quotations have broken names for accessors, fix it
@@ -589,7 +613,7 @@ public class TypeBuilder : TypeInfo
         TyManager.ExpandMacros ();
         when (TyManager.IsEmitting) {
           TyManager.EnsureEmitProgress (this);
-          when (IsFinalized)
+          when (IsFinalized && !deferDefinedMemberCompilation)
             TyManager.MaybeCompile (this, mem);
         }
         mem
@@ -784,6 +808,7 @@ public class TypeBuilder : TypeInfo
 
   public override LookupMemberImpl (name : string) : list[IMember]
   {
+    assert(member_map!=null,"member lookup before declaration initialization: "+FullName+"."+name);
     match (member_map.Get (name)) {
       | None => []
       | Some (mems) =>
@@ -1081,8 +1106,8 @@ public class TypeBuilder : TypeInfo
           x.typarms = this._ast.typarms;
         else
         {
-          def tp1 = this._ast.typarms;
-          def tp2 = x.typarms;
+          mutable tp1 = this._ast.typarms;
+          mutable tp2 = x.typarms;
           foreach (tv in tp2.tyvars)
             when (ht.Contains (tv.GetName ()))
             {
@@ -1162,7 +1187,7 @@ public class TypeBuilder : TypeInfo
 
     try
     {
-      def td = this._ast;
+      mutable td = this._ast;
       is_obsolete = HasAttribute (InternalType.Obsolete_tc);
       this.tenv = this.tenv.CopyWithObsolete (!is_obsolete);
 
@@ -1210,7 +1235,7 @@ public class TypeBuilder : TypeInfo
         else
         {
           def sub         = Subst();
-          def par_typarms = _declaringType.typarms;
+          mutable par_typarms = _declaringType.typarms;
 
           //Message.Debug ($"my typarms=$typarms vs eclosing=$par_typarms");
           NList.Iter2(typarms.FirstN (par_typarms.Length), par_typarms, fun (t, pt)
@@ -1525,6 +1550,24 @@ public class TypeBuilder : TypeInfo
         add_member_by_name(mem);
   }
 
+  // Generated companions reserve all type shells before adding their members.
+  // A parent filled later can therefore have members absent from this map.
+  // Refresh before defining the child's own declarations, without duplicating
+  // inherited overloads or replacing declarations already owned by the child.
+  internal RefreshDefinedClassInheritedMembers() : void
+  {
+    when(parent_type!=null)
+      foreach(member in parent_type.tycon.GetMembers())
+        unless(member.MemberKind %&& MemberKinds.Constructor || member.Attributes %&& NemerleModifiers.Private)
+          match(member_map.Get(member.Name))
+          {
+            | None => add_member_by_name(member);
+            | Some(existing) =>
+              unless(existing.Contains(member) || existing.Exists(item=>item.DeclaringType.Equals(this)))
+                add_member_by_name(member);
+          }
+  }
+
   internal ExtendPartialClass(additional : PT.TopDeclaration) : void
   {
     // File modules: source text can't say `partial`, so a partial part is macro-generated (Nitra's declarations and
@@ -1807,7 +1850,7 @@ public class TypeBuilder : TypeInfo
 
   internal CreateSystemType() : void
   {
-    when (!cannot_finalize && type_builder != null)
+    when (!cannot_finalize && type_builder != null && !TyManager.DeferClrTypeFinalization)
     {
       //  Message.Debug ($"finalize $this");
       try
@@ -1830,6 +1873,9 @@ public class TypeBuilder : TypeInfo
       type_builder = null;
     }
   }
+
+  internal HasFinalizationWork : bool
+  { get { !before_finalization.IsEmpty || !before_finalization2.IsEmpty } }
 
   internal BeforeFinalizeType() : void
   {
@@ -1967,7 +2013,7 @@ public class TypeBuilder : TypeInfo
         match (e)
         {
           | <[ $(n : name) ]> when resolved_values.Contains (n.Id) =>
-            def val = resolved_values [n.Id];
+            mutable val = resolved_values [n.Id];
             PT.PExpr.Literal (val)
 
           | <[ $(n : name) ]> when ConstantFolder.is_known_operator (n.Id) => e
@@ -2165,7 +2211,7 @@ public class TypeBuilder : TypeInfo
 
         // if this constant variant option is serializable we give the explicit deserialization behaviour
         // to keep the singleton semantics fo _N_constant_object always
-        def iObjectReference = InternalType.IObjectReference;
+        mutable iObjectReference = InternalType.IObjectReference;
 
         when (HasAttribute(InternalType.Serializable_tc) && !HasSuperType(iObjectReference.tycon))
         {
@@ -2277,7 +2323,7 @@ public class TypeBuilder : TypeInfo
   CheckFieldsInPartialVariantOption() : void
   {
     mutable relatedField = null;
-    def env = Manager.CoreEnv;
+    mutable env = Manager.CoreEnv;
 
     when (AstParts.Length > 1)
       foreach (field is PT.ClassMember.Field in GetParsedMembers(true))
@@ -2298,6 +2344,15 @@ public class TypeBuilder : TypeInfo
 
   internal FixupDefinedClass () : void
   {
+    PrepareDefinedClassEnvironment();
+    BindDefinedClassHierarchy();
+    CompleteDefinedClass();
+  }
+
+  // Generated mutually referring classes need all parameter environments
+  // before any inheritance clause is bound, as ordinary source classes do.
+  internal PrepareDefinedClassEnvironment() : void
+  {
     // finalization is blocked until call to Compile
     this.cannot_finalize = true;
 
@@ -2307,15 +2362,25 @@ public class TypeBuilder : TypeInfo
 
     when (run_phase >= 1)
       make_tyenvs ();
-    when (run_phase >= 2)
+  }
+
+  internal BindDefinedClassHierarchy() : void
+  {
+    def run_phase=TyManager.run_phase;
+    when (run_phase >= 2 && !_superTypesCalculated)
       Nemerle.Compiler.UtilMacros.locate (loc, bind_types ());
-    when (run_phase >= 3)
+    when (run_phase >= 3 && !_superTypesCalculated)
       construct_subtyping_map ();
+  }
+
+  internal CompleteDefinedClass() : void
+  {
+    def run_phase=TyManager.run_phase;
     when (run_phase >= 4)
       check_bound_types ();
     when (run_phase >= 5)
       process_macro_attributes (MacroPhase.BeforeTypedMembers);
-    when (run_phase >= 6)
+    when (run_phase >= 6 && member_map==null)
     {
       AddEnumMembers();
       add_members();
@@ -2532,7 +2597,7 @@ public class TypeBuilder : TypeInfo
                 def already =
                   if (already_bound.Contains(meth.Name))
                   {
-                    def lst = already_bound[meth.Name];
+                    mutable lst = already_bound[meth.Name];
                     def (additional, _) = partition_correct_meth(lst, meth, false);
                     unless (additional.IsEmpty)
                       Message.Error(meth.NameLocation, $"ambiguous implements-match for interface method(s): $additional, please use explicit implementation");
@@ -3166,6 +3231,9 @@ public class TypeBuilder : TypeInfo
     internal CreateEmitBuilder () : void
     {
       when (system_type == null) {
+        // A late generated nested schema may be visited before its owner in
+        // the current emission pass. Establish the enclosing emit type first.
+        when(DeclaringType is TypeBuilder) (DeclaringType :> TypeBuilder).CreateEmitBuilder();
         /* create optional custom attributes for this type */
         def custom_attribute =
           match (tydecl)
@@ -3408,8 +3476,10 @@ public class TypeBuilder : TypeInfo
 
     internal UpdateEmittedInheritance () : void
     {
-      when (! reflection_inheritance_emitted) {
-        reflection_inheritance_emitted = true;
+      when (!reflection_inheritance_emitted && !reflection_inheritance_in_progress && _superTypesCalculated) {
+        reflection_inheritance_in_progress=true;
+        try
+        {
 
         /* determine the inheritance relation for this type
            generic builders are now properly stored */
@@ -3424,9 +3494,16 @@ public class TypeBuilder : TypeInfo
         }
 
         foreach (inter in implements_interfaces)
-          type_builder.AddInterfaceImplementation (inter);
+          unless(emitted_interfaces.Contains(inter))
+          {
+            type_builder.AddInterfaceImplementation (inter);
+            _=emitted_interfaces.Add(inter);
+          }
 
         foreach (gp in typarms) gp.UpdateConstraints ();
+        reflection_inheritance_emitted=true;
+        }
+        finally {reflection_inheritance_in_progress=false;}
       }
     }
   }

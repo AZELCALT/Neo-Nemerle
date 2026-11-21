@@ -15,6 +15,7 @@ namespace Nemerle.Platform
 
         private sealed class AttributeData
         {
+            internal bool RequiresMetadata;
             internal ConstructorInfo Constructor;
             internal object[] Arguments;
             internal PropertyInfo[] Properties;
@@ -41,8 +42,9 @@ namespace Nemerle.Platform
             PropertyInfo[] properties, object[] propertyValues, FieldInfo[] fields, object[] fieldValues)
         {
             var builder = new CustomAttributeBuilder(constructor, arguments, properties, propertyValues, fields, fieldValues);
-            if (UseMetadataAttributes && constructor.DeclaringType is TypeBuilder)
+            if (UseMetadataAttributes)
                 attributeData.Add(builder, new AttributeData {
+                    RequiresMetadata = constructor.DeclaringType is TypeBuilder,
                     Constructor = constructor, Arguments = CopyValues(arguments),
                     Properties = (PropertyInfo[])properties.Clone(), PropertyValues = CopyValues(propertyValues),
                     Fields = (FieldInfo[])fields.Clone(), FieldValues = CopyValues(fieldValues)
@@ -68,7 +70,7 @@ namespace Nemerle.Platform
         public void SetAttribute(object target, CustomAttributeBuilder attribute)
         {
             AttributeData data;
-            if (attributeData.TryGetValue(attribute, out data))
+            if (attributeData.TryGetValue(attribute, out data) && (data.RequiresMetadata || IsCreatedProperty(target)))
             {
                 if (target is EventBuilder) throw new ArgumentException("Use SetEventAttribute to supply the event identity", "target");
                 savedAttributes.Add(new AttributeTarget { Member = target, Data = data });
@@ -91,10 +93,17 @@ namespace Nemerle.Platform
             throw new ArgumentException("Unsupported custom attribute target", "target");
         }
 
+        private static bool IsCreatedProperty(object target)
+        {
+            var property = target as PropertyBuilder;
+            var owner = property == null ? null : property.DeclaringType as TypeBuilder;
+            return owner != null && owner.IsCreated();
+        }
+
         public void SetEventAttribute(TypeBuilder owner, string name, EventBuilder target, CustomAttributeBuilder attribute)
         {
             AttributeData data;
-            if (attributeData.TryGetValue(attribute, out data))
+            if (attributeData.TryGetValue(attribute, out data) && data.RequiresMetadata)
             {
                 savedAttributes.Add(new AttributeTarget { Member = new EventTarget { Owner = owner, Name = name }, Data = data });
                 return;
@@ -105,7 +114,7 @@ namespace Nemerle.Platform
         public void SetParameterAttribute(MethodBase method, ParameterBuilder parameter, CustomAttributeBuilder attribute)
         {
             AttributeData data;
-            if (attributeData.TryGetValue(attribute, out data))
+            if (attributeData.TryGetValue(attribute, out data) && data.RequiresMetadata)
             {
                 savedAttributes.Add(new AttributeTarget { Member = method, ParameterPosition = parameter.Position, Data = data });
                 return;

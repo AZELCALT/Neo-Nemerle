@@ -42,6 +42,10 @@ using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.namespace_tree;
 using Nemerle.Compiler.pre_parser;
 using Nemerle.Compiler.pre_parser_indent;
+using Nemerle.Compiler.pseudo_declarations;
+using Nemerle.Compiler.ownership_syntax;
+using Nemerle.Compiler.effect_syntax;
+using Nemerle.Compiler.macro_zones;
 using Nemerle.Compiler.ScriptCompilation;
 using Nemerle.Compiler.syntax_definition;
 using Nemerle.Compiler.Typedtree;
@@ -75,6 +79,7 @@ using Nemerle.Compiler.Utility;
   [ManagerAccess]
   public class MainParser
   {
+    mutable zoneExpansionDepth : int;
     /// Reverse Polish Notation token. It is used on the stack created during translation
     /// of infix operator expression into RPN on the way to create appropriate PExpr.
     [Record]
@@ -91,6 +96,8 @@ using Nemerle.Compiler.Utility;
       public static UnPlus      : OperatorInfo = UnaryOperatorInfo ("+", 281, 280);
       // `await e' in an async function: a call of `__await', which the function's lowering takes apart
       public static Await       : OperatorInfo = UnaryOperatorInfo ("__await", 281, 280);
+      public static SnapshotCopy : OperatorInfo = UnaryOperatorInfo ("_N_snapshot_copy", 281, 280);
+      public static Perform : OperatorInfo = UnaryOperatorInfo("_N_perform",281,280);
 
       public override ToString() : string
       {
@@ -398,6 +405,8 @@ using Nemerle.Compiler.Utility;
           | _ => tokens
         };
 
+      EffectSyntax.Normalize(tokens2, env.Manager);
+      PseudoDeclarations.Normalize(tokens2);
       parser.ParseBlock (tokens2, funHeader.Parameters);
     }
 
@@ -455,6 +464,11 @@ using Nemerle.Compiler.Utility;
       mutable result = [];
       
       def preparseResult = preparser.ParseTopLevel();
+      when(lex.Manager.Options.Script==null)
+        NormalizeDeclarationZones(preparseResult.Child,lex.Manager.CoreEnv,MacroZonePosition.File);
+      OwnershipSyntax.Normalize(preparseResult, lex.Manager);
+      EffectSyntax.Normalize(preparseResult, lex.Manager);
+      PseudoDeclarations.Normalize(preparseResult);
       unless (tokenHandler == null) tokenHandler(preparseResult);
       
       mutable topstream = preparseResult.Child :> Token.LooseGroup;
@@ -472,7 +486,7 @@ using Nemerle.Compiler.Utility;
 
       when (lex.Manager.FileModuleRegistry.IsModule(lex.Location.FileIndex))
       {
-        def registry = lex.Manager.FileModuleRegistry;
+        mutable registry = lex.Manager.FileModuleRegistry;
         def fileIndex = lex.Location.FileIndex;
         def moduleName = registry.Name(fileIndex);
         def fileEnv = registry.Environment(fileIndex);
@@ -607,7 +621,7 @@ using Nemerle.Compiler.Utility;
                 if (untyped.Contains(name))
                 {
                   // (a value whose type follows the flow: followed in this copy too, so it is where it is declared)
-                  def at = flowDecl[name];
+                  mutable at = flowDecl[name];
                   PExpr.DefMutable(at, PExpr.Ref(at, Name.NameInCurrentColor(stateName(name, k), at, fileParser.env)), <[ Nemerle.Compiler.__state_hole() ]>)
                 }
                 else <[ mutable $(stateName(name, k) : dyn) = Nemerle.Compiler.__state_hole() ]>);
@@ -702,11 +716,11 @@ using Nemerle.Compiler.Utility;
           match (topstream.Child)
           {
             | token when !publicState && !exported && ExtensionStart(token) =>
-              def next = topstream.Next;
+              mutable next = topstream.Next;
               topstream.Next = null;
               try ParseExtension(fileParser, topstream, moduleName) finally { topstream.Next = next }
             | token when !publicState && !exported && ExtensionBlockStart(token) =>
-              def next = topstream.Next;
+              mutable next = topstream.Next;
               topstream.Next = null;
               try members.AddRange(ParseExtensionBlock(fileParser, topstream)) finally { topstream.Next = next }
             | Token.Using(newEnv, _, _) =>
@@ -715,7 +729,7 @@ using Nemerle.Compiler.Utility;
             | Token.Namespace => () // already diagnosed by the preparser
             | null => ()
             | token when !publicState && IsMemberStart(token, false) =>
-              def next = topstream.Next;
+              mutable next = topstream.Next;
               topstream.Next = null;
               try
               {
@@ -755,7 +769,7 @@ using Nemerle.Compiler.Utility;
               }
               while (!publicState && last.Next is Token.LooseGroup && continues(last.Next :> Token.LooseGroup))
                 last = last.Next :> Token.LooseGroup;
-              def after = last.Next;
+              mutable after = last.Next;
               last.Next = null;
               try
               {
@@ -876,6 +890,30 @@ using Nemerle.Compiler.Utility;
               _ = mutables.Add(name.Id)
             | _ => ()
           }
+        // Keep the inference copy and the emitted initializer on the same
+        // snapshot representation, including explicitly typed definitions.
+        def copyMutableState(value : PExpr) : PExpr
+        {
+          match(value)
+          {
+            | PExpr.TypeEnforcement(_,PExpr.Sequence) => value
+            | PExpr.Ref(source) when mutables.Contains(source.Id) =>
+              PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_snapshot_copy")),[value])
+            | PExpr.Ref | PExpr.Member | PExpr.Indexer =>
+              PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_storage_capture")),[value])
+            | PExpr.TypeEnforcement(inner,type) =>
+              def copied=copyMutableState(inner);
+              if(System.Object.ReferenceEquals(copied,inner)) value else PExpr.TypeEnforcement(value.Location,copied,type)
+            | _ => value
+          }
+        }
+        for(mutable index=0;index<collected.Count;index++)
+          match(collected[index])
+          {
+            | (PExpr.Define(pattern,value) as declaration,isPublic) =>
+              collected[index]=(PExpr.Define(declaration.Location,pattern,copyMutableState(value)),isPublic);
+            | _ => ();
+          }
         // before its first binding a value does not exist yet: a direct read of it there is NotYet, which nothing
         // accepts (a lambda or local function reads the storage, so it may come first)
         def firstBinding : SCG.Dictionary[string, int * Location] = SCG.Dictionary();
@@ -919,7 +957,8 @@ using Nemerle.Compiler.Utility;
           unless (firstBinding.ContainsKey(pair.Key)) firstBinding[pair.Key] = (int.MaxValue, pair.Value);
         def notYet(at : Location, name : string) : void
         {
-          def (index, bound) = firstBinding[name];
+          mutable selectedBinding = firstBinding[name];
+          def (index, bound) = (selectedBinding[0], selectedBinding[1]);
           def declared = if (declaredOnly.ContainsKey(name)) declaredOnly[name] else Location.Default;
           Message.Error(at,
             if (index == int.MaxValue)
@@ -1231,7 +1270,7 @@ using Nemerle.Compiler.Utility;
     /// `extend T { ... }' (ExtensionStart) as a part of the global type `T', for `owner' (the module or script it is in).
     static ParseExtension(parser : MainParser, group : Token.LooseGroup, owner : string) : void
     {
-      def ex = group.Child;
+      mutable ex = group.Child;
       // (read as the class part it is: `partial class T ...')
       def cls = Token.Keyword("class"); cls.Location = ex.Location; cls.Next = ex.Next;
       def part = Token.Keyword("partial"); part.Location = ex.Location; part.Next = cls;
@@ -1268,7 +1307,7 @@ using Nemerle.Compiler.Utility;
     /// dot: an extension is not a member of `T', so it is not disguised as one (no ambient `.'-resolution).
     static ParseExtensionBlock(parser : MainParser, group : Token.LooseGroup) : SCG.List[ClassMember]
     {
-      def ex : Token = group.Child;
+      mutable ex : Token = group.Child;
       def receiver = match (ex.Next) { | r is Token.RoundGroup => ParseFunParms(parser.env, r) | _ => [] };
       mutable braces : Token = ex.Next;
       while (braces != null && !(braces is Token.BracesGroup)) braces = braces.Next;
@@ -1298,6 +1337,7 @@ using Nemerle.Compiler.Utility;
     {
       match (token)
       {
+        | Token.ExpandedZoneMembers => true;
         // (`mutable x = ...' is a binding, as in a file's top-level code; `mutable x : T ...' a field of the script)
         | Token.Keyword("mutable") =>
           match (token.Next) { | Token.Identifier as name => name.Next is Token.Operator(":") | _ => false }
@@ -1491,7 +1531,7 @@ using Nemerle.Compiler.Utility;
     static ParseScript(lex : LexerBase, mutable groups : Token.LooseGroup) : list[TopDeclaration]
     {
       def manager = lex.Manager;
-      def data = manager.Options.Script;
+      mutable data = manager.Options.Script;
       manager.MacrosRegistry.RegisterMacro(ScriptResultMacro());
       manager.MacrosRegistry.RegisterMacro(ScriptInitializerMacro());
       mutable scriptEnv = GlobalEnv(manager.CoreEnv.EnterIntoNamespace([data.TypeName]), ["mask"]);
@@ -1503,7 +1543,7 @@ using Nemerle.Compiler.Utility;
       foreach (prelude in data.PreludeSources)
       {
         def preludeLexer = LexerString(manager, prelude.Item2, Location(Location.GetFileIndex(prelude.Item1), 1, 1));
-        def preludeGroups = PreParser(preludeLexer, scriptEnv).ParseTopLevel().Child :> Token.LooseGroup;
+        mutable preludeGroups = PreParser(preludeLexer, scriptEnv).ParseTopLevel().Child :> Token.LooseGroup;
         when (preludeGroups != null)
         {
           mutable tail = preludeGroups;
@@ -1512,6 +1552,7 @@ using Nemerle.Compiler.Utility;
         }
       }
       def parser = MainParser(scriptEnv);
+      NormalizeDeclarationZones(groups,scriptEnv,MacroZonePosition.File);
       def members : SCG.List[ClassMember] = SCG.List();
       // the script's state, as a file's top-level state: an untyped `mutable', or a `def' bound more than once, is the
       // statements' local, written through to its field, whose type is the types the statements give it (FileModuleRegistry.Flowing,
@@ -1834,7 +1875,7 @@ using Nemerle.Compiler.Utility;
       while (groups != null)
       {
         parser.eat_assembly_attributes(groups);
-        def next = groups.Next :> Token.LooseGroup;
+        mutable next = groups.Next :> Token.LooseGroup;
         mutable resume = next;
         groups.Next = null;
         try
@@ -1864,7 +1905,7 @@ using Nemerle.Compiler.Utility;
               mutable last = groups;
               while (last.Next is Token.LooseGroup && continues(last.Next :> Token.LooseGroup))
                 last = last.Next :> Token.LooseGroup;
-              def after = last.Next :> Token.LooseGroup;
+              mutable after = last.Next :> Token.LooseGroup;
               last.Next = null;
               def wasAsync = parser.in_async;
               parser.in_async = true;
@@ -2263,9 +2304,9 @@ using Nemerle.Compiler.Utility;
 
     jump_to_sibling () : void {
       if (stream == null) {
-        def top_next = streams_stack.Pop ().Next;
+        mutable top_next = streams_stack.Pop ().Next;
         streams_stack.Push (top_next);
-        def parent = top_next :> Token.LooseGroup;
+        mutable parent = top_next :> Token.LooseGroup;
         if (parent == null)
           Error (last_tok, "unexpected end of token sequence")
         else
@@ -2301,7 +2342,7 @@ using Nemerle.Compiler.Utility;
       
       def calc(tok)
       {
-        def next = tok.Next;
+        mutable next = tok.Next;
         
         if (next == null)
           tok.Location
@@ -2410,8 +2451,60 @@ using Nemerle.Compiler.Utility;
       loop([f()])
     }
 
+    // At declaration positions a zone contributes declarations to that position;
+    // expression positions retain the group and its ordinary block scope.
+    static NormalizeDeclarationZones(first : Token, initialEnv : GlobalEnv,
+                                     position : MacroZonePosition, depth : int = 0) : void
+    {
+      when(first==null) return;
+      when(depth>64) { Message.Error(first.Location,"macro-zone expansion nesting exceeds 64"); return; }
+      mutable zoneEnv=initialEnv;
+      mutable token = first;
+      while (token != null)
+      {
+        match (token)
+        {
+          | Token.LooseGroup(Token.BracesGroup as zone) as group when zone.IsMacroZone
+              && (zone.Next == null || zone.Next is Token.Semicolon) =>
+            def expansion=MacroZones.Expand(zoneEnv,zone,position);
+            mutable contents=zone.Child;
+            when(expansion!=null)
+            {
+              def replacement=MacroZones.AsToken(expansion,zone.Location);
+              contents=match(replacement)
+              {
+                | null | Token.LooseGroup => replacement
+                | Token.BracesGroup(child,_,_,_) => child
+                | Token.ExpandedZoneExpression when position==MacroZonePosition.Member =>
+                  Message.Error(zone.Location,"a member macro zone must produce member declarations"); null
+                | _ => Token.LooseGroup(zone.Location,replacement)
+              };
+            }
+            MacroZones.NormalizeInput(contents,zoneEnv);
+            NormalizeDeclarationZones(contents,zoneEnv,position,depth+1);
+            match (contents)
+            {
+              | Token.LooseGroup as child =>
+                mutable after = group.Next;
+                group.Child = child.Child;
+                group.Next = child.Next;
+                mutable tail : Token = group;
+                while (tail.Next != null) tail = tail.Next;
+                tail.Next = after;
+              | _ => group.Child = null;
+            }
+          | Token.LooseGroup(Token.Using(newEnv,_,_)) => zoneEnv=newEnv;
+          | Token.LooseGroup(Token.Namespace(newEnv,_,children)) =>
+            NormalizeDeclarationZones(children,newEnv,position,depth);
+          | _ => ();
+        }
+        token = token.Next;
+      }
+    }
+
     ParseClassMembers[T](first : Token, parentType : string) : SCG.List[ClassMember]
     {
+      NormalizeDeclarationZones(first,env,MacroZonePosition.Member);
       push_stream(first);
 
       def members = SCG.List();
@@ -2457,7 +2550,7 @@ using Nemerle.Compiler.Utility;
 
     static Error(tok : Token, msg : string) : void
     {
-      def script = ManagerClass.Instance.Options.Script;
+      mutable script = ManagerClass.Instance.Options.Script;
       when (script != null)
       {
         when (tok is Token.EndOfGroup && script.LastInputToken != null && tok.Location.Equals(script.LastInputToken.Location)) script.IncompleteInput = true;
@@ -2511,7 +2604,7 @@ using Nemerle.Compiler.Utility;
     {
       assert(env != null);
       def tok = get_token ();
-      def loc = tok.Location;
+      mutable loc = tok.Location;
       match (tok)
       {
         | Token.Identifier (n)              => Splicable.Name (loc, MkName (n, loc))
@@ -2519,7 +2612,7 @@ using Nemerle.Compiler.Utility;
         | Token.Operator ("$") =>
           def second = get_token ();
           def dollarLoc = loc + second.Location;
-          def loc = second.Location; // KLiss: do not include $ to the name location
+          mutable loc = second.Location; // KLiss: do not include $ to the name location
           match (second)
           {
             | Token.Identifier (id)  =>
@@ -2578,10 +2671,10 @@ using Nemerle.Compiler.Utility;
     ParseTopLevel (tok : Token.LooseGroup, mutable acc : list [TopDeclaration]) : list [TopDeclaration]
     {
       eat_assembly_attributes (tok);
-      def tokens = tok.Child;
+      mutable tokens = tok.Child;
       match (tokens) {
         | Token.Namespace (new_env, _, _) =>
-          def begin_env = env;
+          mutable begin_env = env;
 
           // update current environment
           env = new_env;
@@ -2740,7 +2833,7 @@ using Nemerle.Compiler.Utility;
                   def old_value_of_in_variant = in_variant;
                   when (key == "variant")
                     in_variant = true;
-                  def previousEnv = env;
+                  mutable previousEnv = env;
                   when (key == "mask") env = env.EnterIntoNamespace([name.GetName().Id]);
                   try { members = ParseClassMembers(children, key); }
                   finally { env = previousEnv; }
@@ -2875,6 +2968,7 @@ using Nemerle.Compiler.Utility;
 
       match (start_tok)
       {
+        | Token.LooseGroup(Token.ExpandedZoneMembers(items)) => members.AddRange(items);
         | Token.LooseGroup (toks) =>
           push_stream (toks);
 
@@ -2917,6 +3011,32 @@ using Nemerle.Compiler.Utility;
 
           match (tok)
           {
+            | Token.Identifier("decl") when peek_second_token() is Token.Identifier || peek_second_token() is Token.QuotedIdentifier =>
+              shift();
+              def name=get_splicable_id();
+              def policy=match(get_token())
+              {
+                | Token.SquareGroup as group =>
+                  match(TokenMap(group,parse_expr))
+                  { | [one] => one | _ => fatal_error(group.Location,"a field has exactly one ownership policy"); }
+                | other => fatal_error(other.Location,"expected [policy] after decl field name");
+              };
+              expect_operator(":");
+              def ty=parse_expr(TokenStoppers.Equal);
+              def initialized=peek_token() is Token.Operator("=");
+              when(initialized) shift();
+              def value=if(initialized) parse_expr() else null;
+              when(initialized)
+                mods.AddCustomAttribute(<[
+                  $(MkNameGenerated("Nemerle") : name).InternalMacros.StaticInitializer($value)
+                ]>);
+              mods.mods |= NemerleModifiers.Mutable;
+              mods.custom_attrs ::= <[ Nemerle.Internal.OwnershipFieldAttribute(typeof($policy)) ]>;
+              take_attributes_out(ref customs,System.AttributeTargets.Field,true,mods);
+              def field=ClassMember.Field(start_tok.Location,name,mods,ty,value);
+              when(initialized) InitBodyLocations(field,null,value.Location);
+              field._env=env;
+              members.Add(field);
             | Token.Identifier("type") when peek_second_token() is Token.Identifier => parseNestedTypeDeclaration()
             | Token.Operator ("$") | Token.Identifier =>
               def id = get_splicable_id ();
@@ -3101,7 +3221,7 @@ using Nemerle.Compiler.Utility;
     {
       when (bodyBracesGroup != null)
       {
-        def loc = bodyBracesGroup.Location;
+        mutable loc = bodyBracesGroup.Location;
 
         if (bodyBracesGroup.generated)
         {
@@ -3251,7 +3371,7 @@ using Nemerle.Compiler.Utility;
           foreach (Token.LooseGroup (toks) in group)
           {
             push_stream (toks);
-            def next          = toks.Next;
+            mutable next          = toks.Next;
             def bodyLocation  = if (next == null) toks.Location.FromEnd() else CalcTokenLocation(next);
             def loc2          = if (next == null) toks.Location else toks.Location + bodyLocation;
             mutable mycustoms = get_customs ();
@@ -3285,7 +3405,7 @@ using Nemerle.Compiler.Utility;
                       take_attributes_out (ref mycustoms, System.AttributeTargets.ReturnValue, true, return_value_atts);
 
                       def bodyBracesGroup = TryPeekBracesGroup();
-                      def kind = impl;
+                      mutable kind = impl;
                       def body = ParseFunctionOrExpression([]);
                       def name = AddPrefixToSplicable("get_", id, genLoc);
                       def fh = PFunHeader(genLoc, name, ret_type, parms);
@@ -3314,7 +3434,7 @@ using Nemerle.Compiler.Utility;
                       def setter_parms = parms + [PParameter (val_n, ret_type, par_atts)];
 
                       def bodyBracesGroup = TryPeekBracesGroup();
-                      def kind = impl;
+                      mutable kind = impl;
                       def body = ParseFunctionOrExpression(setter_parms);
                       def name = AddPrefixToSplicable("set_", id, genLoc);
                       def fh = PFunHeader(genLoc, typarms, name, PExpr.Void(), setter_parms);
@@ -3554,7 +3674,7 @@ using Nemerle.Compiler.Utility;
         Location.Default
       else
       {
-        def start = tok.Location;
+        mutable start = tok.Location;
 
         def findLast(tok)
         {
@@ -3864,7 +3984,7 @@ using Nemerle.Compiler.Utility;
 
       def parsedCustomAttrs       = parsedCustomAttrsRev.Rev();
       mods.ParsedCustomAttributes = parsedCustomAttrs;
-      def attrs                   = mods.custom_attrs;
+      mutable attrs                   = mods.custom_attrs;
       mods.custom_attrs           = if (attrs == null || attrs.IsEmpty) parsedCustomAttrs
                                     else attrs + parsedCustomAttrs;
     }
@@ -4083,6 +4203,9 @@ using Nemerle.Compiler.Utility;
       parse_top_extensions (mods, MacroTargets.Parameter);
 
       mutable pattern = null;
+      def qualified=match(peek_token())
+      { | Token.Identifier("decl") when peek_second_token() is Token.Identifier || peek_second_token() is Token.QuotedIdentifier => true | _ => false };
+      when(qualified) shift();
 
       def id =
         match (peek_token ())
@@ -4098,6 +4221,16 @@ using Nemerle.Compiler.Utility;
 
           | _ => get_splicable_id ()
         };
+
+      when(qualified)
+        match(get_token())
+        {
+          | Token.SquareGroup as group when group.Child!=null =>
+            def (policy,rest)=ParseExpr(env,group.Child,TokenStoppers.None);
+            when(group.Child.Next!=null || rest!=null) Error(group,"a parameter has exactly one ownership policy");
+            mods.custom_attrs ::= <[ Nemerle.Internal.OwnershipParameterAttribute(typeof($policy)) ]>;
+          | other => Error(other,"expected [policy] after decl parameter name");
+        }
 
       def t =
         match (peek_token ())
@@ -4182,7 +4315,34 @@ using Nemerle.Compiler.Utility;
 
     public ParseBlock (tok : Token.BracesGroup, parms : list [PParameter]) : PExpr
     {
-      def loc = tok.Location;
+      def expansion=MacroZones.Expand(env,tok,MacroZonePosition.Expression);
+      when(expansion!=null)
+      {
+        when(zoneExpansionDepth>=64) return fatal_error(tok,"macro-zone expansion nesting exceeds 64");
+        zoneExpansionDepth++;
+        try
+        {
+          match(expansion)
+          {
+            | MacroZoneExpansion.Expression(expression) =>
+              return if(expression==null) fatal_error(tok,"a macro-zone expression cannot be null") else expression;
+            | MacroZoneExpansion.Members => return fatal_error(tok,"an expression macro zone must produce an expression");
+            | MacroZoneExpansion.Tokens(tokens) =>
+              def block=match(tokens)
+              {
+                | Token.BracesGroup as group => group
+                | _ =>
+                  def groups=if(tokens==null || tokens is Token.LooseGroup) tokens else Token.LooseGroup(tok.Location,tokens);
+                  Token.BracesGroup(tok.Location,groups,tok.OpenBrace,tok.CloseBrace,false)
+              };
+              MacroZones.NormalizeInput(block,env);
+              return ParseBlock(block,parms);
+          }
+        }
+        finally { zoneExpansionDepth--; }
+      }
+      when(tok.IsMacroZone) MacroZones.NormalizeInput(tok.Child,env);
+      mutable loc = tok.Location;
       mutable res =
         match (tok.Child)
         {
@@ -4600,7 +4760,7 @@ using Nemerle.Compiler.Utility;
       def loop () {
         if (_op_context == OpContext.Prefix) {
           def tok = peek_token ();
-          def loc = tok.Location;
+          mutable loc = tok.Location;
           match (tok) {
             | Token.Operator ("..") =>
               shift ();
@@ -4638,6 +4798,19 @@ using Nemerle.Compiler.Utility;
               def type = try parse_expr () finally pop_stream ("cast type");
               rpn_op_stack = (CastOperatorInfo (type, decided), loc) :: rpn_op_stack;
               loop ()
+
+            | Token.Identifier("perform") when starts_operand(tok.Next) =>
+              shift();
+              Nemerle.Compiler.effect_operations.EffectOperations.Enable(Manager);
+              rpn_op_stack=(OperatorInfo.Perform,loc) :: rpn_op_stack;
+              loop()
+
+            | Token.Identifier("copy") when starts_operand(tok.Next) && tok.Next!=null
+                && !(tok.Next is Token.Operator) && !(tok.Next is Token.RoundGroup) && !(tok.Next is Token.SquareGroup)
+                && (loc.EndLine<tok.Next.Location.Line || loc.EndColumn<tok.Next.Location.Column) =>
+              shift();
+              rpn_op_stack=(OperatorInfo.SnapshotCopy,loc) :: rpn_op_stack;
+              loop()
 
             | Token.Identifier ("await") when in_async && starts_operand (tok.Next) =>
               shift ();
@@ -4695,7 +4868,7 @@ using Nemerle.Compiler.Utility;
           def parsePostfix()
           {
             def tok = peek_token ();
-            def loc = tok.Location;
+            mutable loc = tok.Location;
 
             match (tok)
             {
@@ -4948,6 +5121,14 @@ using Nemerle.Compiler.Utility;
     // parsing of expressions beginning (mostly) with unique keyword
     // we use this method to parse expressions occuring between operators, which
     // are parsed in [parse_expr] using infix to RPN method
+    parse_effect_clause() : PExpr
+    {
+      def operation=parse_expr(TokenStoppers.Arrow);
+      expect_operator("=>");
+      def body=parse_expr();
+      PExpr.Tuple(operation.Location+body.Location,[operation,body])
+    }
+
     parse_embedded_expr(stop : TokenStoppers) : PExpr
     {
       def lit = parse_literal();
@@ -4962,6 +5143,37 @@ using Nemerle.Compiler.Utility;
         def resultExpr = 
           match (tok)
           {
+            | Token.Identifier("handle") when peek_token() is Token.BracesGroup =>
+              Nemerle.Compiler.effect_operations.EffectOperations.Enable(Manager);
+              def body=parse_block([]);
+              unless(flag_sibling_keyword("with"))
+                Error(peek_sibling_token(),"expected with after a handled block");
+              def clauses=match(get_token())
+              { | group is Token.BracesGroup => TokenMap(group,parse_effect_clause)
+                | other => Error(other,"expected handler clauses in braces"); [] };
+              PExpr.Call(loc+body.Location,PExpr.Ref(loc,Name("_N_handle")),[body,PExpr.Tuple(clauses)])
+
+            | Token.Identifier("decl") when peek_token() is Token.Identifier =>
+              def name = get_splicable_id().GetName();
+              def policy = match (get_token())
+              {
+                | Token.SquareGroup as group =>
+                  match (TokenMap(group, parse_expr))
+                  {
+                    | [one] => one
+                    | _ => fatal_error(group.Location, "decl requires exactly one ownership policy");
+                  }
+                | other => fatal_error(other.Location, "expected [policy] after decl binding name");
+              };
+              expect_operator(":");
+              def ty = parse_expr(TokenStoppers.Equal);
+              def initialized = peek_token() is Token.Operator("=");
+              when (initialized) shift();
+              def value = if (initialized) parse_expr(stop) else <[ default($ty) ]>;
+              def marked = <[ Nemerle.Compiler.__ownership_value($policy, $value, $(initialized : bool)) ]>;
+              ModuleInitMacro.Register(Manager);
+              PExpr.DefMutable(loc + value.Location, PExpr.TypeEnforcement(PExpr.Ref(name.Location, name), ty), marked)
+
             | Token.Keyword("void") => PExpr.Void(loc)
             | Token.Keyword("this") => PExpr.This(loc)
             | Token.Keyword("base") => 
@@ -5026,6 +5238,9 @@ using Nemerle.Compiler.Utility;
 
                 | x => fatal_error (x, "expected [ ..elements of array.. ], ( ..sizes of empty array.. )  or `array .[rank] [..]' in array creation");
               }
+
+            | Token.ExpandedZoneExpression(expression) => expression
+            | Token.ExpandedZoneMembers => fatal_error(loc,"member declarations cannot be inserted as an expression")
 
             // tuples
             | Token.RoundGroup(groups, _, _) =>
@@ -5571,7 +5786,7 @@ using Nemerle.Compiler.Utility;
               {
                 def dollarTok = Token.Operator("$");
                 dollarTok.Next = litTok;
-                def next = litTok.Next;
+                mutable next = litTok.Next;
                 litTok.Next = null;
                 def newTok = Token.RoundGroup(Token.LooseGroup(dollarTok), null, null);
                 newTok.Next = next;
@@ -5634,7 +5849,7 @@ using Nemerle.Compiler.Utility;
           }
           else
           {
-            def next = stream;
+            mutable next = stream;
             pop_stream ();
             (stream :> Token.LooseGroup).Child = next;
           }
@@ -5770,7 +5985,7 @@ using Nemerle.Compiler.Utility;
     parse_syntax_definition (tree : GrammarElement, stop : TokenStoppers) : PExpr
     {
       def nm  = last_tok.ToString();
-      def loc = last_tok.Location;
+      mutable loc = last_tok.Location;
       def (end, parms) = parse_grammar_rule (tree, stop, (1 << 15) :> MacroTargets);
       match (end) {
         | GrammarElement.End (definition) =>
@@ -5858,7 +6073,7 @@ using Nemerle.Compiler.Utility;
           Nemerle.Compiler.MessageMacros.FatalError (last_tok.Location, "parse error, none of syntax definitions"
                               " matches input");
         
-        def next = x.Next;
+        mutable next = x.Next;
         match (x) {
           | GrammarElement.Operator ("[" as brace)
           | GrammarElement.Operator ("(" as brace) =>

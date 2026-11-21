@@ -1,0 +1,893 @@
+# Language facilities implementation status
+
+This is an engineering progress record, not a statement that the complete language extension is available.
+
+Current checkpoint: the book's
+[`14-language-facilities.md`](book/src/14-language-facilities.md) distinguishes
+intended semantics, completed validation and outstanding work. Candidate 02's
+full synchronization and ownership-contract suites have now passed. The latest
+paired compiler/runtime/macros/CLI/scripting build completed in
+`out/facilities-combined-build-04.log`, including handler array/registration,
+owned-result and captured-receiver proof fixes. Their execution validation is
+pending. The older entries below are a development history, not the current
+availability specification. This checkpoint is committed before continuing
+validation; it does not replace tracked bootstrap binaries.
+
+Earlier validated effect checkpoint: `/tmp/nemerle-effect-import-cache-contracts/toolchain` builds runtime,
+compiler, macros, CLI, portable runtime and scripting. It passes 57 qualified DLL/incremental checks,
+28 generic DLL checks, 13 malformed-metadata checks, eight ordinary incremental checks and both
+default qualification gates. The preceding identity toolchain passes the full 182 source/script
+suite; the final cache-only protection was validated separately. Ownership implementation is
+unchanged in this checkpoint: 54 cleanup and 67 immutable-policy checks were rerun successfully
+against the earlier reference-contract toolchain. Partial moves, affine escaping closures and
+policy-bearing fields remain unfinished, as do source handlers/CPS and real constructor kinds.
+The history below records intermediate results; the remaining-work list retains
+the full scope. The combined candidate 01 now passes the complete callable-effect
+checker suite under its development switch, including DLL/C# and incremental
+checks (`out/facilities-integration-01/effect-types-development.log`). Removing
+that switch and enabling the same checker by default is staged for the next
+compiler build; default-mode acceptance has not yet run. Source handlers remain
+under implementation and are a separate acceptance requirement.
+
+Current staged ownership changes are unbuilt: per-binding runtime remainder state
+is connected to partial moves into owned locals, consuming calls, owned returns
+and owned aggregates. Cleanup follows tuple components and explicitly owned fields;
+field replacement restores ownership and cleans up the old live value. Transfer
+commits occur after successful evaluation or acknowledged callee entry. Source and
+script fixtures and runtime contract cases are staged for the combined integration
+pass. Affine closure staging now includes independent capture cells, ownership
+transfer checks, generated disposable function objects, per-invocation liveness
+guards, and capture cleanup. Source/script fixtures cover ordinary repeated use,
+source rebinding, consuming captures and partial capture moves. Delegate wrappers,
+including ref/out delegates, now share the generated capture emitter and await
+the same integration pass. Async/iterator capture lifetimes and the full callable-contract integration still
+need completion and validation, as does nonlocal field borrowing.
+The next integration build follows implementation of the remaining main paths,
+rather than another expansion of snapshot cases.
+
+Source effect staging now distinguishes operation declarations such as
+`effect Ask { def ask():int; }` from named effect-formula masks. Operation signatures
+and authentic CLR metadata are connected to nominal effect inference, and the
+`perform Ask.ask()` prefix marks the resolved typed invocation for CPS lowering.
+The unbuilt CPS stage now lowers sequencing, lexical bindings, assignment,
+branches, method calls, operation requests and basic label/return continuations.
+Stage-three emission is deferred while the complete source call graph is collected;
+resumable methods receive computation entries before their mutually recursive
+bodies are lowered. Ordinary CLR signatures retain checked runner wrappers, and
+entry-link metadata connects library calls to their computations. Reused source
+IL currently falls back to compilation when this stage is enabled. Live affine
+bindings are recorded for multishot rejection. Handler clauses, complete loop and
+exception-region control flow, virtual/interface dispatch, async boundaries and
+CLR masks still require completion and validation before source effects are usable.
+
+Handler staging now accepts `handle { body } with { Effect.operation(args, resume)
+=> clause }`, checks ordinary argument/result types and requires exhaustive clauses
+for each handled effect. Typed handler IR is connected to inference, ownership
+walking and CPS. Clause effects run under enclosing handlers, and resumptions use
+the runtime's deep continuation object. Persisted operation identities distinguish
+overloads across library boundaries. Computation footprints distinguish closed
+handlers that can expose ordinary CLR masks from effects that still escape to an
+enclosing computation. Source/script cases and the runtime clause-table contract
+are staged; none of these new source handler paths has been built or validated yet.
+
+The staged control-flow pass now includes typed catches, filters, fault clauses
+and rethrows. Explicit runtime control scopes let jumps unwind handler/catcher
+frames and finalizers before entering their target. Finally frames run on normal
+completion, exceptions and jumps; abandoned effect branches run their remaining
+finalizers, while resumed branches carry independent activations. Runtime and
+source/script cases for these paths are staged for the combined integration pass.
+Compiler-generated block return values are passed to their target continuation
+instead of using a shared mutable result slot. This keeps branch control state
+separate when the same continuation is resumed more than once; explicit user
+mutable cells retain their shared-cell semantics.
+
+Local-function computation headers are now staged before their bodies, including
+mutual references; recursive tail calls return delayed steps. This connects the
+ordinary loop macros to CPS. Pattern-match bodies and guards are also staged;
+failure paths share their remaining-case entry instead of duplicating the case
+tree. Source/script loop, break/finally and match cases await integration.
+
+Constructor-kind groundwork now has value, variable and arrow kinds, an occurs
+check, transactional unification snapshots, and fresh shared-shape copying for
+generic parameter lists. Static type parameters retain this separate kind slot.
+This is not yet `F<T>` support: type applications, constructor witnesses, generated
+access adapters and their metadata still need to be connected to this solver.
+
+The `/tmp/nemerle-immutable-generic-receivers/toolchain` checkpoint adds a generic
+`where T : Frozen` clause, where `Frozen` is an
+`immutable` rule, now creates a structural immutability obligation instead of a CLR
+subtype constraint. The compiler retains native `T`, checks concrete and forwarded
+arguments, copies the proof through inherited generic parameters, and persists it
+in bounded, validated member/type metadata. CLR callers need ordinary masks for
+these constrained APIs. Focused file/script cases pass for inference, forwarding,
+argument rejection, class constraints, overrides and pseudo declarations; source
+DLL and C# checks also pass, including malformed metadata. All 123 expanded
+immutable-policy checks pass, including script DLL consumers, alongside eight
+ordinary incremental checks and 40 executable common-concepts book examples.
+Cleanup passed all 54 resource checks on the preceding immutable-generics build.
+Reference storage and generic reference-type bounds are distinguished: direct
+generic struct mutators are rejected, while explicit boxing mutates its copy.
+An integration probe still rejected `def saved:T=cell` for a mutable generic cell
+despite the new proof. A direct native-value snapshot path is now rebuilding in
+`nemerle-immutable-generic-values`; it preserves readonly binding checks and
+non-addressable result storage. Generic array/aggregate snapshot shapes remain
+separate unfinished work; this change does not claim to complete them.
+
+The native-value checkpoint now builds compiler/macros/CLI/scripting and passes
+40 focused immutable-policy checks: automatic and explicit generic copies,
+source rebinding, closure capture, mutable struct receiver rejection, malformed
+metadata, source/script DLL consumers and C# masks. Its full binding-ownership
+suite passes all 94 checks, and the updated common-concepts chapter passes all
+41 executable examples. All 57 qualified-effect/DLL/incremental regression checks
+also pass against this checkpoint. The broader remaining-work list still applies.
+
+The aggregate checkpoint, `/tmp/nemerle-immutable-generic-aggregates/toolchain`,
+now builds runtime/compiler/macros/CLI/portable runtime/scripting. Generic array,
+nested-array and payload snapshots preserve an immutability-constrained native
+element type. Runtime copying validates a requested native layout, with cached
+closed-type proofs, and rejects mutable arrays, mutable fields, init setters,
+resource/finalizer hooks and reference-only layouts. Snapshot companion argument
+mapping retains proven immutable parameters. All 47 focused source/script/DLL/CLR
+checks pass, including readonly struct field copies and runtime rejection cases.
+All 182 existing snapshot checks pass, including serial/parallel schema creation,
+incremental rebuilds and C# consumers. All 42 common-concepts book examples pass.
+The complete expanded immutable-policy suite subsequently passed all 147 checks
+against this same paired toolchain, including all source/script, DLL and C# cases.
+The remaining full-plan features below are not covered by this checkpoint.
+
+The generic effect-bound checkpoint, `/tmp/nemerle-effect-generic-constraints/toolchain`,
+builds compiler/macros/CLI/portable runtime/scripting against the updated runtime.
+It checks instantiated nominal views and generic bounds on calls, method values,
+type-only locals, fields and exported signatures. Qualified bounds use separate,
+bounded metadata keyed by CLR constraint shapes, and require ordinary C# masks.
+Nongeneric subclasses retain inherited callback-storage profiles during erasure
+checks. All 79 qualified DLL/C#/incremental checks and all 17 malformed-metadata
+checks pass. The full source suite found a false rejection of a known null value;
+`nemerle-effect-null-transfers` is rebuilding a distinct null value-flow term and
+its cache encoding. This checkpoint does not enable callable qualifications by
+default or complete source handlers/CPS. The preceding nominal-view toolchain
+also passed all 94 binding-ownership checks.
+
+The null/value-flow follow-up now passes all 232 explicit callable-type source
+and script checks on `/tmp/nemerle-immutable-native-copies/toolchain`. Known null
+values have a separate effect-graph term; built-in null comparisons retain their
+non-escaping identity views without allowing an erased reference to leave the
+comparison. The preceding null-transfer toolchain passed all 28 generic DLL
+checks and eight ordinary incremental-effect checks. Callable qualifiers remain
+gated while the remaining type/value-profile audit and source handlers are unfinished.
+
+The current `/tmp/nemerle-immutable-value-storage/toolchain` builds compiler,
+macros, CLI and scripting against the same runtime. Provably immutable concrete
+values now use the same native snapshot representation as constrained generic
+values, including inherited readonly layouts and immutable array elements.
+Value snapshots can initialize module/field storage; they do not grant nonlocal
+storage to an explicit ownership policy. Immutable struct receivers remain
+protected. All 161 expanded immutable-policy checks, 182 snapshot checks and
+43 common-concepts book examples pass against this checkpoint. Mutable inherited
+layouts, polymorphic snapshot schemas and the broader remaining work below are
+still unfinished.
+
+The next `/tmp/nemerle-inherited-snapshot-shells/toolchain` builds runtime,
+compiler, macros, CLI, portable runtime and scripting. Nongeneric inherited
+mutable layouts now use inherited snapshot companions, preserving private and
+protected base data, readonly getters and cyclic back-references. Schema member
+definition precedes compilation, with base companions compiled first. All 16
+focused checks and the full 192 snapshot checks pass, including C#, separate
+compilation and parallel/incremental schema generation. Generic hierarchy
+preparation is being extended in `snapshot_hierarchy.n`; dynamic dispatch for
+previously uncaptured runtime subtypes is still unfinished.
+
+The `/tmp/nemerle-snapshot-builder-batch/toolchain` checkpoint builds runtime,
+compiler, macros, CLI, portable runtime and scripting. All 28 focused checks pass:
+generic and closed parents, nested mutable arguments, generic self-cycles,
+recursive base arguments, nongeneric inherited layouts and snapshot constructor
+visibility, in source and scripts, plus the existing library/C#/incremental checks.
+The expanded inherited-generic library group also passes all seven checks,
+including separate Nemerle compilation, C# readonly access and repeated builds.
+The full snapshot suite stopped at `struct-resource`: copying an IDisposable
+struct is rejected, but a typing retry loses the original reference-only
+diagnostic and reports a generic missing-schema error. Preserving that reason
+is required before this checkpoint can pass the full suite. The last validated
+broad snapshot checkpoint remains the 192-check toolchain.
+
+Hierarchy generation separates parameter environments, inheritance binding,
+declaration completion and member filling. All referenced companions receive CLR
+type/parameter builders before inheritance emission, including companions used
+inside a parent's generic arguments. Inheritance emission records success only
+after completion and retries without duplicating interfaces. Interrupted typing
+does not populate or compile unfinished schema shells. Generated capture
+constructors remain protected/private, with no implicit public constructor.
+Dynamic dispatch for previously uncaptured runtime subtypes remains unfinished.
+
+An additional 11-check group passes virtual getter overrides, shadowed base
+fields, inherited generic library/C# access, and nested-generic repeated/edited
+incremental builds. A runtime probe confirms the remaining polymorphic-field
+gap: a base-typed field rejects an uncaptured derived instance even when its
+companion already exists. `CopyDerived` now resolves the actual class's marked
+companion, closes generic image arguments and checks assignability to the
+requested snapshot shape. The paired
+`/tmp/nemerle-snapshot-derived-dispatch/toolchain` builds runtime, compiler,
+macros, CLI, portable runtime and scripting. All 13 focused checks pass,
+including concrete/generic derived fields and shared instances reached through
+both base and derived fields, in source and scripts, plus expanded library/C#
+and incremental checks. Three probes also pass using the previous compiler's
+emitted schemas with the new runtime.
+Automatic generation/discovery for derived classes without an existing
+companion is still required.
+
+The later-case regression run confirms the same retry-diagnostic loss for a
+resource class (`opaque-resource`). Failure reasons are now retained by the
+schema cache rather than replaced with a generic error. The compiler-only
+`/tmp/nemerle-snapshot-failure-reasons/toolchain` rebuild succeeds and all 13
+focused checks pass, including resource struct/class diagnostics in source and
+scripts and preservation of a derived self-cycle/shared references.
+The later `object-subclass-no-slicing` check also requires the established
+InvalidCastException when no derived companion exists; the new resolver's
+missing-schema rejection has been adjusted to preserve it. A runtime rebuild
+in `/tmp/nemerle-snapshot-retry-runtime/toolchain` succeeds for both CLR and
+portable runtimes, and the missing-schema exception probe passes. The complete
+215-check snapshot suite passes against this paired toolchain, as do all 161
+immutable-policy checks. The shared-derived regression includes a self-cycle.
+The common-concepts chapter now explains inherited generic snapshots and the
+remaining runtime-subtype schema boundary. All 44 chapter examples compile and
+produce their documented output against this toolchain.
+All seven expanded library checks also pass after adding a consumer-defined
+generic subclass of a library parent. Its generated companion calls the
+imported protected capture constructor, retains inherited array snapshots and
+preserves a self-cycle across the assembly boundary.
+
+The next boundary probe, `inherited-abstract-getter`, confirms abstract getter
+inheritance is still unsupported. Snapshot generation now preserves abstract
+class/getter declarations and avoids instantiating an abstract capture result;
+concrete derived companions provide the overrides. The
+`/tmp/nemerle-snapshot-abstract-getters` compiler/macros/CLI/scripting rebuild is
+in progress, with concrete/generic getters and an abstract indexer queued for
+source/script validation. The 215/161/44-check toolchain above remains the last
+fully validated snapshot/immutable/book checkpoint.
+
+All 19 focused checks pass on the abstract-getter toolchain (concrete/generic
+abstract getters, abstract indexers, existing generic/virtual inheritance and
+shared cycles, plus the existing library/C#/incremental checks). The expanded
+abstract library probe then exposes a late-member issue: a child's inherited
+member map was initialized while the parent's reserved companion was empty.
+An inferred-return factory therefore cannot find its abstract getter to override.
+Companions now refresh inherited members after the parent is populated, retaining
+all overloads and preserving child-owned declarations. The
+`/tmp/nemerle-snapshot-inherited-member-refresh` compiler/macros/CLI/scripting
+rebuild succeeds. All 27 focused checks pass, including abstract indexer
+overloads, a consumer-defined subclass of an abstract library parent, C# reads
+and rejected writes through abstract getters, and parallel/incremental builds.
+The overload fixture uses array reads/arithmetic: opaque CLR calls remain
+conservatively effectful, so String.Length is not assumed pure by that test.
+
+Automatic subtype discovery is now being added before CLR finalization. Its
+first eligibility pass handles source subclasses with field-only layouts,
+including recursive fields and generic argument shapes supported by ordinary
+snapshot generation. Resources, opaque external layouts, reserved-name
+collisions and subclasses with unproved getter projections are skipped rather
+than introducing compilation errors into unrelated code. Tests now cover
+unseeded base-typed fields and generic subclasses, plus resource/opaque runtime
+rejections. `/tmp/nemerle-snapshot-data-discovery` is rebuilding; these cases are
+not yet claimed validated. Getter projection and broader runtime generic-argument
+schema discovery remain required for the full feature.
+
+The data-discovery compiler/macros/CLI/scripting rebuild succeeds after making
+the imported-companion predicate's IMember argument explicit. All 26 focused
+checks pass, including unseeded concrete/generic/transitive subclasses,
+resource/opaque rejections, library/C# checks and unchanged/edited incremental
+regeneration of companions not named in a method's IL. Nullable reflection reads
+in fixtures now use conditional access and still assert the expected field values.
+A further sealed-readonly subtype probe reveals a runtime representation mismatch:
+native immutable images do not inherit the requested base companion. CopyDerived
+now forces a companion at the root while retaining native generic argument images.
+The CLR/portable runtime rebuild in `/tmp/nemerle-snapshot-discovery-native-image`
+is running; concrete and generic native-subtype regressions remain to validate.
+
+Both CLR and portable runtime builds succeed, and all 30 focused checks pass,
+including concrete/generic readonly sealed subtypes reached through base
+companions and preservation of native generic argument images.
+An unrelated-generic-layout probe then exposes a false positive: scanning all
+subclasses of Parent[T] attempted schemas for unused Parent[Handle] and
+Parent[object] classes while copying Parent[int]. Eligibility now checks actual
+parent arguments and explicitly excludes native handles/reference-only types
+before native-layout proofs. `/tmp/nemerle-snapshot-discovery-parent-arguments`
+is rebuilding, with unused resource/opaque/pointer subclasses queued for validation.
+
+The parent-argument compiler/macros/CLI/scripting build succeeds and all 32
+focused checks pass. Its full snapshot run is in progress; all 161 immutable-policy
+checks pass against that paired toolchain. A mixed native/companion tuple probe
+then confirms an identity split (ReferenceEquals returned False). Native immutable
+references now participate in the context's memo table, so incompatible static
+views reject in either traversal order instead of silently duplicating a source.
+`/tmp/nemerle-snapshot-native-view-sharing/toolchain` builds both runtime targets;
+the two rejection orders and compatible native-reference sharing are being tested.
+
+All 240 full snapshot checks and 161 immutable-policy checks pass against the
+parent-argument toolchain. The new native-sharing runtime passes all 26 focused
+checks: incompatible views reject in both tuple orders, compatible native/array/
+tuple sharing is retained, and library/C#/parallel/incremental groups pass.
+The common-concepts chapter documents the compatible-view requirement and is
+being rechecked against the new runtime.
+
+The remaining getter-discovery proof needs to be captured before T3 rewrites
+typed trees (`typer.n`, beside EffectAnalysis.Collect). Retaining the tree itself
+would be unsafe; the current parsed SnapshotGetterBody is intentionally separate.
+Incremental getters may reuse IL without typing, so a proof also needs validated
+cache persistence or a targeted recheck. No getter is auto-discovered solely from
+an unannotated source method's apparent purity.
+
+## Implemented and exercised
+
+- `pseudo T,U;` binds ordinary type parameters on the next function/type, including local functions. It normalizes
+  to the existing parameter-list AST before declaration classification. Concrete names elsewhere are unaffected.
+- `<{ ... }>` has distinct lexer markers and supports expression/statement block scope and file/member declaration
+  insertion. `[Nemerle.Internal.MacroZone] macro Name(context,body)` adds a parser-stage provider selected by the
+  first name in a zone. Providers receive raw grouped tokens and can return expression/member ASTs or replacement
+  tokens, with insertion-context checks and ordinary visibility/hygiene. Provider lookup is separate from ordinary
+  macro calls, so it introduces no surrounding grammar keywords or call-name interception. Parser-stage inputs
+  invalidate incremental IL reuse. The language server records provider hover/navigation facts. Existing quotation
+  syntax is unchanged.
+- Compiler-support runtime for type-identity/signature access registration, stable resolution, concurrent late
+  registration, and conflict rejection. This is not yet automatically populated by compiler-generated schemes.
+- Compiler-support effect machine: immutable continuation frames, deep handlers, multiple resumptions, explicit
+  bind/handler delimiters, abort, enclosing-handler dispatch, delayed calls/resumptions, captured exception
+  catchers, and an iterative execution loop. Catchers are reinstated independently on each resumption; handler
+  clauses execute under enclosing catchers. Discarding a resumption descriptor does not execute its body. Source-language
+  effect syntax is not yet lowered into this runtime.
+- Initial source effect checking for named methods with `\ effect{...}`: symbolic set parsing, exact annotations,
+  recursive/forward-call fixed points, ordinary CLR calls conservatively classified as IO, shared-state accesses,
+  explicit throws and catch-all removal, and source locations for contributing effects. Inferred summaries
+  are emitted and consumed across library boundaries, including unannotated compilations with the current runtime.
+  Callable-argument rows flow through lambdas, aliases, local captures, recursion, CLR delegate conversion, and
+  separate compilation. Inherited latent rows are matched to implementation parameters by position, independent
+  of metadata row spelling. Opaque CLR calls conservatively retain callable-argument effects. Fresh immutable field
+  initialization is distinguished from mutation of existing storage; finalizable allocations contribute IO.
+  The foundational runtime can still bootstrap without these summaries. Explicit latent-effect type annotations,
+  complete escaping function-result contracts, and algebraic operation/handler syntax are not implemented.
+  Source factories now retain a returned callable's origin separately from the factory's
+  execution effects. This handles immutable aliases, branches, explicit returns, local
+  functions, captured callback specialization, and CLR delegate conversion. Creating an IO
+  closure can remain pure; calling it contributes IO. Missing/recursive return schemes and
+  imported factories without a result contract remain conservative. Result schemes are not serialized into incremental graphs yet, so factory
+  files and consumers without a complete effect graph are rechecked on incremental builds.
+  The returned-callable stage passes all 123 effect checks, all eight incremental
+  checks, the 13 executable functions-chapter examples, and compiler/macros self-build.
+  DLL result metadata now separates factory execution from returned-callable invocation, with
+  independent rows for captured factory callbacks and callbacks supplied at invocation. Native
+  functions, generic factories and CLR delegates retain these contracts across separate compilation;
+  absent metadata remains conservative. Compiler-generated result metadata is reserved to prevent
+  a source attribute from overriding inference. The dedicated immutable-policy suite passes all
+  55 checks, the common-concepts chapter passes all 39 examples, and the original ownership source
+  cases pass. Its control-flow macro fixture was migrated to explicit retained compiler references;
+  its remaining checks pass too. The result-contract stage passes compiler/macros/CLI/scripting
+  self-build, all 134 effect checks, all eight incremental checks, all 94 ownership checks, and
+  all 242 ownership-contract checks. The immutable layout proof now checks private base fields
+  with generic substitution, rejects CLR init setters, and retains the restriction on potentially
+  mutating struct receiver calls. All 67 checks in the expanded full policy suite pass, including
+  inherited generic layouts, C# init setters, struct receiver rejection, scripts and separate compilation.
+  Incremental builds persist semantic call graphs, re-solve reused
+  callers after callee body changes, retain callback specialization in frozen external-call summaries, and
+  recompile safely on corrupt/incomplete graph data. The formula kernel also provides principal Boolean-algebra
+  unification; explicit higher-order source type constraints are not yet wired to it.
+  Work in progress: parenthesized callable type qualifications normalize to an internal type marker.
+  Compiler type roots carry their constraint and retain it through generic substitution and DeepFix.
+  This syntax deliberately reports an unsupported-checker diagnostic until argument, assignment,
+  return, variance, erasure, and DLL-boundary checking is connected. It is not an accepted purity promise.
+  `check-effect-types.py` defines the source/script acceptance cases for that work and is not yet
+  part of bootstrap acceptance. The foundation compiler/macros/CLI/scripting rebuild passes;
+  non-callable qualifications are rejected in files/scripts and a valid callable qualification
+  reaches the deliberate checker gate. Value-flow requirement nodes are now collected for locals,
+  assignments, conversions and call arguments, with variance-aware signature checks after inference.
+  Their cache encoding deliberately falls back to source checking. A loader build exposed an
+  unfinished generated return-slot type; collection now reads available slot types without forcing
+  incomplete expression types, and the corrected compiler/macros/CLI/scripting chain rebuilds.
+  Return requirements, array/tuple elements, readonly field initialization, casts and typed cell aliases
+  are now checked. The test-only `NEMERLE_EFFECT_TYPES_TESTING=1` switch exercises this unfinished
+  checker; default file/script compilation still rejects qualifications. Its first 68 source/script
+  cases pass, including higher-order variance and typed generic-list reads, and the default gates pass.
+  The ordinary effect/DLL regression also passes. A new generic-constructor counterexample exposes
+  an outstanding erasure hole: an unconstrained T can be forged by casting an IO callback through
+  object, then read as a qualified field after instantiation. Generic parametricity/creation summaries
+  and their DLL contracts must close this hole before qualifications are enabled by default.
+  The counterexample also passes a falsely pure caller and prints IO at runtime in testing mode.
+  Source class-parameter cast summaries reject the direct case. Per-method forging/erasure risks
+  now propagate through generic call bindings to a fixed point, and parameter-result projections
+  preserve identity helper contracts. All 80 source/script development checks pass, including
+  indirect helper casts, generic ref writes, erased collection mutation, safe boxes and identity.
+  Safety summaries are attached to the committed method attempt and class summaries are rebuilt
+  from them. Generic source files currently disable IL reuse until their safety graphs are persisted.
+  A versioned metadata codec, class/method safety attributes, and an imported result-projection
+  reader rebuilt with the runtime/compiler/macros/CLI/scripting chain. All 12 separate-compilation
+  checks pass with the source hidden: safe identity and boxes work, while unsafe constructors,
+  factories, ref writes and collection erasure fail, in both files and scripts. Open virtual dispatch
+  now conservatively discards implementation-only generic safety and result projections; both
+  source/script regressions and the hidden-source DLL regressions pass after rebuilding.
+  Four source/script checks reject hand-written safety attributes. Five foreign-DLL checks reject
+  unsupported versions, invalid/repeated parameter indices, invalid result projections, and missing
+  safety metadata without internal compiler errors.
+  Concrete callable qualifications now have a bounded versioned member-signature codec, late
+  method/field metadata emission, and signature restoration during CLR import. Restored types are
+  cloned rather than modifying shared CLR type roots. The first chain rebuilt, but boundary tests
+  exposed an attribute-name mismatch: nested CLR names use `+`, so the reader skipped the contract.
+  The corrected reader, metadata emission for abstract/interface declarations, and an unsupported
+  compiler-feature marker for C# are rebuilding. Hidden-source tests cover parameter/result/field
+  and nested generic qualifications, writes, unrelated callable types, malformed paths, and ordinary
+  C# mask wrappers. These checks have not passed yet.
+  The corrected reader passes 14 file/script checks for qualified parameters, method/interface
+  returns, field reads and field writes. The next nested-generic case exposed a metadata-pass
+  assertion on a synthetic method without a CLR body; the pass now filters non-emitted members.
+  Malformed import errors are retained on the member and reported on use rather than being lost
+  in speculative loading. Iterative, cycle-aware type traversal replaces silent 64-level truncation
+  when detecting qualifications and generic risks. Property feature markers and deep-type checks
+  are added. This combined follow-up is rebuilding; nested generic, malformed-path and C# mask
+  acceptance remain unverified.
+  All nine malformed import checks pass after member-use diagnostics were introduced. Direct C#
+  field/method access and interface implementation correctly report `NemerleEffectTypes`; ordinary
+  mask wrappers compile. The property fixture exposed late external attributes on created CLR
+  properties. The adapter now persists those attributes with external constructor references; its
+  full Mono/CoreCLR platform suite passes, including resources and signing. The test runner now
+  includes all production adapter sources.
+  Return checking now distinguishes a virtual method's own implementation from virtual dispatch.
+  Inherited parameter/result qualifications are checked with class/method substitutions, and
+  ancestor contracts are followed through source and external abstract override chains. A probe
+  confirmed that an unannotated intermediate abstract override previously hid a pure ancestor.
+  A separate C# probe confirmed the same gap for feature markers; overrides now retain inherited
+  qualification feature requirements. The combined override/property corrections are rebuilding.
+  The override build passes superclass result inference, generic substitution, parameter widening
+  and rejection of narrowing. The transitive abstract-body effect checks pass in files/scripts,
+  along with the existing effect DLL regression. Interface qualification checking exposed use of
+  a class-only substitution API; it now uses implementation-specific interface instantiations.
+  A separate probe exposed aggregate erasure: a generic container could be erased and its callback
+  replaced while the callback's qualified type survived. Safety summaries now distinguish root
+  value erasure from aggregate storage exposure, including helper propagation and version-2 DLL
+  records. Version-1 records conservatively lack the new guarantee.
+  Twenty focused file/script checks pass for this distinction, generic and multiply instantiated
+  interfaces, abstract overrides and virtual qualified results. The 70-level invariant-type stress
+  case then timed out: bidirectional checking revisited the same type pairs exponentially. A
+  reference-identity pair cache now bounds repeated work; qualification discovery also uses identity
+  rather than structural equality, which omits qualifications. Compiler-generated attributes now
+  use the persistence adapter too; direct construction had bypassed the late-property fix. These
+  follow-ups are rebuilding. Deep-type, complete DLL/property and final C# acceptance remain pending.
+  The pair-cache and attribute-path rebuild passes all 124 source/script checks, including both
+  70-level depth cases, and all 20 generic DLL checks. Property reads work; the next negative write
+  fixture exposed missing `Parm.required_type` on setter calls synthesized by T2. Effect collection
+  now falls back to the instantiated callee signature. That rebuild passes all 132 source/script
+  checks (including qualified tuple/array returns) and all 34 qualified DLL/C# boundary checks.
+  Six C# checks cover fields, methods, properties, direct interface implementations, indirect
+  overrides and ordinary mask wrappers. Default qualifications remain deliberately gated.
+  Additional probes identify two remaining gaps before enabling qualifications. Reference calls
+  were checked only as inputs: an unqualified `ref` function could replace a qualified caller's
+  cell. Reference arguments now check both directions; `out` checks the written result, stores use
+  their logical element type, and overriding out parameters preserve output variance. New source,
+  script and DLL tests are added; this reference-contract correction is rebuilding.
+  Generic static field access also bypasses constructor-based class safety. The reproducer is
+  `/tmp/nemerle-static-effect-probe/main.n`; source regressions include safe static storage, direct
+  static forgery and forgery through a generic helper returning a container. Generic type uses
+  (static members as well as constructors) must enter safety summaries, propagate class risks
+  through helper substitutions, and be checked at qualified uses. This work is still outstanding.
+  The reference-contract toolchain (`/tmp/nemerle-effect-reference-contracts/toolchain`) passes
+  all 16 new file/script checks: compatible references, broader-write rejection, callee-body
+  enforcement, out covariance, and qualified logical-cell aliases. All 42 qualified DLL/C# checks
+  also pass, including the four new ref/out boundary cases. The previous paired toolchain passed
+  the full 132-case source/script set and default gates; the complete expanded set has not been
+  rerun and now includes the deliberately pending generic-static regressions.
+  Next, generic safety needs explicit type-use records alongside call records. Record constructor,
+  generic static-field and instantiated member-owner types; merge source-class risks into the
+  safety fixed point and substitute them through helper type arguments. Otherwise a helper returning
+  `List[U]` from a generic static field hides a class's forging risk from a qualified caller. Preserve
+  the safe-static case and the root-callable-erasure case. Use interface-aware parent instantiations,
+  not the class-only substitution API. Also audit qualifications introduced by closed generic bases
+  and their preservation across compiled class signatures before enabling the feature.
+  Full callable type contracts, wider generic parametricity and CLR boundary validation remain
+  incomplete; qualification syntax remains gated by default.
+  Full first-class qualification enforcement and DLL-boundary checking remain incomplete.
+  The static-storage correction is now implemented but awaiting its paired build and regression
+  run. CLR generic static slots erase source effect qualifications on substituted class arguments;
+  qualifications written directly on the field or property remain enforced. Static parametric
+  methods retain their argument contracts. Generic safety summaries now record instantiated
+  instance-owner types and propagate static reads/writes through helper methods. Member signatures
+  are reconstructed after inference so cached pre-inference types cannot restore an erased bound.
+  New regressions cover shared static aliases, explicit static contracts, static properties and
+  parametric methods. Higher-order callable erasure also checks contravariant callback inputs:
+  boxing a function must not discard a qualification that its implementation requires of callers.
+  These changes remain behind the development gate until the tests and broader audit pass.
+  The static-contract toolchain builds compiler/macros/CLI/scripting and passes the new direct
+  shared-slot and inferred-slot rejection cases, explicit field/property contracts, parametric
+  static calls, and both higher-order erasure cases in files and scripts (18 checks). Its DLL
+  regression found an incorrect reconstruction of constructor expressions as void; the correction
+  retains their inferred instance type and is rebuilding as `nemerle-effect-static-instances`.
+  A duplicate focused test process exited 137 while four suites ran concurrently; use fewer
+  simultaneous compiler processes for the next acceptance run. No default feature gate was removed.
+  The constructor-corrected static-instances toolchain passes all 28 generic DLL checks and all
+  42 qualified DLL/C# checks. Generic boxes and delegate/container construction now retain their
+  object types. A new source counterexample confirms that the inherited-contract early exit missed
+  qualifications supplied solely by a closed base argument. The checker and inherited CLR feature
+  marker now inspect instantiated base signatures; this correction is building separately as
+  `nemerle-effect-inherited-arguments`. Class-supertype metadata preservation remains outstanding.
+  The inherited-arguments toolchain now passes all 182 source/script checks, including the new
+  closed-base and closed-interface contracts, static erasure, callable variance, references,
+  delegates and bounded deep-type checks. Its existing 42 qualified DLL/C# checks also pass.
+  Supertype metadata preservation is now implemented but unvalidated: sparse type-level contracts
+  identify each inherited CLR instantiation by its assembly-qualified erased shape, avoiding
+  dependence on interface reflection order. The importer restores both direct and transitive
+  supertype tables and validates malformed type metadata when the type is used. The runtime
+  attribute now permits class/struct/interface targets. The expanded acceptance includes four
+  separate-compilation inheritance cases, a closed-generic C# override, and three malformed class
+  contracts. `nemerle-effect-supertype-contracts` is building these changes; the gate remains.
+  The supertype-contract toolchain builds all requested stages, including portable runtime, and
+  passes 13 malformed foreign-metadata checks (the previous nine plus class version, position,
+  duplicate-position and depth-limit diagnostics). The first valid separate-compilation case
+  exposed dynamic-versus-saved assembly-name differences. Root scopes now use a relative `self`
+  identity for the contract's assembly, a stable core-library identity, and external simple names
+  plus strong-name tokens without producer runtime versions. The qualified DLL producer now has
+  an explicit assembly version. This identity correction is rebuilding as
+  `nemerle-effect-supertype-identities`; valid class-contract roundtripping is not yet proven.
+  The identity toolchain now passes all 182 source/script checks and all 55 expanded qualified
+  DLL/C# checks. Versioned class and interface contracts roundtrip, distinct interface bounds
+  remain separate, incompatible overrides fail, C# cannot override the closed generic contract,
+  and ordinary masks remain callable. The new import-cache toolchain also builds every stage.
+  Imported qualification handles now mark their consumers for source rechecking, including
+  repeated uses and members whose declaring type supplies the inherited contract. Two-file
+  incremental checks pass; the previous toolchain also conservatively rechecked this fixture,
+  so it is additional regression coverage rather than proof of a newly reproduced cache failure.
+  Malformed metadata and ordinary incremental reuse are being rerun against this cache change.
+  Revalidation against the reference-contract toolchain passes all 54 ownership cleanup checks
+  (including async, iterator disposal, moves and throwing cleanup) and all 67 immutable-policy
+  source/script/DLL/CLR checks. These do not establish completion of partial moves, affine
+  escaping closures or policy-bearing fields; those remain in the implementation list below.
+- Compiler-support synchronization segments use the storage object's CLR monitor, deduplicate aliases, support
+  suspension/reacquisition and exception-safe disposal, and permit suspended transfer to another thread.
+  An initial post-closure lowering pass automatically protects instance/static fields, captured cells and arrays,
+  releases the segment around calls, and reacquires storage on subsequent accesses. Native/script tests cover
+  concurrent increments, call boundaries, evaluation order, exceptional exits, filters, iterators and async.
+  Ownership flow records a conservative per-access uniqueness proof across its fixed point; it omits array
+  guards for proven owned/exclusive storage, retains them for potentially shared nested arrays, and does not
+  treat ordinary CLR mask parameters as checked exclusive inputs. Generated-method inspection verifies those
+  distinctions. Compiler self-build exposed and reproduced two IL placement bugs (filters and inlined iterator
+  loops), both corrected. Monitor diagnostics then identified an inverse static-owner/array acquisition order in
+  generated macro-context `Get`/`Clear`; matching the order let the toolchain complete a self-hosted parallel
+  build, including scripting. Repeated parallel macro-heavy compiles are now an acceptance gate. A threaded
+  managed-reference test reproduced missing storage-identity propagation (lost updates in script execution).
+  A one-shot thread-local root handoff now passes native/script tests for fields, arrays, forwarding, out
+  parameters, struct receivers, constructors (including generic constructors), null receivers and failed type
+  initialization. Mixed direct/ref updates verify actual monitor identity for direct, virtual, interface,
+  explicit-base, generic, static-field and captured-cell calls. The handoff initializes the actual target type
+  before publication, preserves nonvirtual dispatch, checks generic method arguments, forwards incoming roots,
+  and closes exceptional unconsumed handoffs on the caller's next access or cleanup. A self-hosted toolchain
+  build and the full snapshot regression suite pass. Persisted constructor metadata uses an exact substituted
+  runtime signature lookup because the persisted CLR emitter rejects constructor ldtoken operands.
+  Typed per-target delegate lowering passes mixed-update, multicast operand evaluation, return/out, exception,
+  exception-filter and null-receiver tests in files and scripts, and a subsequent full self-build passes.
+  Cross-DLL native calls and a runtime-only C# consumer verify ordinary wrappers and the raw ref ABI; foreign
+  refs without an owner use a conservative gate, not a claim of coordination with uninstrumented CLR field
+  accesses. The full synchronization matrix, 242 ownership-contract checks, 39 cell-reference checks, 135
+  snapshot checks, embedded-host/saved-artifact checks and 34 chapter02 examples pass. The book renders with
+  the pinned mdBook executable without Cargo.
+  A nonmutating use analysis now omits guards for fresh readonly local arrays whose references never escape;
+  returned, aliased, reassigned, passed and potentially shared nested arrays retain guards. Method-body
+  inspection and a 20,000-allocation loop verify this distinction. Mixed GetValue/SetValue/indexer updates
+  reproduced a missing candidate case (3,960 rather than 4,000); the corrected lowering passes in both modes.
+  Immutable array-shape-only reads omit guards while GetValue/SetValue retain element protection; native/script
+  method-body and mixed-update tests pass. Ref-like receivers are not boxed for root handoffs. Address lowering
+  preserves ref-returning assignment targets and invokes them before the RHS; Span, ReadOnlySpan and an invalid
+  index with an observable RHS pass in both modes. All ten .NET interop chapter examples pass after that fix.
+  The paired toolchain then passes all 105 checks in the full synchronization suite, including the repeated
+  parallel compiler and runtime-only cross-language deployment checks.
+  Writable ref-returning elements and overloaded static ref-returning CLR calls can be passed onward as managed
+  ref arguments. Readonly returns and ordinary value calls remain rejected. Returned addresses are captured once
+  before later arguments, retained in compiler-managed byref locals and reused for dispatch/storage; loading their
+  contents and assigning through them respect value/reference element types. A C# fixture reproduced duplicate
+  receiver evaluation and reversed argument order before that fix; 16 focused native/script checks now pass,
+  including reference-type stores. Readonly span-of-struct field reads exposed another invalid-IL case. They use
+  value copies for readonly access; the emitter uses the substituted typed result rather than a reflected open
+  generic parameter when loading a returned reference. Imported properties honor readonly return metadata instead
+  of treating every byref getter as writable. The combined correction passes focused native/script checks for the
+  previously failing struct read, rejected readonly assignment, writable ref arguments, evaluation order and
+  reference-type stores. All 160 executable book examples and all 121 checks in the expanded synchronization suite
+  pass against this final combined toolchain. Ignoring a generic ref-return result also passes in files and scripts.
+  The subsequent bootstrap built both compiler stages, Nitra, scripting and the language server. Extension
+  packaging passed with network access, and the packaged server answered initialization. Full bootstrap
+  acceptance still remains. The full-book rerun passes all 160 executable examples.
+- Ownership front end and initial typed checks: standalone nominal `rule` metadata, typed `decl` locals,
+  with the modes `owned`, `shared`, `exclusive`, and `immutable`. Immutable bindings preserve their
+  declared CLR type and require initialized, provably immutable data. The recursive layout check accepts
+  scalars, immutable tuples/snapshots, sealed readonly data classes and readonly-data structs. It rejects
+  mutable fields, mutable descendants of readonly fields, open polymorphic types, unconstrained generic
+  values, native handles, and resources. Immutable values can escape and be captured; captured bindings are
+  rechecked for writes and ref/out escapes. Methods on non-scalar value-type receivers remain conservative.
+  Immutable policies are validated on parameters and across DLL boundaries; reads of checked immutable
+  captures no longer introduce a spurious State effect. All 67 dedicated file/script/DLL/CLR checks pass.
+  These modes provide
+  ownership transfers, shared/exclusive borrowing and reborrowing, alias lowering to the original local cell,
+  initialization/move joins, forward/backward-jump edges, cleanup edges through finally, and exception-path checks.
+  Inlined local calls and compiler-generated loops are checked at their call site, with a monotone fixed point for
+  tail-recursive loop transfers. Escaping closures still require a declared contract.
+  Source and script tests also consume compiled rule metadata.
+  Generated drop flags provide scope cleanup and ownership transfer for IDisposable resources, including reassignment
+  and exceptional exits. Flags persist with their resources in async/iterator state machines; suspension is distinct
+  from a logical scope exit. Tests cover resumption, exceptions, moves, early/repeated iterator disposal, and disposal
+  before enumeration starts. This is still an initial subset: nonlocal policy storage, partial moves, inferred
+  call contracts, and escaping closures are not complete. Unsupported operations are rejected conservatively.
+- Named effect masks (`effect Work { IO + State }`) compose formulas through normal source name lookup.
+  The compiler rejects cycles and preserves the expanded formula in DLLs, including when a public mask
+  uses private dependencies.
+- Named shared and exclusive parameters carry their contracts in parameter metadata. The compiler checks callee
+  mutation and escapes, caller arguments and temporary loans, and inherited signatures. Loans last through
+  evaluation of later arguments and are released on unwind. Static and reference-type instance methods,
+  including virtual and interface methods, can consume owned parameters. The caller keeps cleanup active until the callee acknowledges entry, including
+  when CLR type initialization fails or the receiver is null.
+  C# sees the ordinary library mask; direct calls to the qualified method require compiler support.
+  Metadata-aware handoffs resolve the actual override/interface target after receiver and argument evaluation,
+  finish its type initialization before publishing the frame, and preserve explicit base dispatch. Input and
+  result frames use the actual target's checked identity. Captured operand temporaries retain the original
+  cleanup-flag identity when a call both consumes a resource and returns ownership.
+  Class overrides and interface implementations now share a contract-enumeration API: parameter modes, owned
+  and borrowed result contracts, mask status and inherited effect contracts are all checked. Previously the
+  interface-only list missed class overrides, allowing result/effect contract erasure. Source and DLL negative
+  tests reproduce that omission and now reject it. The expanded dispatch suite passes 79 native/script/DLL/C# checks,
+  including generic and explicit interface dispatch, null calls, evaluation order, base forwarding and cleanup
+  failures. The existing ownership-contract suite passes 242 checks and the effect suite passes 86; additional
+  checks cover class-override latent-row renaming through foreign DLL metadata. The ownership book chapter
+  passes all 36 examples, including virtual ownership and owned results with managed-reference arguments.
+  Compiler-managed address capture now supports virtual owned results with ref/out operands. Address aliases
+  retain known storage roots and incoming-reference provenance for synchronization handoffs. Native/script
+  tests cover scalar and reference-valued ref operands, out operands, repeated aliases, address selection before
+  later argument evaluation, invalid-index ordering and direct/forwarded mixed threaded updates (4,000 each).
+  All 121 synchronization checks also pass with address-alias lowering. The paired runtime, compiler, macros,
+  CLI, portable runtime and scripting loader self-build successfully with the new compiler. Post-self-build
+  checks pass: 23 dispatch/interop checks, 14 synchronization checks and all eight embedded scripting/API/parity
+  groups. Existing generated-script debug-location warnings remain unchanged from the earlier baseline. The
+  updated HTML book renders without Cargo.
+
+- Owned result contracts use `[Nemerle.Internal.OwnedResult]`. Returning paths produce fresh storage or move
+  an owned binding into a checked result frame. The caller claims cleanup after the callee returns successfully.
+  Pending results are disposed if callee cleanup throws. Explicit returns, branches, consuming-parameter returns,
+  property getters, separate libraries, and the C# boundary have targeted checks.
+- Borrowed result contracts use `[Nemerle.Internal.BorrowedResult(index)]`. The zero-based index identifies a
+  shared or exclusive parameter of the same type. Returned borrows must refer to that source and retain its mode.
+  Caller bindings retain the source loan until their scope ends. Forwarding helpers, explicit returns, cleanup
+  exceptions, and separate compilation have targeted checks. Rebinding an exclusive local requires fresh storage
+  or a proven-exclusive ownership transfer.
+
+- Explicit CLR ownership wrappers use `[Nemerle.Internal.OwnershipMask]`. The body keeps its source ownership
+  checks, while calls use an ordinary CLR signature. Owned inputs are adopted on method entry. Owned outputs
+  remain protected through wrapper cleanup, then pass to the CLR caller. Borrowed outputs become ordinary CLR
+  references. A C# consumer exercises shared inputs, borrowed outputs, consumed inputs, and owned outputs.
+  Self-tail-call lowering preserves mask parameter cleanup.
+
+- Prefix `copy value` supports immutable scalar values and deeply copied one-dimensional arrays.
+  `FrozenArray[T]` provides read-only CLR indexing, preserves shared inner arrays, and supports nulls.
+  The compiler permits snapshots of owned/shared array sources without moving or escaping the source.
+  Tests cover native sources, scripts, separate compilation, and C# reads/write rejection.
+  Unknown element representations and reference-only resources are rejected. Tuple snapshots map element
+  types, use readonly capture constructors, and preserve cycles through reference tuples and shared elements.
+- Data classes directly extending object and user-defined structs receive nested immutable companions. Copies include
+  private fields, preserve object/array cycles and reference sharing, and do not run source constructors.
+  Snapshot property getters are rechecked as pure over immutable fields; setters and ordinary methods are
+  omitted. Companions are reused across DLL boundaries and readable from C#. Disposable/finalizable objects
+  are rejected, and runtime subtypes are rejected rather than sliced. Generic companions distinguish source and snapshot arguments, so generic fields
+  can change from mutable arrays to frozen arrays. Recursive instantiations, DLL consumption, C# nested-write
+  rejection, and parallel incremental rebuilds are exercised. Inheritance and opaque object-typed fields
+  still require further implementation.
+
+- Explicit lexical local references (`def view = ref value`) resolve to the same local storage identity.
+  Type-changing flow, assignment/initialization checks, closure capture, and ownership policies all use
+  the original cell. Aliases introduce no CLR wrapper, value copy, or second cleanup obligation.
+  Typed aliases (`def view:int = ref value`, also mutable aliases) constrain the same stable cell type rather than
+  creating a converted copy. Type inference commits equality before comparing fully fixed shapes; widening and
+  narrowing are rejected. Whole-scope assignment facts reject typed views of type-changing cells, including
+  changes seen by nested functions; untyped aliases retain ordinary flow dispatch. All 73 cell-reference checks
+  pass in files/scripts and across an escaped-closure DLL boundary, covering generic, uninitialized, array/span,
+  readonly, move and shared-borrow cases. The updated ownership/common-concepts chapter passes 37 examples.
+  Logical references now also select stable module/static fields, object fields and array slots. Receiver/index
+  operands are captured once, and a discarded address probe validates null/bounds at declaration without reading
+  the cell. Closures retain heap-safe receiver/index recipes rather than CLR managed pointers; struct field chains
+  preserve their original local, object or array storage. Readonly paths reject writes, constants have no cells,
+  and mutable field aliases request snapshots when assigned to ordinary def bindings. Native/script checks cover
+  location selection, closure capture, generic field substitution, readonly struct paths, CLR ref arguments and
+  escaped closures across a runtime-only DLL boundary. Property/accessor cells,
+  type-changing module containers and ownership projection loans still require further work. A reference into
+  struct this cannot escape its defining function. Owned receiver projection currently fails the existing
+  ownership escape check instead of silently retaining an untracked alias.
+  The paired compiler/macros/CLI/scripting rebuild passes; all 73 prior local-reference checks and all 38
+  updated chapter02 examples pass, and the HTML book renders without Cargo. All 121 synchronization regression
+  checks pass, including mixed threaded updates, coroutine/delegate paths, repeated parallel macro-heavy builds,
+  cross-DLL reference-root coordination and runtime-only C# callers. Additional native/script lifetime checks
+  permit selecting an object field through a ref object parameter while rejecting escaping fields inside a ref
+  struct parameter. Native ref/out parameter aliases now reuse the original parameter cell and its existing
+  closure-lifetime checks. Fourteen targeted native/script checks pass for reads, writes, generic parameters,
+  forwarding through alias chains, out assignment and escaping-closure rejection; the escaped-local-closure
+  DLL regression also passes. Full reference-suite revalidation against this paired toolchain passes: 85 local
+  reference checks and 66 nonlocal reference checks, including files, scripts and escaped-closure DLL consumers.
+  Default-copy recognition now resolves direct mutable field/property reads and array/indexer
+  selections before choosing their immutable snapshot shape. The parser applies the same selection to file-state
+  inference and emitted initializers. A paired compiler/macros/CLI/scripting rebuild passes after six scripting
+  host/session captures were made explicitly mutable. Targeted native/script checks pass for field/property/array/
+  indexer snapshots, readonly rejection, single receiver/index/getter evaluation, explicit mutable retention and
+  source-class elements. A reduced library-only macro-local schema fixture exposed a missing emit-builder
+  internal error in serial and parallel modes. Macro expansion now propagates ParallelConflict retry signals instead of masking them as user
+  errors. IgnoreConfusion macro-exception traces located the remaining failure: a library's earlier source type
+  was already finalized, and its emit builder discarded, before a later method requested a nested schema. A
+  subsequent change keeps ordinary emit builders open through method emission, drains finalization
+  hooks to a fixed point, and then finalizes value types before the other ordinary types. Auxiliary emission
+  retains its existing order. The reduced library/consumer gate now passes in both serial and parallel modes.
+  All 162 snapshot checks pass against this paired toolchain, including the new direct-storage cases and DLL/C#
+  consumers. An iterator compile timed out once under the concurrent self-build; it did not reproduce in twelve
+  subsequent parallel compiles or the ten focused synchronization checks, and the stress-built iterator runs.
+  Keep this observation in the final bootstrap/parallel acceptance audit.
+  Runtime self-build passes after eleven reference-retaining generic-element/frame captures were made mutable;
+  six corresponding scripting host/session captures were also migrated. Compiler self-build identified 316
+  additional reference captures, now explicitly mutable, across fifty files; later attempts identified further
+  AST/token/location captures, also migrated. Typed method-group assignments exposed lost expected callable context in storage classification. A subsequent
+  source fix preserves expected function/delegate signatures while leaving shape-changing snapshots unconstrained;
+  local/file method-group regressions pass against the successfully rebuilt compiler containing that fix.
+  The complete host runtime/compiler/macros/CLI/scripting chain now self-builds, with the CLI/loader completion
+  continued from the successfully rebuilt compiler and macros. Compiler bookkeeping retains ordinary location,
+  token, AST and scratch-array values explicitly; tuple reads use one retained temporary where the bootstrap
+  compiler cannot parse mutable tuple destructuring. Macro source captures and CLI option/version captures were
+  migrated too. Internal `_N_reference_capture` macro binders preserve foreach direct-pattern and using semantics
+  without changing user bindings to mutable; ownership/lifetime checking still sees the underlying expression.
+  Six native/script binder checks pass, together with the snapshot DLL/C# and serial/parallel schema gates.
+  Typed local/file method groups, delegate conversion, generic inference and receiver-once evaluation pass;
+  ordinary local and file-level labeled blocks retain their syntax. An explicit block-return jump in a file-state
+  initializer remains rejected by the pre-change compiler too; that pre-existing boundary was not broadened.
+  Post-self-build checks pass: all 85 local references, all 66 nonlocal references, and the rebuilt .NET Standard
+  runtime. The completed loader toolchain also passes all 182 snapshot checks, 121 synchronization checks,
+  91 effect checks, 242 ownership-contract checks, 54 resource-cleanup checks, and 164 executable book examples.
+  The final full bootstrap remains outstanding.
+  Direct mutable/policy-cell to def assignments now request snapshots, including typed bindings, local
+  tuple patterns, and file-state inference. Mixed-type cells map each alternative to its snapshot shape.
+  The compiler, runtime, and script loader use explicit mutable bindings where their algorithms retain
+  raw reference values. Source migration and broad regression validation are in progress.
+
+The new suites are `check-pseudo-declarations.py`, `check-macro-zones.py`, and `check-language-runtime.py`; all are
+included in quick bootstrap validation. The first two exercise files and scripts. Runtime fixtures cover repeated
+registration, delimited multishot effects, 100,000 successive effects, and concurrent protected updates.
+
+Validation on Linux: the two-stage compiler and Nitra builds passed. The quick bootstrap covered
+58 flow cases, 209 corner runs, 97 language-server checks, 66 debugger checks, and Theia extension
+installation. The Windows installer check reported an optional skip because PowerShell was unavailable.
+The run identified two failures: invalid Android executable projects fetched references before rejecting
+the project kind, and the Unix installer compiled the new macro zone event hook against the pinned
+compiler. Both were fixed and passed their separate target and installer reruns. The quick aggregate
+has not been rerun after those fixes. All 153 book examples passed.
+
+Development toolchains rebuild the portable .NET Standard runtime with the host runtime when rebuilding
+the runtime sources. If the reference pack is unavailable offline, the build reports the skip and does not
+leave a portable runtime copied from the old toolchain.
+
+Additional effect validation covers independently restored exception catchers on repeated resumptions, inherited
+callback-row renaming across a compiled interface boundary, and frozen external-call specialization in incremental
+graphs. The full incremental compiler matrix produced matching assemblies for unchanged and body-edited builds;
+the spliced compiler also rebuilt the runtime correctly. Invalid callable formulas/bindings in otherwise valid
+cache records fall back to source compilation. A generated method with 2,000 callback calls compiled and ran.
+
+## Remaining implementation
+
+Constructor-application staging now includes a transactional kind solver wired
+to overload rollback, application binding for pseudo constructors, native
+constructor witnesses outside user generic classes, and a curried CLR carrier.
+The carrier validates its native payload and dispatches through the access
+registry. Ordinary value positions reject incomplete constructors. These
+changes and their runtime fixtures are unbuilt. Native-value packing/unpacking
+has staged conversion and emission paths that preserve ownership identity;
+owned carriers forward deterministic cleanup to their native payload.
+Access-operation staging now records reads, writes, indexers and ordinary
+method calls as complete receiver/argument/result profiles. Stage-two call
+substitutions forward these demands across generic functions. A compiler pass
+emits ordinary typed native adapters and profile signatures, and exports
+positional requirements for DLL consumers. Runtime discovery matches those
+signatures, closes generic adapters, and retains a resolved profile; it does not
+choose native members or invoke them through reflection. Carrier calls pass
+payload storage by reference so adapters can preserve value-type mutations.
+Access results must acquire a type from their context or an annotation. The
+new source, script and runtime fixtures are staged for combined validation.
+Imported kind contracts, recursive-demand normalization, source diagnostics,
+CLR masks and the complete separate-compilation path still need validation and
+integration before this constitutes finished higher-kind support.
+The next acceptance pass must build the combined implementation before expanding
+individual edge cases; whitespace checks do not validate compiler semantics.
+
+Combined integration has started. The corrected runtime passes all eight
+`check-language-runtime.py` source/packaged gates: generic adapter discovery and
+dispatch, the multishot effect runner, ownership transfers/aggregate cleanup,
+and synchronization. Evidence is in
+`out/facilities-runtime-corrected-checks.log`; that toolchain still uses the
+previous compiler, so these results do not establish source lowering or a
+successful bootstrap. The new compiler's first diagnostic pass found header,
+import, API and internal alias-binding errors across the staged facilities;
+the fixes are being built together. `tests/check-language-facilities.py` retains
+each selected suite's result against one paired toolchain and continues after
+a failing suite so failures across facilities can be reviewed together.
+
+The late-provider discovery gate also passes after an initial lookup miss and
+an explicit assembly load (`out/facilities-access-discovery.log`). The first
+source higher-kind smoke compile reached generated native adapter code and
+exposed a wrapper passing a read-only parameter by reference; that wrapper now
+uses a mutable local. The new compiler, macros and CLI have built, while the
+portable-runtime stage exposed carrier implementation accesses being treated
+as source `F<T>` accesses. Logical applications now carry a compiler-only kind
+marker through type cloning; ordinary CLR references to the carrier keep value
+kind, and its implementation accesses its own storage directly. These last
+fixes are rebuilding and have not passed the source suites yet. Adapter scheme
+keys now normalize generic parameter identities and native profiles across DLL
+callers. An assembly marker also selects resumable-call lowering for a library
+that forwards foreign effects without declaring or performing operations itself;
+`check-source-effects-dll.py` covers that transitive path with producer sources
+removed.
+
+### Combined candidate 01
+
+The paired compiler/runtime/macros/CLI/scripting build completed in
+`out/facilities-combined-build.log`; its immutable test image is
+`out/facilities-candidate-01/toolchain`. The combined matrix records results in
+`out/facilities-integration-01/results.json`. Runtime, late-provider discovery,
+ownership dispatch, immutable policies, local/nonlocal logical cells, effect
+formulas and incremental effects pass. Basic constructor applications,
+partial applications, arrays, indexed reads/writes, method calls and forwarded
+access have passed source and script checks. This is implementation evidence,
+not final acceptance: source handlers, policy field initialization, affine
+closure generation, inferred subtype getter schemas in scripts and production
+callable-effect qualifications still have failures or incomplete validation.
+
+The next build batches the parser, zero-argument adapter array, affine closure
+splice and policy field initializer fixes. Partial moves and policy fields
+also run as independent matrix suites so an earlier closure failure cannot
+hide their results. The synchronization fixture no longer claims ownership of
+an ordinary shared nested array; such a claim must be rejected rather than
+used to justify omitting its locks.
+
+Candidate 01's matrix has finished: 11 of 20 suites passed, including the full
+development callable-effect checker, macro zones and scripting/embedded paths.
+Candidate 02 is frozen in `out/facilities-candidate-02/toolchain`. Its policy-field
+cleanup/replacement, tuple partial-move checks and higher-kind access/DLL/C#
+suites pass. Additional field tests reject repeated partial transfers and
+whole-owner transfers after a field move in both source and script. Affine
+delegates, including ref delegates, pass; owned closure results need a staged
+result-checking correction. Source handler parsing now succeeds, exposing
+premature IL emission of queued stage-two bodies. A pending-emission flag now
+holds those bodies until global CPS lowering completes; that fix is building.
+These results do not yet establish source handler execution or final bootstrap.
+
+1. Introduce constructor kinds/applications in the type system and implement `F<T>`, operation-requirement
+   inference, constructor witnesses/carriers, generated adapters, assembly metadata, and assembly-load discovery.
+   Ordinary pseudo parameters are not a substitute for this work.
+2. Finish final bootstrap validation of generic immutable-copy constraints and shapes. Complete ownership beyond local bindings and named parameter contracts: partial moves, affine escaping closures,
+   and nonlocal policy storage. Policies never
+   opt out of locks solely because a binding names an affine rule.
+3. Finish polymorphic snapshot discovery for runtime subtypes without an emitted companion.
+   Concrete/generic inherited data, abstract getters/indexers and dispatch to
+   existing compatible subtype schemas have validated implementations above. Complete nonlocal
+   logical-cell references, and broaden mutable-source recognition beyond lexical cell names. Finish migration
+   and full regression validation of the implemented default-copy bindings.
+4. Finish synchronization acceptance against the final paired compiler and bootstrap. Self-build, coroutine
+   transitions, ordinary ref/out and value-type receiver identities, delegate calls and proven array guard
+   omissions have exercised implementations above. Audit ref-returning multicast delegate address paths and
+   their per-target root handoffs separately from ordinary delegate value results. Opaque CLR views do not expose
+   their backing storage identity. This is segment protection, not inferred transactions or deadlock freedom.
+5. Complete explicit higher-order effect types and escaping callable-result contracts. Add handlers/perform
+   syntax, ownership-aware multishot checks, and CPS lowering.
+   C# exposure requires ordinary library mask functions that resolve effects before the CLR boundary; opaque CLR
+   frames are never captured or replayed.
+6. Complete editor support, book examples for the remaining facilities, migration, and full acceptance tests.
+
+## Fixed decisions
+
+- Variable policies preserve ordinary CLR types and GC memory management. Deterministic
+  cleanup calls resource hooks such as `IDisposable`; it does not manually free managed
+  objects or force finalizers. Advanced allocation/free facilities are deferred.
+- Eager evaluation remains. Laziness and automatic parallelization are later work.
+- Pseudo parameters bind the next declaration; infer their kinds rather than requiring kind annotations.
+- Registration is generated by the compiler from ordinary members and supports dynamically loaded assemblies.
+- Rules use compiler-understood ownership words, without composition or executable policy bodies.
+- `copy` means a deep immutable snapshot; unsupported resource copies fail rather than silently sharing.
+- `ref` shares the logical cell, including `Content` checks for type-changing state.
+- Effect annotations follow Flix formulas/checking, with optional annotations and inferred summaries.
+- Source handlers must preserve direct-style calls, dynamic handler lookup, deep handling, and
+  multiple resumptions. A manually constructed runtime computation alone does not complete source
+  support. Reference: [Flix effects and handlers](https://doc.flix.dev/effects-and-handlers.html)
+  and [its type-and-effect overview](https://doc.flix.dev/effect-system.html).
+- Handlers allow multiple resumptions, rejecting duplication of affine/exclusively borrowed captures.
+- The user defines atomic-operation intent. Automatic locking protects only scope segments split by calls.
+- Commit and push to AZELCALT/Neo-Nemerle after the complete implementation and validation, as subsequently
+  authorized by the user. Replacing tracked bootstrap binaries still requires separate authorization.

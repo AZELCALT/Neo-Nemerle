@@ -207,6 +207,105 @@ Hello, ada!
 Hello, ada?
 ```
 
+## Effect contracts
+
+An effect contract states what a named method does beyond computing its result.
+Write it after the return type:
+
+```nemerle
+Next(n : int) : int \ effect{} { n + 1 }
+Apply(f : int -> int, n : int) : int { f(n) }
+
+Report(n : int) : void \ effect{IO}
+{
+  System.Console.WriteLine(Apply(Next, n));
+}
+
+Report(41);
+```
+
+```text
+42
+```
+
+The empty set means no tracked effects. `IO` covers ordinary CLR calls whose
+effects are opaque to Nemerle. `State` records mutable storage accesses,
+including mutable arrays and by-reference values. `Throw` records explicit
+throws; catching every exception removes that effect from the protected body.
+The compiler follows calls, including recursive calls and contracts from
+compiled Nemerle libraries. Diagnostics name the inferred effects and point to
+operations that contribute effects forbidden by the declaration.
+
+Annotations are optional: the compiler infers summaries when none are written.
+Callable arguments retain their effects through helpers such as `Apply`, local
+functions, recursion, and compiled library contracts. Conversion to a CLR
+delegate preserves the callback's inferred effects too.
+
+For a source function that returns a callable, creating the callable and calling
+it have separate effects. The compiler follows the returned callable through
+immutable bindings and specializes callbacks captured from the factory's
+arguments.
+
+```nemerle
+Make() : int -> int \ effect{} { x => x + 1 }
+Answer() : int \ effect{}
+{
+  def next = Make();
+  next(41)
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+```
+
+A factory can likewise return an IO closure without performing IO during
+creation. Calling that closure contributes IO. Compiled Nemerle libraries
+publish a separate contract for invoking a returned callable, including effects
+captured from factory callbacks and callbacks supplied during invocation. The
+CLR function/delegate signature stays the same. Missing contracts, recursive
+factory-result inference, and shapes beyond the inferred contract receive
+conservative effects.
+
+A named method's explicit annotation must match its inferred effects exactly;
+adding `IO` to a pure body is also a mismatch. An implementation can have fewer
+effects than an inherited interface or virtual-method contract. An unannotated
+overridable declaration makes no promise about future implementations.
+
+Effects form sets. A comma or `+` forms a union, `&` an intersection, `-` a
+difference, and `~` a complement. Parentheses group formulas; `Any` includes
+effects outside the current assembly too. For example, `IO + State` describes
+both kinds of effect, whereas `Any - IO` excludes IO. An opaque CLR call still
+has IO effects even when its particular implementation happens to be pure.
+
+Name a formula with `effect Name { ... }`. A named mask can build on other
+masks, and the compiler rejects cycles. The name follows ordinary type
+visibility; use `public effect` to export the mask from a library. Callers
+checking a compiled method receive its expanded formula, so the library can
+keep the mask's dependencies private.
+
+```nemerle
+effect Logging { IO }
+effect Work { Logging + State }
+
+Report() : void \ effect{Work - State}
+{
+  System.Console.WriteLine(42);
+}
+
+Report();
+```
+
+```text
+42
+```
+
+These contracts preserve ordinary eager evaluation. Callable effect annotations
+are enabled in the development source; algebraic operation/handler execution
+remains under validation. See [the facilities status chapter](14-language-facilities.md)
+for the intended behavior, completed checks and outstanding work.
+
 ## Iterators
 
 A function that returns `IEnumerable[T]` (or `IEnumerator[T]`) and has `yield` in it is an *iterator*: each `yield x`

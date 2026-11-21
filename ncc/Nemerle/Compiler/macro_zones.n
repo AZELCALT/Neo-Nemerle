@@ -1,0 +1,155 @@
+using Nemerle.Compiler.AST;
+using Nemerle.Imperative;
+using Nemerle.Compiler.Lexer;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.MacroClassGen;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.main_parser;
+using Nemerle.Compiler.pre_parser;
+using Nemerle.Compiler.ownership_syntax;
+using Nemerle.Compiler.effect_syntax;
+using Nemerle.Compiler.pseudo_declarations;
+using Nemerle.Compiler.Utility;
+
+public enum MacroZonePosition
+{
+  | Expression
+  | Member
+  | File
+}
+
+// Results carry the actual AST, including colored names. Providers need not
+// print and reparse syntax, which would discard definition-site hygiene.
+public variant MacroZoneExpansion
+{
+  | Expression { Body : PExpr; }
+  | Members { Body : list[ClassMember]; }
+  | Tokens { Body : Token; }
+}
+
+public sealed class MacroZoneContext
+{
+  public Env : GlobalEnv;
+  public Position : MacroZonePosition;
+  mutable location : Location;
+  public Location : Location { get { location } }
+  public this(env : GlobalEnv, position : MacroZonePosition, location : Location)
+  { Env=env; Position=position; this.location=location; }
+
+  // Parsing fragments is explicit; a provider may instead construct or quote
+  // arbitrary AST nodes, or return a replacement token stream.
+  public ParseExpression(text : string) : PExpr
+  { ParseExpression(ParseTokens(text)) }
+  public ParseExpression(tokens : Token) : PExpr
+  {
+    when(tokens==null) throw System.ArgumentNullException("tokens");
+    Env.Manager.MacroColors.PushUseSiteColor();
+    try
+    {
+      def input=if(tokens is Token.LooseGroup) Token.BracesGroup(Location,tokens,null,null,false) : Token else tokens;
+      MacroZones.NormalizeInput(input,Env);
+      def (expression,rest)=MainParser.ParseExpr(Env,Token.LooseGroup(Location,input),TokenStoppers.None);
+      when(rest!=null) Message.Error(rest.Location,"unexpected tokens after macro-zone expression");
+      expression
+    }
+    finally { Env.Manager.MacroColors.PopColor(); }
+  }
+  public ParseTokens(text : string) : Token
+  { PreParser(LexerString(Env.Manager,text,Location),Env).ParseTopLevel().Child }
+  public UseSite(name : string) : Name
+  { Name(name,Env.Manager.MacroColors.CurrentUseColor,Env) }
+}
+
+public interface IMacroZoneProvider
+{
+  ExpandZone(context : MacroZoneContext, body : Token) : MacroZoneExpansion;
+}
+
+public sealed class MacroZoneUse
+{
+  mutable location : Location;
+  public Location : Location { get { location } }
+  public Provider : IMacro;
+  public this(location : Location, provider : IMacro) { this.location=location; Provider=provider; }
+}
+
+internal module MacroZones
+{
+  public NormalizeInput(tokens : Token, env : GlobalEnv) : void
+  {
+    OwnershipSyntax.Normalize(tokens,env.Manager);
+    EffectSyntax.Normalize(tokens,env.Manager);
+    PseudoDeclarations.Normalize(tokens);
+  }
+  public Expand(env : GlobalEnv, zone : Token.BracesGroup, position : MacroZonePosition) : MacroZoneExpansion
+  {
+    unless(zone.IsMacroZone) return null;
+    LocationStack.Push(zone.Location);
+    try { ExpandCore(env,zone,position) }
+    finally { LocationStack.RemoveTop(); }
+  }
+
+  ExpandCore(env : GlobalEnv, zone : Token.BracesGroup, position : MacroZonePosition) : MacroZoneExpansion
+  {
+    match(zone.Child)
+    {
+      | Token.LooseGroup(Token.Identifier(name) as first) as group =>
+        mutable path=[name];
+        mutable rest=first.Next;
+        mutable dispatch=first : Token;
+        mutable scanning=true;
+        while(scanning)
+          match(rest)
+          {
+            | Token.Operator(".") when rest.Next is Token.Identifier =>
+              path ::= (rest.Next :> Token.Identifier).name;
+              dispatch=rest.Next;
+              rest=rest.Next.Next;
+            | _ => scanning=false;
+          }
+        match(env.LookupZoneMacro(path.Rev()))
+        {
+          | Some(providerMacro) when providerMacro is IMacroZoneProvider =>
+            env.Manager.Incremental?.OnUserMacro();
+            lock(env.Manager.ParserMacroFiles) _=env.Manager.ParserMacroFiles.Add(zone.Location.File);
+            env.Manager.OnMacroZoneUsed(MacroZoneUse(dispatch.Location,providerMacro));
+            // The dispatch name belongs to the zone syntax; the provider gets
+            // the remaining raw groups without modifying the original tokens.
+            def head=Token.LooseGroup(group.Location,rest);
+            head.Next=group.Next;
+            def body=Token.BracesGroup(zone.Location,head,zone.OpenBrace,zone.CloseBrace,zone.generated);
+            env.Manager.MacroColors.PushNewColor(env.Manager.MacroColors.CurrentColor,env);
+            try
+            {
+              def result=(providerMacro :> IMacroZoneProvider).ExpandZone(MacroZoneContext(env,position,zone.Location),body);
+              when(result==null) Message.Error(zone.Location,"a macro-zone provider returned no expansion");
+              result
+            }
+            catch
+            {
+              | _ is Recovery => throw;
+              | error is System.Exception =>
+                Message.Error(zone.Location,"macro-zone provider `" + name + "' failed: " + error.Message);
+                MacroZoneExpansion.Expression(PExpr.Error(zone.Location))
+            }
+            finally { env.Manager.MacroColors.PopColor(); }
+          | _ => null
+        }
+      | _ => null
+    }
+  }
+
+  public AsToken(expansion : MacroZoneExpansion, location : Location) : Token
+  {
+    match(expansion)
+    {
+      | MacroZoneExpansion.Expression(expression) =>
+        if(expression==null) { Message.Error(location,"a macro-zone expression cannot be null"); Token.ExpandedZoneExpression(location,PExpr.Error(location)) }
+        else Token.ExpandedZoneExpression(location,expression)
+      | MacroZoneExpansion.Members(members) =>
+        if(members==null) { Message.Error(location,"a macro-zone member list cannot be null"); Token.ExpandedZoneMembers(location,[]) }
+        else Token.ExpandedZoneMembers(location,members)
+      | MacroZoneExpansion.Tokens(tokens) => tokens
+    }
+  }
+}

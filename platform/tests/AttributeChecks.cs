@@ -63,6 +63,9 @@ class AttributeChecks
         emission.SetParameterAttribute(value, value.DefineParameter(0, ParameterAttributes.None, null), data);
         arguments[0] = "mutated"; values[0] = 99;
         emission.TryCreateRuntimeType(self, () => { });
+        var latePropertyAttribute = emission.CreateAttribute(typeof(ObsoleteAttribute).GetConstructor(new[] { typeof(string) }),
+            new object[] { "late property contract" }, new PropertyInfo[0], new object[0], new FieldInfo[0], new object[0]);
+        emission.SetAttribute(note, latePropertyAttribute);
 
         var a = module.DefineType("AAttribute", TypeAttributes.Public, typeof(Attribute));
         var b = module.DefineType("BAttribute", TypeAttributes.Public, typeof(Attribute));
@@ -131,7 +134,9 @@ class AttributeChecks
         Check(type.GetConstructors()[0].GetCustomAttributes(false).Length == 1, "Constructor annotation lost");
         Check(type.GetConstructors()[0].GetParameters()[0].GetCustomAttributes(false).Length == 1, "Parameter annotation lost");
         Check(type.GetField("Text").GetCustomAttributes(false).Length == 1, "Field annotation lost");
-        Check(type.GetProperty("Note").GetCustomAttributes(false).Length == 1, "Property annotation lost");
+        Check(type.GetProperty("Note").GetCustomAttributes(false).Length == 2, "Property annotation lost");
+        Check(((ObsoleteAttribute)Attribute.GetCustomAttribute(type.GetProperty("Note"), typeof(ObsoleteAttribute))).Message == "late property contract",
+            "External property annotation added after type creation was lost");
         Check(type.GetMethod("Value").GetCustomAttributes(false).Length == 1, "Method annotation lost");
         Check(type.GetMethod("Value").ReturnParameter.GetCustomAttributes(false).Length == 1, "Return annotation lost");
         Check((int)type.GetMethod("Value").Invoke(null, null) == 42, "Saved method does not execute");

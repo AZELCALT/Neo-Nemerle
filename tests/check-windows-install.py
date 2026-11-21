@@ -12,7 +12,8 @@ p.add_argument('--pwsh', default=shutil.which('pwsh') or os.environ.get('PWSH') 
 p.add_argument('--codedom-package', type=pathlib.Path, help='optional predownloaded official 10.0.0 package for repair checks')
 a = p.parse_args()
 if not a.pwsh:
-    raise SystemExit('SKIP: PowerShell is unavailable; pass --pwsh to check Windows installer policy')
+    print('SKIP: PowerShell is unavailable; pass --pwsh to check Windows installer policy')
+    raise SystemExit(77)
 repo = pathlib.Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='nemerle windows install ') as directory:
     work = pathlib.Path(directory)

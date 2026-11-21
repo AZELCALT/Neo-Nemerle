@@ -1,0 +1,113 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.subst;
+using Nemerle.Compiler.higher_kind_access;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+
+internal module HigherKindMetadata
+{
+  static Pack(value : string) : string
+  {System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value))}
+  static Unpack(value : string) : string
+  {System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(value))}
+
+  public Scheme(manager : ManagerClass, operation : HigherKindOperation, native : TypeVar,
+                variables : list[StaticTypeVar]) : string
+  {
+    def substitution=Subst();
+    mutable index=0;
+    foreach(parameter in variables)
+    {
+      def variable=StaticTypeVar(manager,"p"+index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+      variable.SetConstraints(System.Reflection.GenericParameterAttributes.None,[]);
+      substitution.Add(parameter,FixedType.StaticTypeVarRef(variable));index++;
+    }
+    def encode(type : TypeVar) : string
+    {Pack(Nemerle.Compiler.Codec.TyCodec.EncodeType(substitution.Apply(type.Fix()).Fix()))}
+    def types=[native]+operation.Arguments+[operation.Result];
+    def bounds=variables.Map(parameter=>
+    {
+      def constraints=parameter.Constraints.Map(type=>encode(type)).ToArray();
+      System.Array.Sort(constraints,System.StringComparer.Ordinal);
+      ((parameter.SpecialConstraints :> int).ToString(System.Globalization.CultureInfo.InvariantCulture))
+        +":"+parameter.RequiresImmutable.ToString()+":"+string.Join(",",constraints)
+    });
+    // Consumer-local witnesses and generic variable IDs do not identify the
+    // native implementation. Equivalent DLL callers must retain one scheme.
+    operation.Identity+"|"+operation.Kind+"|"+operation.Member+"|"
+      +string.Join(";",types.Map(encode).ToArray())+"|"+string.Join(";",bounds.ToArray())
+  }
+
+  public Encode(manager : ManagerClass, method : IMethod, operation : HigherKindOperation) : string
+  {
+    def substitution=Subst();
+    def parameters(values : list[StaticTypeVar], prefix : string) : void
+    {
+      mutable index=0;
+      foreach(parameter in values)
+      {
+        def variable=StaticTypeVar(manager,prefix+index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        variable.SetConstraints(System.Reflection.GenericParameterAttributes.None,[]);
+        substitution.Add(parameter,FixedType.StaticTypeVarRef(variable));index++;
+      }
+    }
+    parameters(method.DeclaringType.Typarms,"c");
+    parameters(method.Header.TypeParameters,"m");
+    def encode(type : TypeVar) : string
+    {Nemerle.Compiler.Codec.TyCodec.EncodeType(substitution.Apply(type.Fix()).Fix())}
+    def fields=[operation.Identity,operation.Kind,operation.Member,encode(operation.Receiver)]
+      +operation.Arguments.Map(encode)+[encode(operation.Result)];
+    "1|"+string.Join("|",fields.Map(Pack).ToArray())
+  }
+
+  public Decode(method : IMethod, text : string) : HigherKindOperation
+  {
+    when(text==null || text.Length>65536) throw System.FormatException("invalid higher-kind access requirement size");
+    def parts=text.Split('|');
+    unless(parts.Length>=6 && parts.Length<=1029 && parts[0]=="1")
+      throw System.FormatException("unsupported higher-kind access requirement");
+    def identity=Unpack(parts[1]);
+    def kind=Unpack(parts[2]);
+    def member=Unpack(parts[3]);
+    unless(["get","set","index-get","index-set","call"].Contains(kind)
+      && !System.String.IsNullOrEmpty(identity) && !System.String.IsNullOrEmpty(member))
+      throw System.FormatException("invalid higher-kind access operation");
+    mutable environment : Map[string,StaticTypeVar]=Map();
+    def parameters(values : list[StaticTypeVar], prefix : string) : void
+    {
+      mutable index=0;
+      foreach(parameter in values)
+      {environment=environment.Add(prefix+index.ToString(System.Globalization.CultureInfo.InvariantCulture),parameter);index++;}
+    }
+    parameters(method.DeclaringType.Typarms,"c");parameters(method.Header.TypeParameters,"m");
+    def library=method.DeclaringType.GetLibraryReference();
+    when(library==null) throw System.FormatException("an access requirement needs its declaring assembly");
+    def decode(index : int) : TypeVar
+    {
+      def encoded=Unpack(parts[index]);
+      when(encoded.Length==0 || encoded.Length>32768) throw System.FormatException("invalid access-profile type size");
+      // Bound nesting before the legacy CLR type codec sees metadata supplied
+      // by a separately compiled assembly.
+      mutable depth=0;
+      foreach(character in encoded)
+      {
+        when(character=='(') depth++;
+        when(character==')') depth--;
+        when(depth<0 || depth>64) throw System.FormatException("invalid access-profile type nesting");
+      }
+      unless(depth==0 && encoded.EndsWith(")",System.StringComparison.Ordinal))
+        throw System.FormatException("invalid access-profile type encoding");
+      Nemerle.Compiler.Codec.TyCodec.DecodeType(library,environment,encoded)
+    }
+    mutable arguments=[];
+    for(mutable index=5;index<parts.Length-1;index++) arguments ::= decode(index);
+    HigherKindOperation(identity,kind,member,decode(4),arguments.Rev(),decode(parts.Length-1),method.Location)
+  }
+}

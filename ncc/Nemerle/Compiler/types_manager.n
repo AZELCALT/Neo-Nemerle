@@ -368,7 +368,7 @@ using Nemerle.Compiler.Utility;
         // (what the recorded types' fields hold and their bases; then the types derived from them, which a slot may hold)
         for (; done < recorded.Count; done++)
         {
-          def tb = recorded [done];
+          mutable tb = recorded [done];
           foreach (field in tb.GetFields (fields)) reach (field.GetMemType ());
           match (tb.BaseType) { | null => () | b => reach (FixedType.Class (b, [])) }
         }
@@ -716,6 +716,10 @@ using Nemerle.Compiler.Utility;
 
     public IsEmitting : bool { get { _assembly_builder != null } }
 
+    // Later method bodies may add nested schemas to an earlier source type.
+    // Keep its emit builder open throughout ordinary method emission.
+    internal DeferClrTypeFinalization : bool { get { _cgil_phase == 3 } }
+
     add_resources_to_assembly () : void
     {
       def escape_resource (x : string) {
@@ -960,7 +964,7 @@ using Nemerle.Compiler.Utility;
         found
       }
       def named(m : MethodBuilder) : System.Collections.Generic.HashSet[string] { namedExpr(m.Body) }
-      def script = Manager.Options.Script;
+      mutable script = Manager.Options.Script;
       def scriptFields = System.Collections.Generic.Dictionary.[string, FieldBuilder]();
       mutable scriptConstructor : MethodBuilder = null;
       when (script != null)
@@ -1075,7 +1079,7 @@ using Nemerle.Compiler.Utility;
             || Manager.StateTypes[key].Count == 0) return;
       def types = System.Collections.Generic.List.[FixedType]();
       foreach (pair in Manager.StateTypes[key]) types.Add(pair.Value.Fix());
-      def first = types[0];
+      mutable first = types[0];
       mutable same = true;
       foreach (t in types) unless (t.Equals(first)) same = false;
       // The inference-only _N_state_types method runs before normal method
@@ -1151,6 +1155,9 @@ using Nemerle.Compiler.Utility;
       Manager.Incremental?.Decide();
       Manager.Solver.Enqueue (fun () {
         compile_all_tyinfos (false);
+        when(Manager.UserData.Contains("Nemerle.SourceEffects"))
+          AddAssemblyAttribute(Manager.CoreEnv,
+            <[ System.Reflection.AssemblyMetadata("Nemerle.SourceEffects","1") ]>);
         foreach ((attr, shouldEmit) when shouldEmit in Manager.AttributeCompiler.GetCompiledAssemblyAttributes (assembly_attributes))
           ClrEmitter.SetAttribute(_assembly_builder, attr);
 
@@ -1230,7 +1237,7 @@ using Nemerle.Compiler.Utility;
             | _ => ()
           }
         // (-incremental: the reused files' code is copied from the previous output into this one)
-        def incremental = Manager.Incremental;
+        mutable incremental = Manager.Incremental;
         when (incremental != null && incremental.Stubs.Count > 0)
         {
           def types = System.Collections.Generic.List();
@@ -1278,7 +1285,7 @@ using Nemerle.Compiler.Utility;
         // the file modules' top-level code: which run it at a `using`, which start the program, what each imports
         when (Manager.Options.ContinuationSection && Manager.Continuation != null && Manager.Options.FileModules)
         {
-          def registry = Manager.FileModuleRegistry;
+          mutable registry = Manager.FileModuleRegistry;
           foreach (pair in registry.Usings)
           {
             def m = Nemerle.Compiler.continuation.ContinuationModule();
@@ -1288,7 +1295,7 @@ using Nemerle.Compiler.Utility;
               m.State.Add(key.Substring(pair.Key.Length + 1));
             when (registry.TopLevel.Contains(pair.Key))
             {
-              def r = registry.TopLevel[pair.Key];
+              mutable r = registry.TopLevel[pair.Key];
               m.Kind = r.Kind; m.File = System.IO.Path.GetFileName(r.File); m.Start = r.Start; m.End = r.End; m.Hash = r.Hash;
             }
             Manager.Continuation.Modules.Add(m);
@@ -1379,7 +1386,7 @@ using Nemerle.Compiler.Utility;
             {
               def m = Nemerle.Compiler.continuation.ContinuationMacro();
               m.Name = ti.Name; m.TypeName = ti.GetTypeBuilder().FullName;
-              def loc = ti.Location;
+              mutable loc = ti.Location;
               m.File = loc.File;
               def source = Manager.Options.Sources.Find(s => s.FileIndex == loc.FileIndex);
               def text = match (source) { | Some(s) => s.GetText() | None => null };
@@ -1505,7 +1512,7 @@ using Nemerle.Compiler.Utility;
         def methods = System.Collections.Generic.List();
         Iter(ti => when (allow_it(ti)) foreach (m is MethodBuilder in ti.GetDirectMembers()) when (m.CanPreType) methods.Add(m));
         // (the primitives' conversions are added to their member tables on first use: here, before the workers read them)
-        def it = Manager.InternalType;
+        mutable it = Manager.InternalType;
         foreach (t in [it.SByte_tc, it.Int16_tc, it.Int32_tc, it.Int64_tc, it.Byte_tc, it.UInt16_tc, it.UInt32_tc,
                        it.UInt64_tc, it.Char_tc, it.Single_tc, it.Double_tc])
           when (t != null) _ = t.LookupMember("op_Implicit");
@@ -1521,12 +1528,38 @@ using Nemerle.Compiler.Utility;
       // now we can finalize everything else
       Iter(emit_impl);
 
+      when(!aux_phase && !Message.SeenError)
+        Nemerle.Compiler.effect_lowering.EffectLowering.Flush(Manager);
+
+      when(!aux_phase && !Message.SeenError)
+        Nemerle.Compiler.higher_kind_schemes.HigherKindSchemes.Flush(Manager);
+
+      when(!aux_phase && !Message.SeenError)
+        Nemerle.Compiler.snapshot_schemas.SnapshotSchemas.For(Manager).DiscoverDerivedSchemas();
+
       // MaybeBailout inteferes with the Code Completion Engine
       //unless (Manager.IsIntelliSenseMode)
       //  Message.MaybeBailout ();
 
       when (!aux_phase)
+      {
+        // Hooks can enqueue work on types already visited, so drain them to
+        // a fixed point while all ordinary enclosing builders remain open.
+        mutable pending=true;
+        while(pending)
+        {
+          pending=false;
+          Iter(ti=>when(!is_aux_decl(ti) && ti.IsFinalized && ti.HasFinalizationWork)
+          {pending=true;ti.BeforeFinalizeType();});
+        }
         _cgil_phase = 4;
+        def finalize(ti : TypeBuilder) : void
+        {
+          when(!is_aux_decl(ti) && ti.IsFinalized && ti.type_builder!=null) ti.FinalizeType();
+        }
+        IterConditionally(finalize, (x : TypeBuilder)=>x.IsEnum || (x.IsValueType && x.DeclaringType==null));
+        Iter(finalize);
+      }
     }
 
     /// Types `methods' on worker threads (as many as processors, up to 8; NEMERLE_PARALLEL_THREADS), each with a stack

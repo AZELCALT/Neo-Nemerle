@@ -1,0 +1,272 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.effect_types;
+using Nemerle.Compiler.effect_formula_parser;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+internal sealed class InvalidEffectTypeContract
+{
+  public Text : string;
+  public this(text : string) {Text=text;}
+}
+
+// Only qualified positions are persisted. Child indices follow the source type
+// tree (function domain/result, generic arguments, tuple elements, or element).
+// Restoring clones every visited root; cached CLR types must remain unqualified.
+internal module EffectTypeMetadata
+{
+  public HasContract(handle : System.Reflection.MemberInfo) : bool
+  {
+    foreach(attribute in handle.GetCustomAttributesData())
+      when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.EffectTypeContractAttribute") return true;
+    false
+  }
+
+  // Reflection does not preserve source interface ordering. Identify each
+  // inherited instantiation by its erased CLR shape instead of a list index.
+  ClrScope(assembly : System.Reflection.Assembly, context : System.Reflection.Assembly) : string
+  {
+    when(assembly.Equals(context)) return "self";
+    when(assembly.Equals(typeof(object).Assembly)) return "core";
+    def name=assembly.GetName();
+    // CLR loading can unify assembly versions. Retain the strong-name key,
+    // but do not bake the producer compiler's runtime version into the key.
+    name.Name+"@"+System.BitConverter.ToString(name.GetPublicKeyToken() ?? array[]).Replace("-","")
+  }
+
+  ClrShape(type : System.Type, context : System.Reflection.Assembly, depth : int) : string
+  {
+    when(depth>64) throw System.FormatException("callable effect supertype exceeds the type depth limit");
+    when(type.IsGenericParameter) return (if(type.DeclaringMethod==null) "!" else "!!")
+      +type.GenericParameterPosition.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    when(type.IsArray) return "["+type.GetArrayRank().ToString(System.Globalization.CultureInfo.InvariantCulture)+"]"+ClrShape(type.GetElementType(),context,depth+1);
+    when(type.IsByRef) return "&"+ClrShape(type.GetElementType(),context,depth+1);
+    def definition=if(type.IsGenericType) type.GetGenericTypeDefinition() else type;
+    def name=ClrScope(definition.Assembly,context)+":"+definition.FullName;
+    if(type.IsGenericType)
+      name+"["+string.Join(";",type.GetGenericArguments().:Map(argument=>ClrShape(argument,context,depth+1)))+"]"
+    else name
+  }
+
+  public SupertypeKey(type : FixedType.Class, context : System.Reflection.Assembly) : string
+  { "s"+System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(ClrShape(type.GetSystemType(),context,0))).Replace('+','-').Replace('/','_') }
+
+  public SupertypeRoots(types : list[FixedType.Class], context : System.Reflection.Assembly) : list[string * TypeVar]
+  { types.Map(type=>(SupertypeKey(type,context),type : TypeVar)) }
+
+  public ImportSupertypes(handle : System.Type, types : list[FixedType.Class], direct : list[FixedType.Class], location : Location)
+    : list[FixedType.Class] * list[FixedType.Class]
+  {
+    unless(HasContract(handle)) return (types,direct);
+    try
+    {
+      def roots=SupertypeRoots(types,handle.Assembly);
+      def restored=Import(handle,roots,location);
+      def parents : SCG.Dictionary[string,FixedType.Class]=SCG.Dictionary();
+      NList.Iter2(roots,restored,(root,parent)=>parents[root[0]]=parent :> FixedType.Class);
+      (restored.Map(parent=>parent :> FixedType.Class),direct.Map(parent=>
+      {
+        mutable qualified;
+        if(parents.TryGetValue(SupertypeKey(parent,handle.Assembly),out qualified)) qualified else parent
+      }))
+    }
+    catch
+    {
+      | error is System.FormatException =>
+        _=invalid.GetValue(handle,_=>InvalidEffectTypeContract(error.Message)); (types,direct)
+      | error is System.ArgumentException =>
+        _=invalid.GetValue(handle,_=>InvalidEffectTypeContract(error.Message)); (types,direct)
+    }
+  }
+
+  invalid : System.Runtime.CompilerServices.ConditionalWeakTable[System.Reflection.MemberInfo,InvalidEffectTypeContract]
+    =System.Runtime.CompilerServices.ConditionalWeakTable();
+  qualified : System.Runtime.CompilerServices.ConditionalWeakTable[System.Reflection.MemberInfo,string]
+    =System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public Validate(handle : System.Reflection.MemberInfo) : void
+  {
+    mutable error;
+    when(invalid.TryGetValue(handle,out error)) Message.Error(error.Text);
+    mutable contract;
+    when(qualified.TryGetValue(handle,out contract)) ManagerClass.Instance.Incremental?.OnUserMacro();
+    // A member may have an ordinary local signature while its declaring type
+    // supplies an inherited qualification. Mark every consuming source file,
+    // including files that reuse a type already imported for another file.
+    when(handle.DeclaringType!=null) Validate(handle.DeclaringType);
+  }
+
+  public Encode(roots : list[string * TypeVar], formula : EffectTypeConstraint -> string) : string
+  {
+    def entries : SCG.List[string]=SCG.List();
+    def visit(path : string, type : TypeVar, depth : int) : void
+    {
+      when(type==null) return;
+      when(depth>64) throw System.FormatException("callable effect metadata exceeds the type depth limit");
+      def bound=EffectTypes.Bound(type);
+      when(bound!=null)
+        entries.Add(path+":"+System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(formula(bound))));
+      def children=match(type.Hint)
+      {
+        | Some(FixedType.Fun(from,to)) => [from,to]
+        | Some(FixedType.Class(_,args)) | Some(FixedType.Tuple(args)) => args
+        | Some(FixedType.Array(element,_)) | Some(FixedType.Ref(element)) | Some(FixedType.Out(element)) => [element]
+        | _ => []
+      };
+      mutable index=0;
+      foreach(child in children) { visit(path+"/"+index.ToString(System.Globalization.CultureInfo.InvariantCulture),child,depth+1); index++; }
+    }
+    foreach((key,type) in roots) when(EffectTypes.Contains(type)) visit(key,type,0);
+    if(entries.Count==0) null else "1;"+string.Join(";",entries.ToArray())
+  }
+
+  public Read(handle : System.Reflection.MemberInfo, name : string = "EffectTypeContractAttribute") : string
+  {
+    mutable result : string=null;
+    foreach(attribute in handle.GetCustomAttributesData())
+      when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal."+name)
+        match(ManagerClass.Instance.CoreEnv.LookupType(["Nemerle","Internal",name]))
+        {
+          | Some(marker) when attribute.AttributeType==marker.SystemType =>
+            when(result!=null || attribute.ConstructorArguments.Count!=1)
+              throw System.FormatException("invalid or duplicate callable effect type contracts");
+            match(attribute.ConstructorArguments[0].Value)
+            {
+              | text is string => result=text;
+              | _ => throw System.FormatException("invalid callable effect type contract payload");
+            }
+          | _ => ();
+        }
+    result
+  }
+
+  public ConstraintRoots(parameters : list[StaticTypeVar], context : System.Reflection.Assembly) : list[string * TypeVar]
+  {
+    mutable roots=[];
+    mutable index=0;
+    foreach(parameter in parameters)
+    {
+      foreach(constraint in parameter.Constraints)
+        match(constraint)
+        {
+          | FixedType.Class as type =>
+            roots ::= ("g"+index.ToString(System.Globalization.CultureInfo.InvariantCulture)+SupertypeKey(type,context),type : TypeVar);
+          | _ => ();
+        }
+      index++;
+    }
+    roots.Rev()
+  }
+
+  public ImportConstraints(handle : System.Reflection.MemberInfo, parameters : list[StaticTypeVar], location : Location) : void
+  {
+    try
+    {
+      def schema=Read(handle,"EffectGenericConstraintAttribute");
+      when(schema==null) return;
+      def context=handle.Module.Assembly;
+      def roots=ConstraintRoots(parameters,context);
+      def restored=Restore(schema,roots,location);
+      def bounds : SCG.Dictionary[string,FixedType]=SCG.Dictionary();
+      NList.Iter2(roots,restored,(root,type)=>bounds.Add(root[0],type));
+      mutable index=0;
+      foreach(parameter in parameters)
+      {
+        def prefix="g"+index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        parameter.RestoreEffectConstraints(parameter.Constraints.Map(constraint=>
+          match(constraint)
+          {
+            | FixedType.Class as type => bounds[prefix+SupertypeKey(type,context)]
+            | _ => constraint
+          }));
+        index++;
+      }
+      _=qualified.GetValue(handle,_=>schema);
+    }
+    catch
+    {
+      | error is System.FormatException => _=invalid.GetValue(handle,_=>InvalidEffectTypeContract(error.Message));
+      | error is System.ArgumentException => _=invalid.GetValue(handle,_=>InvalidEffectTypeContract(error.Message));
+    }
+  }
+
+  public Restore(schema : string, roots : list[string * TypeVar], location : Location) : list[FixedType]
+  {
+    when(schema==null) return roots.Map(pair=>pair[1].FixedValue);
+    when(schema.Length>65536) throw System.FormatException("callable effect type contract is too large");
+    def parts=schema.Split(';');
+    unless(parts.Length>1 && parts[0]=="1") throw System.FormatException("unsupported callable effect type contract");
+    def entries : SCG.Dictionary[string,string]=SCG.Dictionary(System.StringComparer.Ordinal);
+    foreach(part in NList.FromArray(parts).Tail)
+    {
+      def split=part.IndexOf(':');
+      unless(split>0) throw System.FormatException("invalid callable effect type contract position");
+      def key=part.Substring(0,split);
+      when(entries.ContainsKey(key)) throw System.FormatException("duplicate callable effect type contract position");
+      def text=System.Text.UTF8Encoding(false,true).GetString(System.Convert.FromBase64String(part.Substring(split+1)));
+      _=EffectFormulaParser.Parse(text);
+      entries[key]=text;
+    }
+    def restore(path : string, type : TypeVar, depth : int) : FixedType
+    {
+      when(depth>64) throw System.FormatException("callable effect metadata exceeds the type depth limit");
+      mutable index=0;
+      def child(value : TypeVar) : TypeVar
+      {
+        def key=path+"/"+index.ToString(System.Globalization.CultureInfo.InvariantCulture); index++;
+        restore(key,value,depth+1)
+      }
+      def result=match(type.FixedValue)
+      {
+        | FixedType.Fun(from=from,argsCount=count,to=to) => FixedType.Fun(child(from),count,child(to))
+        | FixedType.Class(info,args) => FixedType.Class(info,args.Map(child))
+        | FixedType.Tuple(args) => FixedType.Tuple(args.Map(child))
+        | FixedType.Array(element,rank) => FixedType.Array(child(element),rank)
+        | FixedType.Ref(element) => FixedType.Ref(child(element))
+        | FixedType.Out(element) => FixedType.Out(child(element))
+        | other => other
+      };
+      mutable text;
+      when(entries.TryGetValue(path,out text))
+      {
+        unless(result is FixedType.Fun || match(result) { | FixedType.Class(info,_) => info.IsDelegate | _ => false })
+          throw System.FormatException("callable effect contract position is not callable");
+        result.EffectConstraint=EffectTypeConstraint(text,location,null,ManagerClass.Instance.CoreEnv);
+        _=entries.Remove(path);
+      }
+      result
+    }
+    def restored=roots.Map(pair=>restore(pair[0],pair[1],0));
+    unless(entries.Count==0) throw System.FormatException("callable effect contract position does not exist");
+    Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(ManagerClass.Instance);
+    // Typed caches do not yet serialize source qualification roots. Recheck
+    // consumers of imported contracts just as we recheck annotated sources.
+    ManagerClass.Instance.Incremental?.OnUserMacro();
+    restored
+  }
+
+  public Import(handle : System.Reflection.MemberInfo, roots : list[string * TypeVar], location : Location) : list[FixedType]
+  {
+    try
+    {
+      def schema=Read(handle);
+      def restored=Restore(schema,roots,location);
+      when(schema!=null) _=qualified.GetValue(handle,_=>schema);
+      restored
+    }
+    catch
+    {
+      | error is System.FormatException =>
+        _=invalid.GetValue(handle,_=>InvalidEffectTypeContract(error.Message)); roots.Map(pair=>pair[1].FixedValue)
+      | error is System.ArgumentException =>
+        _=invalid.GetValue(handle,_=>InvalidEffectTypeContract(error.Message)); roots.Map(pair=>pair[1].FixedValue)
+    }
+  }
+}

@@ -1,0 +1,493 @@
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.ownership_contracts;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.typer2;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+// Drop flags describe runtime ownership, including moves on conditional paths.
+// No resource is duplicated and no heap ownership wrapper is needed per binding.
+internal sealed class OwnershipLowering
+{
+  ctx : Typer;
+  second : Typer2;
+  contracts : OwnershipContracts;
+  resultLeaves : SCG.HashSet[TExpr]=SCG.HashSet();
+  wrappedResultCalls : SCG.HashSet[TExpr]=SCG.HashSet();
+  capturedSources : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
+  capturedMoves : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
+  flags : SCG.Dictionary[LocalValue, LocalValue] = SCG.Dictionary();
+  remainders : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
+  captureFields : SCG.Dictionary[LocalValue,LocalValue*IField]=SCG.Dictionary();
+  public this(ctx : Typer, second : Typer2)
+  { this.ctx=ctx; this.second=second; contracts=OwnershipContracts.For(ctx.Manager); }
+
+  NewLocal(owner : TFunHeader, type : Nemerle.Compiler.type_var.TypeVar, prefix : string, mutableValue : bool,
+           like : LocalValue = null) : LocalValue
+  {
+    def local = LocalValue(owner, Util.tmpname(prefix), Location.Default, type, LocalValue.Kind.Plain(), mutableValue);
+    local.Register(); local.UseFrom(owner);
+    when (like != null && like.InClosure)
+    {
+      // Closure classification ran in T2 before these drop flags existed.
+      // A flag must persist in the same machine/display as its resource.
+      match ((owner :: owner.GetParents()).Find(header => header.closure_vars.Exists(value => value.Id == like.Id)))
+      {
+        | Some(holder) => local.InClosure = true; holder.closure_vars ::= local;
+        | _ => Message.Error(like.Location, "the ownership flag has no closure owner for its resource");
+      }
+    }
+    local
+  }
+
+  Ref(local : LocalValue) : TExpr
+  {
+    mutable access;
+    if(captureFields.TryGetValue(local,out access))
+      TExpr.FieldMember(local.Type,TExpr.LocalRef(access[0].Type,access[0]),access[1])
+    else TExpr.LocalRef(local.Type,local)
+  }
+  Void() : TExpr { TExpr.Literal(ctx.Manager.InternalType.Void, Literal.Void()) }
+  SetFlag(local : LocalValue, value : bool) : TExpr
+  { TExpr.Assign(ctx.Manager.InternalType.Void, Ref(local), TExpr.BoolLiteral(ctx.Manager, value)) }
+  Sequence(first : TExpr, last : TExpr) : TExpr { TExpr.Sequence(last.Type, first, last) }
+
+  Drop(value : LocalValue, owner : TFunHeader, storage : LocalValue=null) : TExpr
+  {
+    mutable remainder;
+    when(remainders.TryGetValue(storage ?? value,out remainder))
+      return RuntimeCall(RemainderRuntime(),"Drop",Ref(remainder),[Ref(value)],
+        ctx.Manager.InternalType.Void,owner,[value.Type]);
+    match (ctx.Manager.CoreEnv.LookupType(["Nemerle", "ownership_runtime"]))
+    {
+      | Some(runtime) =>
+        def method = runtime.LookupMember("Drop").Find(m => m is IMethod);
+        match (method)
+        {
+          | Some(dispose) =>
+            def from = runtime.GetMemType() :> FixedType.Class;
+            def signature = FixedType.ConstructFunctionType([value.Type], ctx.Manager.InternalType.Void);
+            def function = TExpr.StaticRef(signature, from, dispose, [value.Type]);
+            def argument = Parm(ParmKind.Normal, Ref(value), "", value.Type);
+            def call = TExpr.Call(ctx.Manager.InternalType.Void, function, [argument], false);
+            call.Location = value.Location;
+            second.LowerGenerated(call, owner)
+          | _ => Message.Error(value.Location, "the runtime is missing ownership cleanup support"); Void();
+        }
+      | _ => Message.Error(value.Location, "the runtime is missing ownership cleanup support"); Void();
+    }
+  }
+
+  GuardedDrop(value : LocalValue, flag : LocalValue, owner : TFunHeader, storage : LocalValue=null) : TExpr
+  {
+    // Clear first: an exception from Dispose must not cause a second drop.
+    def cleanup = Sequence(SetFlag(flag, false), Drop(value, owner,storage));
+    TExpr.If(ctx.Manager.InternalType.Void, Ref(flag), cleanup, Void(), Location.Default, Location.Default)
+  }
+
+  TransferRuntime() : TypeInfo
+  {
+    match(ctx.Manager.CoreEnv.LookupType(["Nemerle","ownership_runtime","OwnershipTransfer"]))
+    { | Some(runtime) => runtime | _ => Message.Error(ctx.CurrentFunction.Location,"the runtime is missing ownership transfer support"); null }
+  }
+
+  RuntimeCall(runtime : TypeInfo, name : string, receiver : TExpr, args : list[TExpr],
+              result : Nemerle.Compiler.type_var.TypeVar, owner : TFunHeader,
+              typeArguments : list[Nemerle.Compiler.type_var.TypeVar] = null) : TExpr
+  {
+    def method=match(runtime.LookupMember(name).Find(m=>m is IMethod && (m :> IMethod).GetParameters().Length==args.Length
+                                                     || m is IProperty && args.IsEmpty))
+    { | Some(m is IMethod) => m | Some(p is IProperty) => p.GetGetter() | _ => null };
+    when(method==null)
+    { Message.Error(owner.Location,"missing ownership transfer runtime member: " + name); return TExpr.DefaultValue(result); }
+    def signature=FixedType.ConstructFunctionType(args.Map(value=>value.Type),result);
+    def function=if(receiver==null) TExpr.StaticRef(signature,runtime.GetMemType() :> FixedType.Class,method,typeArguments ?? []) : TExpr
+      else TExpr.MethodRef(signature,receiver,method,typeArguments ?? [],false);
+    def call=TExpr.Call(result,function,args.Map(value=>Parm(ParmKind.Normal,value,"",value.Type)),false);
+    call.Location=owner.Location;
+    def lowered=second.LowerGenerated(call,owner);
+    lowered.IsOwnershipBookkeeping=true;
+    lowered
+  }
+
+  TransferIdentity(id : string) : TExpr
+  { TExpr.Literal(ctx.Manager.InternalType.String,Literal.String(id)) }
+
+  RemainderRuntime() : TypeInfo
+  {
+    match(ctx.Manager.CoreEnv.LookupType(["Nemerle","ownership_runtime","OwnershipRemainder"]))
+    { | Some(runtime) => runtime | _ => Message.Error(ctx.CurrentFunction.Location,"the runtime is missing partial ownership support"); null }
+  }
+
+  // Commit only after evaluation has succeeded, or after a consuming callee
+  // acknowledges entry. A checked cast or CLR type initializer may still throw.
+  CommitMoves(value : TExpr, owner : TFunHeader) : TExpr
+  {
+    mutable expression=value;
+    mutable original;
+    mutable local=Ownership.IdentitySource(expression);
+    while(local!=null && capturedMoves.TryGetValue(local,out original))
+    { expression=original; local=Ownership.IdentitySource(expression); }
+    mutable result=Void();
+    ExprWalker().Walk(expression,info=>
+    {
+      def node=match(info.Node) { | expression is TExpr => expression | _ => null };
+      when(node!=null && node.OwnershipMove!=null)
+      {
+        mutable place=node.OwnershipMove;
+        if(place.Path.IsEmpty)
+        {
+          mutable flag;
+          when(place.Root!=null && flags.TryGetValue(place.Root,out flag))
+            result=Sequence(result,SetFlag(flag,false));
+        }
+        else
+        {
+          mutable remainder;
+          when(place.Root!=null && remainders.TryGetValue(place.Root,out remainder))
+            result=Sequence(result,RuntimeCall(RemainderRuntime(),"Move",Ref(remainder),
+              [TransferIdentity(place.Key)],ctx.Manager.InternalType.Void,owner));
+        }
+        info.Skip();
+      }
+      match(node)
+      {
+        | TExpr.DefFunctionsIn(functions,_) =>
+          foreach(function in functions)
+            foreach(capture in function.OwnershipCaptures)
+            {
+              mutable flag;
+              when(flags.TryGetValue(capture.Source,out flag)) result=Sequence(result,SetFlag(flag,false));
+            }
+          info.Skip();
+        | TExpr.Call(function,arguments,_) =>
+          def method=contracts.CalledMethod(function);
+          when(method!=null && method.IsConstructor && method.DeclaringType.IsDelegate)
+            foreach(argument in arguments) result=Sequence(result,CommitMoves(argument.expr,owner));
+          info.Skip();
+        | TExpr.DefValIn => info.Skip();
+        | _ => ();
+      }
+    });
+    result
+  }
+
+  CapturedSource(expression : TExpr) : LocalValue
+  {
+    mutable source=Ownership.IdentitySource(expression);
+    mutable original;
+    while(source!=null && capturedSources.TryGetValue(source,out original)) source=original;
+    source
+  }
+
+  DispatchArguments(function : TExpr, method : IMethod) : list[TExpr]
+  {
+    unless(contracts.NeedsDispatch(method)) return null;
+    match(Ownership.Strip(function))
+    {
+      | TExpr.MethodRef(receiver,_,arguments,nonvirtual) =>
+        def token=TExpr.MethodOf(ctx.Manager.InternalType.MethodInfo,receiver.Type,method,arguments);
+        def generic=match(receiver.Type.Hint)
+        { | Some(FixedType.StaticTypeVarRef) | None => true | _ => receiver.Type.IsValueType };
+        def boxed=TExpr.TypeConversion(ctx.Manager.InternalType.Object,receiver,ctx.Manager.InternalType.Object,
+          if(generic) ConversionKind.Boxing() else ConversionKind.UpCast());
+        [token,boxed,TExpr.BoolLiteral(ctx.Manager,!nonvirtual)]
+      | _ => null
+    }
+  }
+
+  TransferCall(call : TExpr.Call, method : IMethod, owner : TFunHeader) : TExpr
+  {
+    def runtime=TransferRuntime();
+    def id=contracts.TransferId(method);
+    when(runtime==null || System.String.IsNullOrEmpty(id)) return call;
+    def transfer=NewLocal(owner,runtime.GetMemType(),"ownership_transfer",false);
+    def policies=contracts.Get(method);
+    mutable index=0;
+    mutable released=Void();
+    mutable saved=[];
+    mutable arguments=[];
+    foreach(argument in call.parms)
+    {
+      def local=NewLocal(owner,argument.expr.Type,"ownership_argument",false);
+      saved ::= (local,argument.expr);
+      arguments ::= Parm(argument.kind,Ref(local),argument.name,argument.required_type);
+      when(index<policies.Length)
+      {
+        def policy=policies.Nth(index);
+        def source=CapturedSource(argument.expr);
+        when(policy!=null && policy.Mode=="owned" && source!=null && flags.ContainsKey(source))
+          released=Sequence(released,SetFlag(flags[source],false));
+        when(policy!=null && policy.Mode=="owned")
+          released=Sequence(released,CommitMoves(argument.expr,owner));
+      }
+      index++;
+    }
+    def (target, receiver) = match(Ownership.Strip(call.func))
+    {
+      | TExpr.MethodRef(obj,meth,typeArguments,nonvirtual) =>
+        def local=NewLocal(owner,obj.Type,"ownership_receiver",false);
+        (TExpr.MethodRef(call.func.Type,Ref(local),meth,typeArguments,nonvirtual) : TExpr, Some((local,obj)))
+      | _ => (call.func,None());
+    };
+    def invoke=TExpr.Call(call.Location,call.Type,target,arguments.Rev(),false);
+    def accepted=RuntimeCall(runtime,"Accepted",Ref(transfer),[],ctx.Manager.InternalType.Boolean,owner);
+    def close=RuntimeCall(runtime,"Dispose",Ref(transfer),[],ctx.Manager.InternalType.Void,owner);
+    def finish=Sequence(TExpr.If(ctx.Manager.InternalType.Void,accepted,released,Void(),Location.Default,Location.Default),close);
+    def dispatch=DispatchArguments(target,method);
+    owner.uses_try_block=true;
+    mutable body : TExpr=TExpr.DefValIn(call.Type,transfer,
+      RuntimeCall(runtime,"Begin",null,dispatch ?? [TransferIdentity(id)],transfer.Type,owner),
+      TExpr.TryFinally(call.Type,invoke,finish));
+    foreach((local,expression) in saved)
+      body=TExpr.DefValIn(call.Type,local,Rewrite(expression,owner),body);
+    match(receiver)
+    {
+      | Some((local,expression)) => TExpr.DefValIn(call.Type,local,Rewrite(expression,owner),body)
+      | _ => body
+    }
+  }
+
+  ResultRuntime() : TypeInfo
+  {
+    match(ctx.Manager.CoreEnv.LookupType(["Nemerle","ownership_runtime","OwnershipResultTransfer"]))
+    {
+      | Some(runtime) => runtime
+      | _ => Message.Error(ctx.CurrentFunction.Location,"the runtime is missing owned result transfer support"); null
+    }
+  }
+
+  PublishResult(expression : TExpr, owner : TFunHeader) : TExpr
+  {
+    def runtime=ResultRuntime();
+    when(runtime==null) return expression;
+    def source=Ownership.IdentitySource(expression);
+    def saved=NewLocal(owner,expression.Type,"ownership_result",false);
+    _=resultLeaves.Remove(expression);
+    def value=try { Rewrite(expression,owner) } finally { _=resultLeaves.Add(expression); };
+    def publish=RuntimeCall(runtime,"Publish",null,
+      [TransferIdentity(contracts.TransferId(ctx.CurrentMethodBuilder)),Ref(saved)],expression.Type,owner,[expression.Type]);
+    def relinquish=Sequence(CommitMoves(expression,owner),
+      if(source!=null && flags.ContainsKey(source)) SetFlag(flags[source],false) else Void());
+    TExpr.DefValIn(expression.Type,saved,value,Sequence(relinquish,publish))
+  }
+
+  ReceiveResult(invoke : TExpr, identity : string, owner : TFunHeader, dispatch : list[TExpr]=null) : TExpr
+  {
+    def runtime=ResultRuntime();
+    when(runtime==null) return invoke;
+    def frame=NewLocal(owner,runtime.GetMemType(),"ownership_result_frame",false);
+    def saved=NewLocal(owner,invoke.Type,"ownership_returned",false);
+    def accept=RuntimeCall(runtime,"Claim",Ref(frame),[],ctx.Manager.InternalType.Void,owner);
+    def close=RuntimeCall(runtime,"Dispose",Ref(frame),[],ctx.Manager.InternalType.Void,owner);
+    def body=TExpr.DefValIn(invoke.Type,saved,invoke,Sequence(accept,Ref(saved)));
+    owner.uses_try_block=true;
+    TExpr.DefValIn(invoke.Type,frame,
+      RuntimeCall(runtime,"Begin",null,dispatch ?? [TransferIdentity(identity)],frame.Type,owner),
+      TExpr.TryFinally(invoke.Type,body,close))
+  }
+
+  ResultCall(call : TExpr.Call, method : IMethod, owner : TFunHeader) : TExpr
+  {
+    // Resolve virtual results after evaluating their receiver and arguments,
+    // using those exact values again for the invocation and input transfer.
+    mutable saved : list[LocalValue*TExpr]=[];
+    def target=match(Ownership.Strip(call.func))
+    {
+      | TExpr.MethodRef(receiver,member,arguments,nonvirtual) when contracts.NeedsDispatch(method) =>
+        def local=NewLocal(owner,receiver.Type,"ownership_result_receiver",false);
+        saved ::= (local,receiver);
+        TExpr.MethodRef(call.func.Type,Ref(local),member,arguments,nonvirtual) : TExpr
+      | _ => call.func
+    };
+    def arguments=if(contracts.NeedsDispatch(method)) call.parms.Map(argument=>
+    {
+      def local=NewLocal(owner,argument.expr.Type,"ownership_result_argument",false);
+      local.IsManagedPtr=argument.kind!=ParmKind.Normal;
+      def source=CapturedSource(argument.expr);
+      when(source!=null) capturedSources[local]=source;
+      capturedMoves[local]=argument.expr;
+      saved ::= (local,argument.expr);
+      Parm(argument.kind,Ref(local),argument.name,argument.required_type)
+    }) else call.parms;
+    def prepared=TExpr.Call(call.Location,call.Type,target,arguments,false);
+    _=wrappedResultCalls.Add(prepared);
+    def invoke=try { Rewrite(prepared,owner) } finally { _=wrappedResultCalls.Remove(prepared); };
+    mutable result=ReceiveResult(invoke,contracts.TransferId(method),owner,DispatchArguments(target,method));
+    foreach((local,value) in saved) result=TExpr.DefValIn(call.Type,local,Rewrite(value,owner),result);
+    result
+  }
+
+  Rewrite(body : TExpr, owner : TFunHeader) : TExpr
+  {
+    body.Walk(node =>
+    {
+      when(resultLeaves.Contains(node)) return PublishResult(node,owner);
+      match (node)
+      {
+        | TExpr.DefFunctionsIn(functions, rest) =>
+          foreach (function in functions)
+            match (function.body)
+            {
+              | FunBody.Typed(child) => function.body = FunBody.Typed(Rewrite(child, function));
+              | _ => ();
+            }
+          foreach(function in functions)
+            foreach(capture in function.OwnershipCaptures)
+              capture.SourceExpression=Ref(capture.Source);
+          TExpr.DefFunctionsIn(node.Type, functions,Rewrite(rest, owner))
+        | TExpr.LocalRef(local) when captureFields.ContainsKey(local) => Ref(local)
+        | TExpr.DefValIn(local, value, rest) when flags.ContainsKey(local) =>
+          mutable flag = flags[local];
+          def source = Ownership.IdentitySource(value);
+          def policy = Ownership.Policy(local, value);
+          def lowered = Rewrite(rest, owner);
+          def ready = if (policy.Initialized) Sequence(SetFlag(flag, true), lowered) else lowered;
+          owner.uses_try_block = true;
+          def protectedBody = TExpr.TryFinally(ready.Type, ready, GuardedDrop(local, flag, owner));
+          def evaluated=NewLocal(owner,value.Type,"ownership_initialized",false);
+          mutable binding : TExpr = TExpr.DefValIn(node.Type,evaluated,Rewrite(value,owner),
+            Sequence(CommitMoves(value,owner),TExpr.DefValIn(node.Type,local,Ref(evaluated),protectedBody)));
+          when (source != null && flags.ContainsKey(source))
+          {
+            // Evaluate any checked cast before relinquishing the source.
+            def saved = NewLocal(owner, value.Type, "ownership_move", false);
+            binding = TExpr.DefValIn(node.Type, saved, Rewrite(value, owner),
+              Sequence(CommitMoves(value,owner),Sequence(SetFlag(flags[source], false), TExpr.DefValIn(node.Type, local, Ref(saved), protectedBody))));
+          }
+          mutable remainder;
+          when(remainders.TryGetValue(local,out remainder))
+            binding=TExpr.DefValIn(binding.Type,remainder,
+              RuntimeCall(RemainderRuntime(),"Create",null,[],remainder.Type,owner),binding);
+          TExpr.DefValIn(node.Type, flag, TExpr.FalseLiteral(ctx.Manager), binding)
+        | TExpr.Assign(TExpr.LocalRef(local), value) when flags.ContainsKey(local) =>
+          def source = Ownership.IdentitySource(value);
+          if (source : object == local) node
+          else
+          {
+            mutable flag = flags[local];
+            def saved = NewLocal(owner, value.Type, "ownership_new", false);
+            def old = NewLocal(owner, local.Type, "ownership_old", false);
+            def wasLive = NewLocal(owner, ctx.Manager.InternalType.Boolean, "ownership_was_live", true);
+            def assign = TExpr.Assign(node.Type, Ref(local), Ref(saved));
+            def update = Sequence(assign, SetFlag(flag, true));
+            def relinquish = Sequence(CommitMoves(value,owner),
+              if (source != null && flags.ContainsKey(source)) SetFlag(flags[source], false) else Void());
+            def cleanup = GuardedDrop(old, wasLive, owner,local);
+            TExpr.DefValIn(node.Type, saved, Rewrite(value, owner),
+              TExpr.DefValIn(node.Type, old, Ref(local),
+                TExpr.DefValIn(node.Type, wasLive, Ref(flag),
+                  Sequence(relinquish, Sequence(update, cleanup)))))
+          }
+        | TExpr.Assign(TExpr.FieldMember(receiver,field) as target,value)
+            when node.OwnershipRestore!=null && node.OwnershipRestore.Root!=null
+              && remainders.ContainsKey(node.OwnershipRestore.Root) =>
+          mutable place=node.OwnershipRestore;
+          def savedReceiver=NewLocal(owner,receiver.Type,"ownership_field_receiver",false);
+          def savedValue=NewLocal(owner,value.Type,"ownership_field_new",false);
+          def savedOld=NewLocal(owner,target.Type,"ownership_field_old",false);
+          def access=TExpr.FieldMember(target.Type,Ref(savedReceiver),field);
+          def store=TExpr.Assign(node.Type,access,Ref(savedValue));
+          def cleanup=RuntimeCall(RemainderRuntime(),"DropPath",Ref(remainders[place.Root]),
+            [Ref(savedOld),TransferIdentity(place.Key)],ctx.Manager.InternalType.Void,owner,[savedOld.Type]);
+          TExpr.DefValIn(node.Type,savedReceiver,Rewrite(receiver,owner),
+            TExpr.DefValIn(node.Type,savedValue,Rewrite(value,owner),
+              TExpr.DefValIn(node.Type,savedOld,access,
+                Sequence(store,Sequence(CommitMoves(value,owner),cleanup)))))
+        | TExpr.Call as call when contracts.CallReturnsOwned(contracts.CalledMethod(call.func)) && !wrappedResultCalls.Contains(call) =>
+          ResultCall(call,contracts.CalledMethod(call.func),owner)
+        | TExpr.Call as call when contracts.Consumes(contracts.CalledMethod(call.func)) =>
+          TransferCall(call,contracts.CalledMethod(call.func),owner)
+        | _ => null;
+      }
+    })
+  }
+
+  public Run(body : TExpr, parameters : list[LocalValue] = null, results : list[TExpr] = null, resultMask : bool = false) : TExpr
+  {
+    resultLeaves.UnionWith(results ?? []);
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | TExpr.DefFunctionsIn(functions,_) =>
+          foreach(function in functions)
+            foreach(capture in function.OwnershipCaptures)
+            {
+              def field(name : string) : IField
+              { match(capture.CellType.tycon.LookupMember(name).Find(member=>member is IField))
+                { | Some(member) => member :> IField | _ => null } }
+              captureFields[capture.Value]=(capture.Cell,field("Value"));
+              def live=NewLocal(function,ctx.Manager.InternalType.Boolean,"capture_live",true);
+              flags[capture.Value]=live;
+              captureFields[live]=(capture.Cell,field("Live"));
+              def remainder=NewLocal(function,RemainderRuntime().GetMemType(),"capture_remainder",false);
+              remainders[capture.Value]=remainder;
+              captureFields[remainder]=(capture.Cell,field("Remainder"));
+              mutable cell : LocalValue=capture.Cell;
+              cell.InClosure=true;
+              unless(function.closure_vars.Contains(cell)) function.closure_vars ::= cell;
+              foreach(child in function.children_funs) cell.UseFrom(child);
+            }
+        | _ => ();
+      });
+    def owned=(parameters ?? []).Filter(parameter=>parameter.BindingOwnership.Mode=="owned");
+    foreach(parameter in owned)
+      when(Ownership.NeedsCleanup(parameter.Type))
+        flags[parameter]=NewLocal(parameter.DefinedIn,ctx.Manager.InternalType.Boolean,"ownership_parameter_live",true,like=parameter);
+    ExprWalker().Walk(body,info =>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.DefValIn(local, value, _) =>
+          def policy = Ownership.Policy(local, value);
+          when (policy != null && policy.Mode == "owned" && Ownership.NeedsCleanup(local.Type))
+            flags[local] = NewLocal(local.DefinedIn, ctx.Manager.InternalType.Boolean, "ownership_live", true, like = local);
+        | _ => ();
+      });
+    ExprWalker().Walk(body,info=>
+    {
+      def node=match(info.Node) { | expression is TExpr => expression | _ => null };
+      mutable place=if(node==null) null else node.OwnershipRestore ?? node.OwnershipMove;
+      when(place!=null && !place.Path.IsEmpty)
+      {
+        mutable local=place.Root;
+        when(local!=null && flags.ContainsKey(local) && !remainders.ContainsKey(local))
+          remainders[local]=NewLocal(local.DefinedIn,RemainderRuntime().GetMemType(),
+            "ownership_remainder",false,like=local);
+      }
+    });
+    def owner=ctx.CurrentFunction;
+    def lowered=Rewrite(body,owner);
+    when(owned.IsEmpty)
+      return if(resultMask) ReceiveResult(lowered,contracts.TransferId(ctx.CurrentMethodBuilder),owner) else lowered;
+    def runtime=TransferRuntime();
+    def id=contracts.TransferId(ctx.CurrentMethodBuilder);
+    when(runtime==null || System.String.IsNullOrEmpty(id)) return lowered;
+    mutable entry=if(contracts.IsOwnershipMask(ctx.CurrentMethodBuilder)) Void()
+      else RuntimeCall(runtime,"Accept",null,[TransferIdentity(id)],ctx.Manager.InternalType.Void,owner);
+    foreach(parameter in owned)
+      when(flags.ContainsKey(parameter)) entry=Sequence(entry,SetFlag(flags[parameter],true));
+    mutable result=Sequence(entry,lowered);
+    foreach(parameter in owned.Rev())
+      when(flags.ContainsKey(parameter))
+      {
+        mutable flag=flags[parameter];
+        owner.uses_try_block=true;
+        result=TExpr.DefValIn(result.Type,flag,TExpr.FalseLiteral(ctx.Manager),
+          TExpr.TryFinally(result.Type,result,GuardedDrop(parameter,flag,owner)));
+        mutable remainder;
+        when(remainders.TryGetValue(parameter,out remainder))
+          result=TExpr.DefValIn(result.Type,remainder,
+            RuntimeCall(RemainderRuntime(),"Create",null,[],remainder.Type,owner),result);
+      }
+    if(resultMask) ReceiveResult(result,id,owner) else result
+  }
+}

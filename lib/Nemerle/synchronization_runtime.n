@@ -1,0 +1,254 @@
+using Nemerle.Imperative;
+
+// Heap storage is its monitor identity. This also coordinates explicit CLR
+// Monitor/lock scopes with implicit protection, and aliases use the same root.
+internal module AccessIdentity
+{
+  public For(storage : object) : object
+  {
+    when(storage==null) throw System.ArgumentNullException("storage");
+    storage
+  }
+}
+
+// A thread-local, one-shot handoff of actual heap roots. The caller installs
+// it after argument evaluation and type initialization; the matching callee
+// consumes it on entry. It never owns a monitor or a managed pointer.
+internal sealed class SynchronizationCall : System.IDisposable
+{
+  [System.ThreadStatic] internal static mutable Current : SynchronizationCall;
+  parent : SynchronizationCall;
+  method : System.Reflection.MethodBase;
+  internal Roots : array[object];
+  mutable closed : bool;
+
+  private this(method : System.Reflection.MethodBase, roots : array[object])
+  { this.method=method; Roots=roots; parent=Current; Current=this; }
+
+  static SameDefinition(left : System.Reflection.MethodBase, right : System.Reflection.MethodBase) : bool
+  {
+    left.Module==right.Module && left.MetadataToken==right.MetadataToken
+      && left.DeclaringType==right.DeclaringType
+  }
+
+  static SameMethod(left : System.Reflection.MethodBase, right : System.Reflection.MethodBase) : bool
+  {
+    unless(SameDefinition(left,right)) return false;
+    match(left,right)
+    {
+      | (first is System.Reflection.MethodInfo,second is System.Reflection.MethodInfo) =>
+        def a=first.GetGenericArguments(); def b=second.GetGenericArguments();
+        when(a.Length!=b.Length) return false;
+        for(mutable index=0;index<a.Length;index++) when(a[index]!=b[index]) return false;
+        true
+      | _ => true
+    }
+  }
+
+  static Instantiate(target : System.Reflection.MethodInfo, slot : System.Reflection.MethodInfo) : System.Reflection.MethodInfo
+  {
+    if(target.IsGenericMethodDefinition && slot.IsGenericMethod && !slot.IsGenericMethodDefinition)
+      target.MakeGenericMethod(slot.GetGenericArguments()) else target
+  }
+
+  static Resolve(method : System.Reflection.MethodBase, receiver : object) : System.Reflection.MethodBase
+  {
+    match(method)
+    {
+      | slot is System.Reflection.MethodInfo when slot.Name=="Invoke" && receiver is System.Delegate =>
+        (receiver :> System.Delegate).Method
+      | slot is System.Reflection.MethodInfo when slot.IsVirtual && receiver!=null =>
+        def actual=receiver.GetType();
+        def declaring=slot.DeclaringType;
+        when(declaring!=null)
+        {
+          if(declaring.IsInterface)
+          {
+            def mapping=actual.GetInterfaceMap(declaring);
+            for(mutable index=0;index<mapping.InterfaceMethods.Length;index++)
+              when(SameDefinition(mapping.InterfaceMethods[index],slot)) return Instantiate(mapping.TargetMethods[index],slot);
+          }
+          else
+          {
+            def basis=slot.GetBaseDefinition();
+            foreach(candidate in actual.GetMethods(System.Reflection.BindingFlags.Instance
+              | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+              when(candidate.IsVirtual && SameDefinition(candidate.GetBaseDefinition(),basis)) return Instantiate(candidate,slot);
+          }
+        }
+        method
+      | _ => method
+    }
+  }
+
+  internal static Prepare(method : System.Reflection.MethodBase, receiver : object, virtualDispatch : bool) : System.Reflection.MethodBase
+  {
+    def target=if(virtualDispatch) Resolve(method,receiver) else method;
+    def actualReceiver=match(receiver)
+    { | callback is System.Delegate when method.Name=="Invoke" => callback.Target | _ => receiver };
+    def declaring=target.DeclaringType;
+    // A type initializer can call the same method recursively with different
+    // arguments. Complete it before making this handoff visible to user code.
+    when(declaring!=null && (actualReceiver!=null || target.IsStatic || target.IsConstructor || declaring.IsValueType))
+      System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(declaring.TypeHandle);
+    target
+  }
+
+  internal static Begin(method : System.Reflection.MethodBase, receiver : object, roots : array[object], virtualDispatch : bool) : SynchronizationCall
+  {
+    SynchronizationCall(Prepare(method,receiver,virtualDispatch),roots)
+  }
+
+  internal static Take(method : System.Reflection.MethodBase) : array[object]
+  {
+    mutable frame=Current;
+    if(frame!=null && !frame.closed && SameMethod(frame.method,method))
+    { frame.Close(); frame.Roots }
+    else null
+  }
+
+  internal Close() : void
+  {
+    unless(closed)
+    {
+      unless(System.Object.ReferenceEquals(Current,this))
+        throw System.InvalidOperationException("Synchronization calls must close in order on their original thread.");
+      Current=parent; closed=true;
+    }
+  }
+  public Dispose() : void { Close(); }
+}
+
+// Compiler-generated scope-segment guard. Suspend/Resume bracket calls; Dispose
+// belongs in finally. A suspended segment may resume on another thread, but a
+// held monitor must always be released by the thread that acquired it.
+public sealed class SynchronizationSegment : System.IDisposable
+{
+  locks : System.Collections.Generic.List[object] = System.Collections.Generic.List();
+  mutable acquired : int;
+  mutable owner : int;
+  mutable suspended : bool;
+  mutable disposed : bool;
+  mutable incoming : array[object];
+  mutable pending : System.IDisposable;
+  static unknownReference : object=object();
+
+  public this() {}
+  public Attach(method : System.Reflection.MethodBase) : void { incoming=SynchronizationCall.Take(method); }
+
+  public static Delegates(callback : object) : array[System.Delegate]
+  { (callback :> System.Delegate).GetInvocationList() }
+
+  public static DelegateAt(callbacks : array[System.Delegate], index : int) : System.Delegate
+  { if(index<callbacks.Length) callbacks[index] else null }
+
+  CloseCall() : void
+  {
+    when(pending!=null) { pending.Dispose(); pending=null; }
+  }
+
+  // No EH region is needed at the call site: ordinary completion closes the
+  // frame explicitly, and the next caller access or scope cleanup closes an
+  // unconsumed frame after an exceptional exit. A callee consumes it eagerly.
+  public BeginCall(method : System.Reflection.MethodBase, receiver : object, roots : array[object], forward : bool) : void
+  { BeginCall(method,receiver,roots,forward,true); }
+
+  public BeginCall(method : System.Reflection.MethodBase, receiver : object, roots : array[object], forward : bool, virtualDispatch : bool) : void
+  {
+    CloseCall();
+    def all : System.Collections.Generic.List[object]=System.Collections.Generic.List(roots);
+    when(forward)
+      if(incoming==null) all.Add(unknownReference);
+      else foreach(root in incoming) all.Add(root);
+    pending=SynchronizationCall.Begin(method,receiver,all.ToArray(),virtualDispatch);
+  }
+  public EndCall() : void { CloseCall(); }
+
+  public TouchIndirect() : void
+  {
+    CloseCall();
+    if(incoming==null) Enter(unknownReference);
+    else foreach(root in incoming) when(root!=null) Enter(root);
+  }
+
+  CheckThread() : void
+  {
+    when (owner != 0 && owner != System.Environment.CurrentManagedThreadId)
+      throw System.InvalidOperationException("A protected segment cannot move between threads without suspension.");
+  }
+
+  public Enter(storage : object) : void
+  {
+    when (disposed) throw System.ObjectDisposedException("SynchronizationSegment");
+    when (suspended) throw System.InvalidOperationException("Resume the segment before accessing shared storage.");
+    CheckThread();
+    def identity = AccessIdentity.For(storage);
+    foreach (existing in locks)
+      when (System.Object.ReferenceEquals(existing, identity)) return;
+    System.Threading.Monitor.Enter(identity);
+    try { locks.Add(identity); }
+    catch { | e => System.Threading.Monitor.Exit(identity); throw e; }
+    owner = System.Environment.CurrentManagedThreadId;
+    acquired++;
+  }
+
+  // Null is left to the original field/index operation, preserving its CLR
+  // exception instead of replacing it with an argument-validation exception.
+  public Touch(storage : object) : void { CloseCall(); when(storage!=null) Enter(storage); }
+
+  // A compiler call ends the current segment. Future accesses acquire their
+  // current storage again; dead temporaries must not accumulate across calls.
+  public EndSegment() : void
+  {
+    CloseCall();
+    Suspend();
+    locks.Clear();
+  }
+
+  Release() : void
+  {
+    while (acquired > 0)
+    {
+      acquired--;
+      System.Threading.Monitor.Exit(locks[acquired]);
+    }
+    owner = 0;
+  }
+
+  public Suspend() : void
+  {
+    when (disposed) throw System.ObjectDisposedException("SynchronizationSegment");
+    CheckThread();
+    Release();
+    suspended = true;
+  }
+
+  public Resume() : void
+  {
+    when (disposed) throw System.ObjectDisposedException("SynchronizationSegment");
+    unless (suspended) { CheckThread(); return; }
+    try
+    {
+      foreach (identity in locks)
+      {
+        System.Threading.Monitor.Enter(identity);
+        owner = System.Environment.CurrentManagedThreadId;
+        acquired++;
+      }
+      suspended = false;
+    }
+    catch { | e => Release(); throw e; }
+  }
+
+  public Dispose() : void
+  {
+    CloseCall();
+    unless (disposed)
+    {
+      CheckThread();
+      Release();
+      locks.Clear();
+      disposed = true;
+    }
+  }
+}

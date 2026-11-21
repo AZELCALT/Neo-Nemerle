@@ -1,0 +1,516 @@
+using Nemerle.Imperative;
+
+// Execution support for compiler-lowered effects. Continuation implementations
+// must allocate fresh mutable control state on each Resume. Shared user cells
+// remain shared; compiler ownership checking decides whether reuse is permitted.
+public abstract class EffectStep {}
+
+// A compiler-lowered call returns a delayed step instead of recursively
+// constructing the callee's computation on the CLR stack.
+public abstract class EffectDelay : EffectStep
+{
+  public abstract Next() : EffectStep;
+}
+
+public sealed class EffectResult : EffectStep
+{
+  public Value : object;
+  public this(value : object) { Value = value; }
+}
+
+public abstract class EffectContinuation
+{
+  public abstract Resume(value : object) : EffectStep;
+}
+
+// Adapters used by generated direct-style lowering. The callbacks only build
+// the next step; the runner remains responsible for executing the computation.
+internal sealed class EffectFunctionDelay : EffectDelay
+{
+  next : void -> EffectStep;
+  public this(next : void -> EffectStep)
+  {when(next==null) throw System.ArgumentNullException("next");this.next=next;}
+  public override Next() : EffectStep {next()}
+}
+
+internal sealed class EffectFunctionContinuation : EffectContinuation
+{
+  next : object -> EffectStep;
+  public this(next : object -> EffectStep)
+  {when(next==null) throw System.ArgumentNullException("next");this.next=next;}
+  public override Resume(value : object) : EffectStep {next(value)}
+}
+
+internal sealed class EffectIdentityContinuation : EffectContinuation
+{
+  public override Resume(value : object) : EffectStep {EffectResult(value)}
+}
+
+internal sealed class EffectFunctionCatcher : EffectExceptionHandler
+{
+  next : System.Exception -> EffectStep;
+  public this(next : System.Exception -> EffectStep)
+  {when(next==null) throw System.ArgumentNullException("next");this.next=next;}
+  public override Handle(error : System.Exception) : EffectStep {next(error)}
+}
+
+public module EffectComputation
+{
+  public Delay(next : void -> EffectStep) : EffectStep {EffectFunctionDelay(next)}
+  public Result[T](value : T) : EffectStep {EffectResult(value : object)}
+  public Result() : EffectStep {EffectResult(null)}
+  public Bind(computation : EffectStep, next : object -> EffectStep) : EffectStep
+  {EffectBind(computation,EffectFunctionContinuation(next))}
+  public Request(effect : System.Type, operation : string, arguments : array[object]) : EffectStep
+  {EffectRequest(effect,operation,arguments,EffectIdentityContinuation())}
+  public Handle(computation : EffectStep, handler : EffectHandler) : EffectStep
+  {EffectHandle(computation,handler)}
+  public Clause(effect : System.Type, operation : string,
+                invoke : (array[object] * EffectContinuation) -> EffectStep) : EffectClause
+  {EffectClause(effect,operation,invoke)}
+  public HandleCases(computation : EffectStep, clauses : array[EffectClause]) : EffectStep
+  {EffectHandle(computation,EffectCasesHandler(clauses))}
+  public Catch(computation : EffectStep, handler : System.Exception -> EffectStep) : EffectStep
+  {EffectTry(computation,EffectFunctionCatcher(handler))}
+  public Raise(error : System.Exception) : EffectStep {EffectRaise(error)}
+  public Rethrow(error : System.Exception) : EffectStep {EffectRethrow(error)}
+  public MatchFailure() : EffectStep {EffectRaise(Nemerle.Core.MatchFailureException())}
+  public Finally(computation : EffectStep, cleanup : void -> EffectStep) : EffectStep
+  {EffectFinally(computation,cleanup)}
+  public NewScope() : EffectControlScope {EffectControlScope()}
+  public Scope(scope : EffectControlScope, computation : EffectStep) : EffectStep {EffectScope(scope,computation)}
+  public Exit(scope : EffectControlScope, next : void -> EffectStep) : EffectStep {EffectExit(scope,next)}
+  public Run[T](computation : EffectStep) : T {EffectRunner.Run(computation,null) :> T}
+  public RunVoid(computation : EffectStep) : void {_=EffectRunner.Run(computation,null);}
+}
+
+public sealed class EffectClause
+{
+  public Effect : System.Type;
+  public Operation : string;
+  invoke : (array[object] * EffectContinuation) -> EffectStep;
+  public this(effect : System.Type, operation : string, invoke : (array[object] * EffectContinuation) -> EffectStep)
+  {
+    when(effect==null) throw System.ArgumentNullException("effect");
+    when(System.String.IsNullOrEmpty(operation)) throw System.ArgumentException("An operation identity is required.","operation");
+    when(invoke==null) throw System.ArgumentNullException("invoke");
+    Effect=effect; Operation=operation; this.invoke=invoke;
+  }
+  public Invoke(arguments : array[object], resume : EffectContinuation) : EffectStep {invoke(arguments,resume)}
+}
+
+internal sealed class EffectCasesHandler : EffectHandler
+{
+  clauses : array[EffectClause];
+  public this(clauses : array[EffectClause])
+  {
+    when(clauses==null) throw System.ArgumentNullException("clauses");
+    this.clauses=clauses.Clone() :> array[EffectClause];
+    mutable index=0;
+    while(index<this.clauses.Length)
+    {
+      mutable clause=this.clauses[index];
+      when(clause==null) throw System.ArgumentException("A handler clause is null.","clauses");
+      mutable previous=0;
+      while(previous<index)
+      {
+        mutable other=this.clauses[previous];
+        when(other.Effect==clause.Effect && other.Operation==clause.Operation)
+          throw System.ArgumentException("An operation has duplicate handler clauses.","clauses");
+        previous++;
+      }
+      index++;
+    }
+  }
+  public override Handles(effect : System.Type, operation : string) : bool
+  {
+    foreach(clause in clauses) when(clause.Effect==effect && clause.Operation==operation) return true;
+    false
+  }
+  public override Handle(request : EffectRequest, resume : EffectContinuation) : EffectStep
+  {
+    foreach(clause in clauses)
+      when(clause.Effect==request.Effect && clause.Operation==request.Operation)
+        return clause.Invoke(request.Arguments,resume);
+    throw System.InvalidOperationException("The selected handler does not contain the requested operation.")
+  }
+}
+
+public sealed class EffectBind : EffectStep
+{
+  public Computation : EffectStep;
+  public Continuation : EffectContinuation;
+  public this(computation : EffectStep, continuation : EffectContinuation)
+  {
+    when (computation == null) throw System.ArgumentNullException("computation");
+    when (continuation == null) throw System.ArgumentNullException("continuation");
+    Computation = computation;
+    Continuation = continuation;
+  }
+}
+
+public sealed class EffectControlScope {public this() {}}
+
+public sealed class EffectScope : EffectStep
+{
+  public Scope : EffectControlScope;
+  public Computation : EffectStep;
+  public this(scope : EffectControlScope, computation : EffectStep)
+  {
+    when(scope==null) throw System.ArgumentNullException("scope");
+    when(computation==null) throw System.ArgumentNullException("computation");
+    Scope=scope;Computation=computation;
+  }
+}
+
+public sealed class EffectExit : EffectStep
+{
+  public Scope : EffectControlScope;
+  public Next : void -> EffectStep;
+  public this(scope : EffectControlScope, next : void -> EffectStep)
+  {when(scope==null || next==null) throw System.ArgumentNullException();Scope=scope;Next=next;}
+}
+
+public sealed class EffectFinally : EffectStep
+{
+  public Computation : EffectStep;
+  public Cleanup : void -> EffectStep;
+  public this(computation : EffectStep, cleanup : void -> EffectStep)
+  {when(computation==null || cleanup==null) throw System.ArgumentNullException();Computation=computation;Cleanup=cleanup;}
+}
+
+internal sealed class EffectUnwind : EffectStep
+{
+  public Dispatch : System.Runtime.ExceptionServices.ExceptionDispatchInfo;
+  public this(error : System.Exception) {Dispatch=System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);}
+}
+
+internal sealed class EffectAfterCleanup : EffectContinuation
+{
+  next : EffectStep;
+  public this(next : EffectStep) {this.next=next;}
+  public override Resume(value : object) : EffectStep {_=value;next}
+}
+
+// A suspended source branch has immutable captured frames. Each active clause
+// gets its own activation, copied when an enclosing continuation is resumed.
+internal sealed class EffectSuspension
+{
+  public Captured : EffectStackFrame;
+  public Boundary : EffectStackFrame;
+  public this(captured : EffectStackFrame, boundary : EffectStackFrame) {Captured=captured;Boundary=boundary;}
+}
+
+internal sealed class EffectSuspensionActivation
+{
+  public Suspension : EffectSuspension;
+  mutable entered : int;
+  public this(suspension : EffectSuspension, entered : int=0) {Suspension=suspension;this.entered=entered;}
+  public Entered : bool {get {System.Threading.Volatile.Read(ref entered)!=0}}
+  public Enter() : void {_=System.Threading.Interlocked.Exchange(ref entered,1);}
+  public Fork() : EffectSuspensionActivation {EffectSuspensionActivation(Suspension,System.Threading.Volatile.Read(ref entered))}
+}
+
+internal sealed class EffectAbortCleanup : EffectDelay
+{
+  captured : EffectStackFrame;
+  boundary : EffectStackFrame;
+  public this(captured : EffectStackFrame, boundary : EffectStackFrame) {this.captured=captured;this.boundary=boundary;}
+  public override Next() : EffectStep
+  {
+    mutable frame=captured;
+    while(frame!=null && !System.Object.ReferenceEquals(frame,boundary) && frame.Cleanup==null
+      && !(frame.Suspension!=null && !frame.Suspension.Entered)) frame=frame.Parent;
+    when(frame==null || System.Object.ReferenceEquals(frame,boundary)) return EffectResult(null);
+    mutable cleanup : EffectStep=if(frame.Cleanup!=null) EffectFunctionDelay(frame.Cleanup) : EffectStep
+      else EffectAbortCleanup(frame.Suspension.Suspension.Captured,frame.Suspension.Suspension.Boundary) : EffectStep;
+    mutable environment=frame.Parent;
+    while(environment!=null && !System.Object.ReferenceEquals(environment,boundary))
+    {
+      when(environment.Handler!=null) cleanup=EffectHandle(cleanup,environment.Handler);
+      environment=environment.Parent;
+    }
+    mutable remaining=frame.Parent;
+    // Remaining finalizers must run even if this cleanup throws or aborts.
+    EffectFinally(cleanup,()=>EffectAbortCleanup(remaining,boundary))
+  }
+}
+
+internal sealed class ResumedEffect : EffectStep
+{
+  public Continuation : EffectContinuation;
+  public Value : object;
+  public Captured : EffectStackFrame;
+  public Boundary : EffectStackFrame;
+  public Suspension : EffectSuspension;
+  public this(continuation : EffectContinuation, value : object, captured : EffectStackFrame, boundary : EffectStackFrame,
+              suspension : EffectSuspension=null)
+  {
+    Continuation = continuation;
+    Value = value;
+    Captured = captured;
+    Boundary = boundary;
+    Suspension=suspension;
+  }
+}
+
+public sealed class EffectHandle : EffectStep
+{
+  public Computation : EffectStep;
+  public Handler : EffectHandler;
+  public this(computation : EffectStep, handler : EffectHandler)
+  {
+    when (computation == null) throw System.ArgumentNullException("computation");
+    when (handler == null) throw System.ArgumentNullException("handler");
+    Computation = computation;
+    Handler = handler;
+  }
+}
+
+public abstract class EffectExceptionHandler
+{
+  public abstract Handle(error : System.Exception) : EffectStep;
+}
+
+public sealed class EffectTry : EffectStep
+{
+  public Computation : EffectStep;
+  public Handler : EffectExceptionHandler;
+  public this(computation : EffectStep, handler : EffectExceptionHandler)
+  {
+    when(computation==null) throw System.ArgumentNullException("computation");
+    when(handler==null) throw System.ArgumentNullException("handler");
+    Computation=computation; Handler=handler;
+  }
+}
+
+public sealed class EffectRaise : EffectStep
+{
+  public Error : System.Exception;
+  public this(error : System.Exception)
+  { when(error==null) throw System.ArgumentNullException("error"); Error=error; }
+}
+
+public sealed class EffectRethrow : EffectStep
+{
+  public Dispatch : System.Runtime.ExceptionServices.ExceptionDispatchInfo;
+  public this(error : System.Exception)
+  {when(error==null) throw System.ArgumentNullException("error");Dispatch=System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);}
+}
+
+internal sealed class CatchEffect : EffectDelay
+{
+  handler : EffectExceptionHandler;
+  error : System.Exception;
+  public this(handler : EffectExceptionHandler, error : System.Exception)
+  { this.handler=handler; this.error=error; }
+  public override Next() : EffectStep { handler.Handle(error) }
+}
+
+internal sealed class EffectStackFrame
+{
+  public Continuation : EffectContinuation;
+  public Handler : EffectHandler;
+  public Parent : EffectStackFrame;
+  public Catcher : EffectExceptionHandler;
+  public Cleanup : void -> EffectStep;
+  public Scope : EffectControlScope;
+  public Suspension : EffectSuspensionActivation;
+  public this(continuation : EffectContinuation, handler : EffectHandler, parent : EffectStackFrame,
+              catcher : EffectExceptionHandler = null, cleanup : void -> EffectStep=null,
+              scope : EffectControlScope=null, suspension : EffectSuspensionActivation=null)
+  {
+    Continuation = continuation;
+    Handler = handler;
+    Parent = parent;
+    Catcher=catcher;
+    Cleanup=cleanup;Scope=scope;Suspension=suspension;
+  }
+}
+
+public sealed class EffectRequest : EffectStep
+{
+  public Effect : System.Type;
+  public Operation : string;
+  public Arguments : array[object];
+  public Continuation : EffectContinuation;
+
+  public this(effect : System.Type, operation : string, arguments : array[object], continuation : EffectContinuation)
+  {
+    when (effect == null) throw System.ArgumentNullException("effect");
+    when (System.String.IsNullOrEmpty(operation)) throw System.ArgumentException("An effect operation is required.", "operation");
+    when (arguments == null) throw System.ArgumentNullException("arguments");
+    when (continuation == null) throw System.ArgumentNullException("continuation");
+    Effect = effect;
+    Operation = operation;
+    Arguments = arguments;
+    Continuation = continuation;
+  }
+}
+
+public abstract class EffectHandler
+{
+  public abstract Handles(effect : System.Type, operation : string) : bool;
+  // The resumption includes this handler (deep handling). The clause itself
+  // runs under enclosing handlers, not recursively under its own handler.
+  public abstract Handle(request : EffectRequest, resume : EffectContinuation) : EffectStep;
+}
+
+public sealed class EffectHandlerFrame
+{
+  public Handler : EffectHandler;
+  public Parent : EffectHandlerFrame;
+  public this(handler : EffectHandler, parent : EffectHandlerFrame)
+  {
+    when (handler == null) throw System.ArgumentNullException("handler");
+    Handler = handler;
+    Parent = parent;
+  }
+}
+
+// A continuation may be invoked repeatedly by a handler. This wrapper restores
+// its dynamic handler environment without copying any opaque CLR stack frames.
+internal sealed class HandledContinuation : EffectContinuation
+{
+  continuation : EffectContinuation;
+  captured : EffectStackFrame;
+  boundary : EffectStackFrame;
+  suspension : EffectSuspension;
+  public this(continuation : EffectContinuation, captured : EffectStackFrame, boundary : EffectStackFrame,
+              suspension : EffectSuspension=null)
+  {
+    this.continuation = continuation;
+    this.captured = captured;
+    this.boundary = boundary;
+    this.suspension=suspension;
+  }
+  public override Resume(value : object) : EffectStep
+  {
+    ResumedEffect(continuation, value, captured, boundary,suspension)
+  }
+}
+
+public module EffectRunner
+{
+  public Run(step : EffectStep, handlers : EffectHandlerFrame) : object
+  {
+    mutable current : EffectStep = step;
+    mutable stack : EffectStackFrame = null;
+    def initial : System.Collections.Generic.Stack[EffectHandler] = System.Collections.Generic.Stack();
+    mutable context : EffectHandlerFrame = handlers;
+    while (context != null) { initial.Push(context.Handler); context = context.Parent; }
+    while (initial.Count > 0) stack = EffectStackFrame(null, initial.Pop(), stack);
+    mutable escaping : System.Runtime.ExceptionServices.ExceptionDispatchInfo=null;
+    while (escaping==null)
+    {
+      try
+      {
+        match (current)
+        {
+        | delayed is EffectDelay => current=delayed.Next();
+        | result is EffectResult =>
+          if (stack == null) return result.Value;
+          else
+          {
+            mutable frame = stack;
+            stack = frame.Parent;
+            if(frame.Cleanup!=null)
+              current=EffectBind(EffectFunctionDelay(frame.Cleanup),EffectAfterCleanup(result));
+            else if(frame.Suspension!=null && !frame.Suspension.Entered)
+              current=EffectBind(EffectAbortCleanup(frame.Suspension.Suspension.Captured,
+                frame.Suspension.Suspension.Boundary),EffectAfterCleanup(result));
+            else current = if (frame.Continuation == null) result else frame.Continuation.Resume(result.Value);
+          }
+        | bound is EffectBind =>
+          stack = EffectStackFrame(bound.Continuation, null, stack);
+          current = bound.Computation;
+        | handled is EffectHandle =>
+          stack = EffectStackFrame(null, handled.Handler, stack);
+          current = handled.Computation;
+        | guarded is EffectTry =>
+          stack=EffectStackFrame(null,null,stack,guarded.Handler);
+          current=guarded.Computation;
+        | guarded is EffectFinally =>
+          stack=EffectStackFrame(null,null,stack,cleanup=guarded.Cleanup);
+          current=guarded.Computation;
+        | scoped is EffectScope =>
+          stack=EffectStackFrame(null,null,stack,scope=scoped.Scope);
+          current=scoped.Computation;
+        | exit is EffectExit =>
+          mutable frame=stack;
+          while(frame!=null && !System.Object.ReferenceEquals(frame.Scope,exit.Scope) && frame.Cleanup==null
+            && !(frame.Suspension!=null && !frame.Suspension.Entered)) frame=frame.Parent;
+          when(frame==null) throw System.InvalidOperationException("The resumable jump target is no longer active.");
+          if(System.Object.ReferenceEquals(frame.Scope,exit.Scope))
+          {stack=frame;current=EffectFunctionDelay(exit.Next);}
+          else
+          {
+            stack=frame.Parent;
+            def cleanup=if(frame.Cleanup!=null) EffectFunctionDelay(frame.Cleanup) : EffectStep
+              else EffectAbortCleanup(frame.Suspension.Suspension.Captured,frame.Suspension.Suspension.Boundary) : EffectStep;
+            current=EffectBind(cleanup,EffectAfterCleanup(exit));
+          }
+        | unwind is EffectUnwind =>
+          mutable frame=stack;
+          while(frame!=null && frame.Cleanup==null && frame.Catcher==null
+            && !(frame.Suspension!=null && !frame.Suspension.Entered)) frame=frame.Parent;
+          if(frame==null) {stack=null;escaping=unwind.Dispatch;}
+          else
+          {
+            stack=frame.Parent;
+            if(frame.Cleanup!=null)
+              current=EffectBind(EffectFunctionDelay(frame.Cleanup),EffectAfterCleanup(unwind));
+            else if(frame.Suspension!=null && !frame.Suspension.Entered)
+            {
+              def cleanup=EffectAbortCleanup(frame.Suspension.Suspension.Captured,frame.Suspension.Suspension.Boundary);
+              current=EffectFinally(unwind,cleanup.Next);
+            }
+            else current=CatchEffect(frame.Catcher,unwind.Dispatch.SourceException);
+          }
+        | raised is EffectRaise => throw raised.Error;
+        | rethrown is EffectRethrow => rethrown.Dispatch.Throw();
+        | resumed is ResumedEffect =>
+          when(resumed.Suspension!=null)
+          {
+            mutable active=stack;
+            while(active!=null && (active.Suspension==null
+              || !System.Object.ReferenceEquals(active.Suspension.Suspension,resumed.Suspension))) active=active.Parent;
+            when(active!=null) active.Suspension.Enter();
+          }
+          def saved : System.Collections.Generic.Stack[EffectStackFrame] = System.Collections.Generic.Stack();
+          mutable frame : EffectStackFrame = resumed.Captured;
+          while (!System.Object.ReferenceEquals(frame, resumed.Boundary))
+          {
+            saved.Push(frame);
+            frame = frame.Parent;
+          }
+          while (saved.Count > 0)
+          {
+            def old = saved.Pop();
+            stack = EffectStackFrame(old.Continuation, old.Handler, stack,old.Catcher,old.Cleanup,old.Scope,
+              if(old.Suspension==null) null else old.Suspension.Fork());
+          }
+          current = resumed.Continuation.Resume(resumed.Value);
+        | request is EffectRequest =>
+          mutable selected : EffectStackFrame = stack;
+          while (selected != null && (selected.Handler == null || !selected.Handler.Handles(request.Effect, request.Operation)))
+            selected = selected.Parent;
+          when (selected == null)
+            throw System.InvalidOperationException("Unhandled effect: " + request.Effect.FullName + "." + request.Operation);
+          def suspension=EffectSuspension(stack,selected.Parent);
+          def resume = HandledContinuation(request.Continuation, stack, selected.Parent,suspension);
+          stack = EffectStackFrame(null,null,selected.Parent,suspension=EffectSuspensionActivation(suspension));
+          current = selected.Handler.Handle(request, resume);
+        | _ => throw System.InvalidOperationException("An effect computation returned an invalid step.");
+        }
+      }
+      catch
+      {
+        | error is System.Exception =>
+          current=EffectUnwind(error);
+      }
+    }
+    escaping.Throw();
+    null
+  }
+}

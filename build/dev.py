@@ -112,6 +112,13 @@ if 'cli' in parts:
           cli_refs, ['-no-stdlib', '-r:' + str(base / 'Nemerle.dll'), '-source-root:' + str(repo / 'ncc'), '-launcher-'])
     tune_compiler_runtime(T)
 py, b = sys.executable, repo / 'build'
+if 'runtime' in parts:
+    # The two runtime builds have the same CLR identity. Keeping the old
+    # portable DLL would let target libraries refer to metadata it lacks.
+    (T / 'netstandard2.0/Nemerle.dll').unlink(missing_ok=True)
+    text = step('runtime-netstandard', [py, b / 'build-netstandard-runtime.py', '--toolchain', T, '--offline'])
+    if text.startswith('SKIP:'):
+        print(text.strip(), flush=True)
 if 'nitra' in parts:
     text = step('nitra', [py, b / 'build-nitra-core.py', '--snapshot', 'Nitra', '--bootstrap', T,
                           '--native-bootstrap', repo / 'boot/coreclr', '--references', refs])

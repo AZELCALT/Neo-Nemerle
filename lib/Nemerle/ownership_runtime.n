@@ -1,0 +1,405 @@
+using synchronization_runtime;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+// Compiler-generated function objects implement this marker. A delegate's
+// arbitrary IDisposable target is not, by itself, an owned closure.
+public interface IOwnedClosure : System.IDisposable {}
+
+public abstract class OwnershipCaptureBase : System.IDisposable
+{
+  public abstract Activate() : void;
+  public abstract EnsureLive() : void;
+  public abstract Dispose() : void;
+}
+
+// Each closure allocation receives fresh capture cells. The source variable's
+// CLR storage is never reused for the closure's independent owned binding.
+public sealed class OwnershipCapture[T] : OwnershipCaptureBase
+{
+  public mutable Value : T;
+  public mutable Live : bool;
+  public Remainder : OwnershipRemainder=OwnershipRemainder.Create();
+  private this(value : T) {Value=value;}
+  public static Create(value : T) : OwnershipCapture[T] {OwnershipCapture(value)}
+  public override Activate() : void {Live=true;}
+  public override EnsureLive() : void
+  {
+    unless(Live) throw System.InvalidOperationException("The closure's captured value was moved or disposed.");
+    Remainder.EnsureWhole();
+  }
+  public override Dispose() : void
+  {
+    when(Live)
+    {
+      Live=false;
+      // Detach before user cleanup, including the managed reference itself.
+      mutable previous=Value;
+      Value=default(T);
+      Remainder.Drop(previous);
+    }
+  }
+}
+
+public sealed class OwnershipClosureState : System.IDisposable
+{
+  gate : object=object();
+  captures : SCG.List[OwnershipCaptureBase]=SCG.List();
+  mutable active : bool;
+  mutable busy : bool;
+  mutable disposed : bool;
+  public static Create() : OwnershipClosureState {OwnershipClosureState()}
+
+  public Add(capture : OwnershipCaptureBase) : void
+  {
+    when(capture==null) throw System.ArgumentNullException("capture");
+    lock(gate)
+    {
+      when(active || disposed) throw System.InvalidOperationException("Closure capture registration has ended.");
+      captures.Add(capture);
+    }
+  }
+
+  public Activate() : void
+  {
+    lock(gate)
+    {
+      when(active || disposed) throw System.InvalidOperationException("The closure was already activated or disposed.");
+      foreach(capture in captures) capture.Activate();
+      active=true;
+    }
+  }
+
+  public Enter() : System.IDisposable
+  {
+    // Allocate the lease before changing state: allocation failure must not
+    // leave a closure permanently busy.
+    def lease=OwnershipClosureLease(this);
+    lock(gate)
+    {
+      unless(active && !disposed) throw System.ObjectDisposedException("owned closure");
+      when(busy) throw System.InvalidOperationException("An affine closure cannot be invoked concurrently or reentrantly.");
+      foreach(capture in captures) capture.EnsureLive();
+      busy=true;
+    }
+    lease
+  }
+
+  internal Exit() : void {lock(gate) busy=false;}
+
+  public Dispose() : void
+  {
+    lock(gate)
+    {
+      when(disposed) return;
+      when(busy) throw System.InvalidOperationException("An affine closure cannot be disposed during its invocation.");
+      disposed=true;
+      unless(active) return;
+      active=false;
+    }
+    mutable failures : SCG.List[System.Exception]=null;
+    mutable index=captures.Count-1;
+    while(index>=0)
+    {
+      try {captures[index].Dispose();}
+      catch
+      {
+        | error is System.Exception =>
+          when(failures==null) failures=SCG.List();
+          failures.Add(error);
+      }
+      index--;
+    }
+    when(failures!=null)
+      if(failures.Count==1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+      else throw System.AggregateException(failures);
+  }
+}
+
+internal sealed class OwnershipClosureLease : System.IDisposable
+{
+  mutable owner : OwnershipClosureState;
+  public this(owner : OwnershipClosureState) {this.owner=owner;}
+  public Dispose() : void
+  {
+    def previous=System.Threading.Interlocked.Exchange(ref owner,null);
+    when(previous!=null) previous.Exit();
+  }
+}
+
+// Per-binding state, rather than per-object state: tuples and structs can be
+// moved without giving their boxed copies a new ownership identity.
+public sealed class OwnershipRemainder
+{
+  moved : SCG.HashSet[string]=SCG.HashSet();
+  public static Create() : OwnershipRemainder { OwnershipRemainder() }
+
+  public EnsureWhole() : void
+  {when(moved.Count!=0) throw System.InvalidOperationException("The closure's captured value was partially moved.");}
+
+  public Move(path : string) : void
+  {
+    when(System.String.IsNullOrEmpty(path)) throw System.ArgumentException("A partial move needs a storage path.","path");
+    foreach(previous in moved)
+      when(Covers(previous,path) || Covers(path,previous))
+        throw System.InvalidOperationException("The storage path was already moved.");
+    _=moved.Add(path);
+  }
+
+  public Restore(path : string) : void
+  {
+    def remove : SCG.List[string]=SCG.List();
+    foreach(previous in moved) when(Covers(path,previous)) remove.Add(previous);
+    foreach(previous in remove) _=moved.Remove(previous);
+  }
+
+  static Covers(parent : string, child : string) : bool
+  { parent==child || child.StartsWith(parent+"/",System.StringComparison.Ordinal) }
+
+  public Drop[T](value : T) : void
+  {
+    // Detach first. A throwing Dispose cannot leave a second cleanup armed.
+    def excluded : SCG.HashSet[string]=SCG.HashSet(moved);
+    moved.Clear();
+    OwnershipAggregate.Drop(value : object,"",excluded,SCG.List());
+  }
+
+  // The replacement is already installed. Restore its liveness before calling
+  // user cleanup, so a throwing old Dispose cannot also lose the new resource.
+  public DropPath[T](value : T, path : string) : void
+  {
+    def excluded : SCG.HashSet[string]=SCG.HashSet(moved);
+    Restore(path);
+    OwnershipAggregate.Drop(value : object,path,excluded,SCG.List());
+  }
+}
+
+internal module OwnershipAggregate
+{
+  FieldOwner(field : System.Reflection.FieldInfo) : string
+  {
+    mutable owner=field.DeclaringType :> System.Type;
+    when(owner.IsGenericType) owner=owner.GetGenericTypeDefinition();
+    def name=(owner.FullName ?? owner.Name).Replace('+','.');
+    def result=System.Text.StringBuilder();
+    mutable arity=false;
+    foreach(character in name)
+    {
+      if(character=='`') arity=true;
+      else if(arity && System.Char.IsDigit(character)) ()
+      else {arity=false;_=result.Append(character);}
+    }
+    result.ToString()
+  }
+
+  Owned(field : System.Reflection.FieldInfo) : bool
+  {
+    foreach(attribute in field.GetCustomAttributesData())
+      when(attribute.AttributeType==typeof(Nemerle.Internal.OwnershipFieldAttribute)
+        && attribute.ConstructorArguments.Count==1)
+        match(attribute.ConstructorArguments[0].Value)
+        {
+          | rule is System.Type =>
+            foreach(policy in rule.GetCustomAttributesData())
+              when(policy.AttributeType==typeof(Nemerle.Internal.OwnershipRuleAttribute)
+                && policy.ConstructorArguments.Count==1
+                && System.Object.Equals(policy.ConstructorArguments[0].Value,"owned")) return true;
+          | _ => ();
+        }
+    false
+  }
+
+  public Drop(value : object, path : string, excluded : SCG.HashSet[string], seen : SCG.List[object]) : void
+  {
+    when(value==null || excluded.Contains(path)) return;
+    def type=value.GetType();
+    when(type.IsPrimitive || type.IsEnum || type==typeof(string)) return;
+    foreach(previous in seen) when(System.Object.ReferenceEquals(previous,value)) return;
+    seen.Add(value);
+    match(value)
+    { | resource is System.IDisposable => resource.Dispose(); return; | _ => (); }
+    match(value)
+    {
+      | callback is System.Delegate =>
+        foreach(part in callback.GetInvocationList())
+          match(part.Target)
+          { | closure is IOwnedClosure => Drop(closure,path,excluded,seen); | _ => (); }
+        return;
+      | _ => ();
+    }
+    def tupleDefinition=typeof(Nemerle.Builtins.Tuple[object,object]).GetGenericTypeDefinition();
+    def tuple=type.Assembly==tupleDefinition.Assembly && type.Namespace==tupleDefinition.Namespace
+      && type.DeclaringType==tupleDefinition.DeclaringType && type.Name.StartsWith("Tuple`",System.StringComparison.Ordinal);
+    def children : SCG.List[object*string]=SCG.List();
+    mutable parent=type;
+    while(parent!=null && parent!=typeof(object) && parent!=typeof(System.ValueType))
+    {
+      foreach(field in parent.GetFields(System.Reflection.BindingFlags.Instance
+        | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+        | System.Reflection.BindingFlags.DeclaredOnly))
+        when(tuple && field.Name.StartsWith("Field",System.StringComparison.Ordinal) || Owned(field))
+        {
+          def segment=if(tuple) "#"+field.Name.Substring(5)
+            else FieldOwner(field)+"::"+field.Name;
+          def child=if(path.Length==0) segment else path+"/"+segment;
+          children.Add((field.GetValue(value),child));
+        }
+      parent=parent.BaseType;
+    }
+    DropChildren(children,0,excluded,seen);
+  }
+
+  DropChildren(children : SCG.List[object*string], index : int,
+               excluded : SCG.HashSet[string], seen : SCG.List[object]) : void
+  {
+    when(index>=children.Count) return;
+    mutable child=children[index];
+    try { Drop(child[0],child[1],excluded,seen); }
+    finally { DropChildren(children,index+1,excluded,seen); }
+  }
+}
+
+// Called only by compiler-generated scope cleanup. Primitive instantiations do
+// not box; resources are dispatched through their normal CLR IDisposable slot.
+public Drop[T](value : T) : void
+{
+  unless (typeof(T).IsPrimitive || typeof(T).IsEnum)
+    match (value : object)
+    {
+      | resource is System.IDisposable => resource.Dispose();
+      | _ => OwnershipAggregate.Drop(value : object,"",SCG.HashSet(),SCG.List());
+    }
+}
+
+// A call can fail before its first instruction (for example, in a CLR type
+// initializer). Keep the caller's cleanup active until the callee acknowledges
+// entry. One frame covers all consuming parameters, and nested calls have
+// independent frames. The compiler will emit these only around checked calls.
+internal module OwnershipDispatch
+{
+  public Identity(method : System.Reflection.MethodBase, receiver : object, virtualDispatch : bool) : string
+  {
+    when(method==null) throw System.ArgumentNullException("method");
+    def target=SynchronizationCall.Prepare(method,receiver,virtualDispatch);
+    foreach(attribute in target.GetCustomAttributesData())
+      when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipMethodAttribute"
+           && attribute.ConstructorArguments.Count==1)
+        match(attribute.ConstructorArguments[0].Value)
+        {
+          | identity is string when !System.String.IsNullOrEmpty(identity) => return identity;
+          | _ => ();
+        }
+    throw System.InvalidOperationException("The dispatched method has no checked ownership transfer identity.")
+  }
+}
+
+public sealed class OwnershipTransfer : System.IDisposable
+{
+  [System.ThreadStatic] static mutable current : OwnershipTransfer;
+  parent : OwnershipTransfer;
+  methodId : string;
+  mutable accepted : bool;
+  mutable closed : bool;
+
+  private this(methodId : string, parent : OwnershipTransfer)
+  { this.methodId=methodId; this.parent=parent; }
+
+  public Accepted : bool { get { accepted } }
+
+  public static Begin(methodId : string) : OwnershipTransfer
+  {
+    when(System.String.IsNullOrEmpty(methodId)) throw System.ArgumentException("An ownership transfer needs a method identity.","methodId");
+    def transfer=OwnershipTransfer(methodId,current);
+    current=transfer;
+    transfer
+  }
+
+  public static Begin(method : System.Reflection.MethodBase, receiver : object, virtualDispatch : bool) : OwnershipTransfer
+  { Begin(OwnershipDispatch.Identity(method,receiver,virtualDispatch)) }
+
+  public static Accept(methodId : string) : void
+  {
+    mutable transfer=current;
+    when(transfer==null || transfer.accepted || transfer.methodId!=methodId)
+      throw System.InvalidOperationException("The method was entered without a matching checked ownership transfer.");
+    transfer.accepted=true;
+  }
+
+  public Dispose() : void
+  {
+    unless(closed)
+    {
+      unless(System.Object.ReferenceEquals(current,this))
+        throw System.InvalidOperationException("Ownership transfers must close in order on their original thread.");
+      current=parent;
+      closed=true;
+    }
+  }
+}
+
+// A returned resource remains protected while the callee unwinds its scopes.
+// The caller claims it only after the call has returned successfully.
+public sealed class OwnershipResultTransfer : System.IDisposable
+{
+  [System.ThreadStatic] static mutable current : OwnershipResultTransfer;
+  parent : OwnershipResultTransfer;
+  methodId : string;
+  mutable release : void -> void;
+  mutable published : bool;
+  mutable closed : bool;
+
+  private this(methodId : string, parent : OwnershipResultTransfer)
+  { this.methodId=methodId; this.parent=parent; }
+
+  public static Begin(methodId : string) : OwnershipResultTransfer
+  {
+    when(System.String.IsNullOrEmpty(methodId))
+      throw System.ArgumentException("An owned result needs a method identity.", "methodId");
+    def frame=OwnershipResultTransfer(methodId,current);
+    current=frame;
+    frame
+  }
+
+  public static Begin(method : System.Reflection.MethodBase, receiver : object, virtualDispatch : bool) : OwnershipResultTransfer
+  { Begin(OwnershipDispatch.Identity(method,receiver,virtualDispatch)) }
+
+  public static Publish[T](methodId : string, value : T) : T
+  {
+    mutable frame=current;
+    when(frame==null || frame.closed || frame.methodId!=methodId)
+    {
+      Drop(value);
+      throw System.InvalidOperationException("The owned result has no matching checked caller.");
+    }
+    mutable cleanup : void -> void=null;
+    try { cleanup=()=>Drop(value); }
+    catch { | _ => Drop(value); throw; }
+    mutable previous=frame.release;
+    frame.release=cleanup;
+    frame.published=true;
+    when(previous!=null) previous();
+    value
+  }
+
+  public Claim() : void
+  {
+    when(closed || !System.Object.ReferenceEquals(current,this) || !published)
+      throw System.InvalidOperationException("The call did not publish an owned result.");
+    release=null;
+    published=false;
+  }
+
+  public Dispose() : void
+  {
+    unless(closed)
+    {
+      unless(System.Object.ReferenceEquals(current,this))
+        throw System.InvalidOperationException("Owned results must close in order on their original thread.");
+      current=parent;
+      closed=true;
+      mutable cleanup=release;
+      release=null;
+      when(cleanup!=null) cleanup();
+    }
+  }
+}

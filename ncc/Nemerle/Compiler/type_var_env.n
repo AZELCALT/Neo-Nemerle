@@ -94,16 +94,15 @@ public class TypeVarEnv
     name        : Name,
     idl         : list[string],
     args        : list[TypeVar],
-    loc         : Location
+    loc         : Location,
+    allow_constructor : bool = false
   ) : TypeVar
   {
     match (tyvars.Find (name)) 
     {
       | Some (tv) when idl is [_] =>
-        when (!args.IsEmpty)
-          ReportLocatedError(loc, Manager.Solver.CurrentMessenger, $"type variable `$(name.Id)' supplied with arguments");
-
-        FixedType.StaticTypeVarRef (tv)
+        if(args.IsEmpty) FixedType.StaticTypeVarRef(tv)
+        else Nemerle.Compiler.higher_kinds.HigherKinds.Apply(Manager,tv,args,loc)
         
       | _ =>
         def env = name.GetEnv (env);
@@ -121,7 +120,8 @@ public class TypeVarEnv
           foreach (ti is Nemerle.Compiler.type_info.TypeInfo in symbols)
           {
             if (currentType == null || ti.CanAccess(currentType))
-              if (args.Length == ti.SourceTyparmsCount)
+              if (args.Length == ti.SourceTyparmsCount ||
+                  (allow_constructor && ti.DeclaringType == null && args.Length < ti.SourceTyparmsCount))
               {
                 when (ti.FullName == name.Id)
                   exact_hit = ti;
@@ -248,8 +248,24 @@ public class TypeVarEnv
           | (n, _) when n > 0 with ti = nodeTypeInfos[0] =>
             if (ti.Equals (InternalType.Void_tc))
               InternalType.Void
+            else if(allow_constructor && ti.DeclaringType == null && args.Length < ti.SourceTyparmsCount)
+            {
+              mutable applied=Nemerle.Compiler.higher_kinds.HigherKinds.Witness(Manager,ti);
+              foreach(argument in args)
+                match(Manager.CoreEnv.LookupType(["Nemerle","generic_access_runtime","Application"]))
+                {
+                  | Some(carrier) => applied=Nemerle.Compiler.higher_kinds.HigherKinds.Applied(carrier,applied,argument);
+                  | _ => Message.Error(loc,"the runtime does not provide higher-kind constructor applications");
+                }
+              applied
+            }
             else if (ti.TyparmsCount == args.Length)
+            {
+              NList.Iter2(ti.Typarms,args,(parameter,argument)=>
+                _=Manager.Solver.Kinds.Require(parameter.ParameterKind,
+                  Nemerle.Compiler.higher_kinds.HigherKinds.Kind(Manager,argument),loc));
               FixedType.Class (ti, args)
+            }
             else
             {
               def find_nesting (nesting : Nemerle.Compiler.type_info.TypeInfo)
@@ -377,6 +393,7 @@ public class TypeVarEnv
                allow_tyvars : bool,
                check_parms : bool) : TypeVar
   {
+    mutable constructorDepth=0;
     def f (t) 
     {
       t.ResetTypedObject(); //t.TypedObject = null;
@@ -391,6 +408,11 @@ public class TypeVarEnv
         t.SetTypedObject(res);
 
       res
+    }
+    and constructorArgument(t)
+    {
+      constructorDepth++;
+      try {f(t)} finally {constructorDepth--;}
     }
     and f2 (t, allow_ref)
     {
@@ -412,6 +434,9 @@ public class TypeVarEnv
         | <[ array .[$(rank : int)][$t] ]>
         | <[ array [$(rank : int), $t]  ]> =>
           FixedType.Array (f (t), rank : int)
+
+        | PExpr.Call(PExpr.Ref(marker),[signature,PExpr.Literal(Literal.String(text))]) when marker.Id=="_N_effect_type" =>
+          Nemerle.Compiler.effect_types.EffectTypes.Annotate(f(signature),text,t.Location,currentType,env)
 
         | <[ $x -> $y ]> =>
           def from = f(x);
@@ -496,7 +521,7 @@ public class TypeVarEnv
           | <[ $(PExpr.Ref(name) as t) ]> with args = []
           | <[ $(PExpr.Ref(name) as t) [ .. $args ] ]>
           | <[ $(PExpr.Ref(name) as t) . [ .. $args ] ]> =>
-            def type = bind_simple_named_type (env, currentType, name, [name.Id], args.Map (f), name.Location);
+            def type = bind_simple_named_type (env, currentType, name, [name.Id], args.Map (constructorArgument), name.Location,constructorDepth>0);
             SetTypedObjects(t, type);
             type
             
@@ -522,7 +547,7 @@ public class TypeVarEnv
             match (Util.QidOfExpr (t))
             {
               | Some ((idl, name)) =>
-                def type = bind_simple_named_type(env, currentType, name, idl, args.Map(f), t.Location);
+                def type = bind_simple_named_type(env, currentType, name, idl, args.Map(constructorArgument), t.Location,constructorDepth>0);
                 SetTypedObjects(t, type);
                 type
 
@@ -581,7 +606,13 @@ public class TypeVarEnv
       res2
     }
 
-    Nemerle.Compiler.UtilMacros.locate(t.Location, f(t))
+    Nemerle.Compiler.UtilMacros.locate(t.Location,
+    {
+      def result=f(t);
+      _=Manager.Solver.Kinds.Require(Nemerle.Compiler.higher_kinds.HigherKinds.Kind(Manager,result),
+        Nemerle.Compiler.kind_inference.TypeKind.Value(),t.Location);
+      result
+    })
   }
   
   static SetTypedObjects(typeExpr : PExpr, node : NamespaceTree.Node) : void
@@ -679,6 +710,16 @@ public class TypeVarEnv
             | <[ @enum ]>   when c.IsSpecial with (cty = <[ System.Enum ]>, isEnum = false)
             | cty with isEnum = false =>
               def ty = tenv.BindFixedType(env, currentType, cty, check_parms = false);
+              def policy=Nemerle.Compiler.ownership.Ownership.RuleMode(ty);
+              if(policy!=null)
+              {
+                if(policy!="immutable") Message.Error("only an immutable rule can constrain a generic type parameter")
+                else if(tv.RequiresImmutable) Message.Error("an immutable generic constraint is already declared for " + tv.Name)
+                else tv.RequiresImmutable=true;
+                env.Manager.Incremental?.OnUserMacro();
+              }
+              else
+              {
               def isBadConstraint = 
                 match (ty)
                 {
@@ -696,6 +737,7 @@ public class TypeVarEnv
                 Message.Error($"`$(c.ty)' is not a valid constraint. A type used as a constraint must be an interface, a non-sealed class or a type parameter");
               else
                 subtype = ty :: subtype;
+              }
           }
           constraints [tv.id] = (special, subtype);
 

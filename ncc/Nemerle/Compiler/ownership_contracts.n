@@ -1,0 +1,572 @@
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.incremental;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+internal sealed class BorrowedResultBinding
+{
+  public Index : int;
+  public Checked : bool;
+  public this(index : int, checkedContract : bool) { Index=index; Checked=checkedContract; }
+}
+
+internal sealed class OwnedResultPlan
+{
+  public mutable Leaves : list[TExpr]=[];
+  public mutable Slots : list[LocalValue]=[];
+}
+
+internal sealed class OwnershipContracts
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,OwnershipContracts]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  manager : ManagerClass;
+  marker : option[TypeInfo];
+  resultMarker : option[TypeInfo];
+  borrowedMarker : option[TypeInfo];
+  maskMarker : option[TypeInfo];
+  masks : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
+  borrowedResults : SCG.Dictionary[IMethod,BorrowedResultBinding]=SCG.Dictionary();
+  ownedResults : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
+  contracts : SCG.Dictionary[IMethod,list[OwnershipBinding]]=SCG.Dictionary();
+  validated : SCG.HashSet[IMethod]=SCG.HashSet();
+  identities : SCG.Dictionary[IMethod,string]=SCG.Dictionary();
+  private this(manager : ManagerClass)
+  {
+    this.manager=manager;
+    marker=manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipParameterAttribute"]);
+    resultMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","OwnedResultAttribute"]);
+    borrowedMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowedResultAttribute"]);
+    maskMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipMaskAttribute"]);
+  }
+  public Enabled : bool { get { marker.IsSome } }
+  public static For(manager : ManagerClass) : OwnershipContracts
+  { instances.GetValue(manager,value=>OwnershipContracts(value)) }
+
+  SourcePolicy(method : IMethod, parameter : TParameter) : OwnershipBinding
+  {
+    match(marker)
+    {
+      | Some(marker) =>
+        def owner=method.DeclaringType :> TypeBuilder;
+        def attributes=parameter.modifiers.FindAttributesWithArgs(marker,owner.GlobalEnv);
+        when(attributes.Length>1) Message.Error(parameter.Location,"a parameter has exactly one ownership policy");
+        foreach((attribute,arguments) in attributes)
+          match(arguments)
+          {
+            | [<[ typeof($policy) ]>] =>
+              def rule=owner.BindType(method.Header.TypeVarEnv,policy).Fix().TypeInfo;
+              mutable mode : string=null;
+              match(manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipRuleAttribute"]))
+              {
+                | Some(ruleMarker) =>
+                  foreach((_,values) in rule.GetModifiers().FindAttributesWithArgs(ruleMarker,owner.GlobalEnv))
+                    match(values) { | [PExpr.Literal(Literal.String(found))] => mode=found; | _ => (); }
+                | _ => ();
+              }
+              unless(["shared","exclusive","owned","immutable"].Contains(mode)) Message.Error(attribute.Location,"a parameter policy must name a standalone ownership rule");
+              when(mode=="immutable" && !Ownership.ImmutableType(parameter.Type))
+                Message.Error(attribute.Location,"an immutable parameter requires provably immutable data");
+              return OwnershipBinding(mode,rule.FullName,true,attribute.Location);
+            | _ => Message.Error(attribute.Location,"an ownership parameter requires typeof(policy)");
+          }
+      | _ => ();
+    }
+    null
+  }
+
+  ForeignPolicy(parameter : System.Reflection.ParameterInfo) : OwnershipBinding
+  {
+    foreach(attribute in parameter.GetCustomAttributesData())
+      when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipParameterAttribute"
+           && attribute.ConstructorArguments.Count==1)
+        match(attribute.ConstructorArguments[0].Value)
+        {
+          | rule is System.Type =>
+            mutable mode : string=null;
+            foreach(marker in rule.GetCustomAttributesData())
+              when((marker.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipRuleAttribute"
+                   && marker.ConstructorArguments.Count==1)
+                match(marker.ConstructorArguments[0].Value) { | value is string => mode=value; | _ => (); }
+            return OwnershipBinding(mode,rule.FullName,true,Location.Default);
+          | _ => ();
+        }
+    null
+  }
+
+  public Get(method : IMethod) : list[OwnershipBinding]
+  {
+    unless(Enabled) return [];
+    lock(contracts)
+    {
+      mutable found;
+      when(contracts.TryGetValue(method,out found)) return found;
+      match(method)
+      {
+        | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod =>
+          def underlying=Get(wrapped.OriginalMethod); contracts[method]=underlying; return underlying;
+        | _ is Nemerle.Compiler.builtin_method.BuiltinMethod => contracts[method]=[]; return [];
+        | _ => ();
+      }
+      mutable result=[];
+      if(method.DeclaringType is TypeBuilder)
+        foreach(parameter in method.GetParameters()) result ::= SourcePolicy(method,parameter);
+      else
+      {
+        def handle=method.GetMethodBase();
+        when(handle!=null)
+        {
+          foreach(parameter in handle.GetParameters()) result ::= ForeignPolicy(parameter);
+          when(result.Exists(policy=>policy!=null))
+          {
+            mutable checkedContract=false;
+            foreach(attribute in handle.GetCustomAttributesData())
+              when(attribute.AttributeType.FullName=="System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute"
+                   && attribute.ConstructorArguments.Count==1)
+                match(attribute.ConstructorArguments[0].Value)
+                { | value is string when value=="NemerleOwnership" => checkedContract=true; | _ => (); }
+            unless(checkedContract)
+              result=result.Map(policy=>if(policy==null) null else OwnershipBinding(null,policy.Rule,true,Location.Default));
+          }
+        }
+      }
+      result=result.Rev();
+      contracts[method]=result;
+      result
+    }
+  }
+
+  public HasSourceContract(method : IMethod) : bool
+  { Get(method).Exists(policy=>policy!=null) || ReturnsOwned(method) || BorrowedResult(method)!=null }
+
+  public Has(method : IMethod) : bool
+  { !IsOwnershipMask(method) && HasSourceContract(method) }
+
+  public ReturnsOwned(method : IMethod) : bool
+  {
+    when(method==null || resultMarker.IsNone) return false;
+    lock(ownedResults)
+    {
+      mutable found;
+      when(ownedResults.TryGetValue(method,out found)) return found;
+      def result=match(method)
+      {
+        | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod => ReturnsOwned(wrapped.OriginalMethod)
+        | _ is Nemerle.Compiler.builtin_method.BuiltinMethod => false
+        | source is MethodBuilder =>
+          source.GetModifiers().FindAttribute(resultMarker.Value,source.GlobalEnv).IsSome
+        | _ =>
+          def handle=method.GetMethodBase();
+          mutable marked=false;
+          mutable checkedContract=false;
+          when(handle!=null)
+            foreach(attribute in handle.GetCustomAttributesData())
+              match((attribute.AttributeType.FullName ?? "").Replace('+','.'))
+              {
+                | "Nemerle.Internal.OwnedResultAttribute" => marked=true;
+                | "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute"
+                    when attribute.ConstructorArguments.Count==1 =>
+                  when((attribute.ConstructorArguments[0].Value :> string)=="NemerleOwnership") checkedContract=true;
+                | _ => ();
+              }
+          marked && checkedContract
+      };
+      ownedResults[method]=result;
+      result
+    }
+  }
+
+  public IsOwnershipMask(method : IMethod) : bool
+  {
+    when(method==null || maskMarker.IsNone) return false;
+    lock(masks)
+    {
+      mutable cached;
+      when(masks.TryGetValue(method,out cached)) return cached;
+      mutable result=false;
+      match(method)
+      {
+        | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod => result=IsOwnershipMask(wrapped.OriginalMethod);
+        | _ is Nemerle.Compiler.builtin_method.BuiltinMethod => ();
+        | source is MethodBuilder => result=source.GetModifiers().FindAttribute(maskMarker.Value,source.GlobalEnv).IsSome;
+        | _ =>
+          def handle=method.GetMethodBase();
+          when(handle!=null)
+            foreach(attribute in handle.GetCustomAttributesData())
+              when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipMaskAttribute")
+                result=true;
+      }
+      masks[method]=result;
+      result
+    }
+  }
+
+  public CallPolicies(method : IMethod) : list[OwnershipBinding]
+  { if(IsOwnershipMask(method)) [] else Get(method) }
+
+  public CallReturnsOwned(method : IMethod) : bool
+  { !IsOwnershipMask(method) && ReturnsOwned(method) }
+
+  public CallBorrowedResult(method : IMethod) : BorrowedResultBinding
+  { if(IsOwnershipMask(method)) null else BorrowedResult(method) }
+
+  public BorrowedResult(method : IMethod) : BorrowedResultBinding
+  {
+    when(method==null || borrowedMarker.IsNone) return null;
+    lock(borrowedResults)
+    {
+      mutable cached;
+      when(borrowedResults.TryGetValue(method,out cached)) return cached;
+      mutable result : BorrowedResultBinding=null;
+      match(method)
+      {
+        | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod => result=BorrowedResult(wrapped.OriginalMethod);
+        | _ is Nemerle.Compiler.builtin_method.BuiltinMethod => ();
+        | source is MethodBuilder =>
+          foreach((attribute,arguments) in source.GetModifiers().FindAttributesWithArgs(borrowedMarker.Value,source.GlobalEnv))
+            match(arguments)
+            {
+              | [PExpr.Literal(Literal.Integer(index,negative,_))] =>
+                def valid= !negative && index <= (int.MaxValue :> ulong);
+                unless(valid) Message.Error(attribute.Location,"a borrowed result needs a valid source parameter index");
+                result=BorrowedResultBinding(if(valid) index :> int else -1,true);
+              | _ => Message.Error(attribute.Location,"a borrowed result needs its source parameter index");
+            }
+        | _ =>
+          def handle=method.GetMethodBase();
+          mutable parameterIndex : option[int]=None();
+          mutable checkedContract=false;
+          when(handle!=null)
+            foreach(attribute in handle.GetCustomAttributesData())
+              match((attribute.AttributeType.FullName ?? "").Replace('+','.'))
+              {
+                | "Nemerle.Internal.BorrowedResultAttribute" when attribute.ConstructorArguments.Count==1 =>
+                  match(attribute.ConstructorArguments[0].Value) { | index is int => parameterIndex=Some(index); | _ => (); }
+                | "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute" when attribute.ConstructorArguments.Count==1 =>
+                  match(attribute.ConstructorArguments[0].Value)
+                  { | name is string when name=="NemerleOwnership" => checkedContract=true; | _ => (); }
+                | _ => ();
+              }
+          match(parameterIndex)
+          { | Some(index) => result=BorrowedResultBinding(index,checkedContract); | _ => (); }
+      }
+      borrowedResults[method]=result;
+      result
+    }
+  }
+
+  public BorrowedSource(expression : TExpr) : TExpr
+  {
+    match(Ownership.WithoutThrowingConversion(expression))
+    {
+      | TExpr.Call(function,arguments,_) =>
+        def contract=CallBorrowedResult(CalledMethod(function));
+        if(contract!=null && contract.Checked && contract.Index>=0 && contract.Index<arguments.Length)
+          arguments.Nth(contract.Index).expr else null
+      | _ => null
+    }
+  }
+
+  public BorrowedMode(expression : TExpr) : string
+  {
+    match(Ownership.WithoutThrowingConversion(expression))
+    {
+      | TExpr.Call(function,_,_) =>
+        def method=CalledMethod(function);
+        def contract=CallBorrowedResult(method);
+        def parameters=if(method==null) [] else Get(method);
+        if(contract!=null && contract.Checked && contract.Index>=0 && contract.Index<parameters.Length)
+        {
+          def policy=parameters.Nth(contract.Index);
+          if(policy==null) null else policy.Mode
+        }
+        else null
+      | _ => null
+    }
+  }
+
+  public IsSnapshotCopy(method : IMethod) : bool
+  {
+    when(method==null || (method.Name!="CopyArray" && method.Name!="CopyObject")) return false;
+    match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime"]))
+    {
+      | Some(runtime) when !(runtime is TypeBuilder) => method.DeclaringType.Equals(runtime)
+      | _ => false
+    }
+  }
+
+  public IsOwnedResultCall(expression : TExpr) : bool
+  {
+    match(Ownership.WithoutThrowingConversion(expression))
+    {
+      | TExpr.Call(function,_,_) => CallReturnsOwned(CalledMethod(function))
+      | _ => false;
+    }
+  }
+
+  public CheckResult(body : TExpr, borrowed : bool = false) : OwnedResultPlan
+  {
+    def plan=OwnedResultPlan();
+    def fresh(expression : TExpr) : bool
+    {
+      match(Ownership.WithoutThrowingConversion(expression))
+      {
+        | TExpr.DefValIn(local,_,rest) when local.ExpandedBlockReturn =>
+          plan.Slots ::= local;
+          mutable valid=true;
+          ExprWalker().Walk(rest,info =>
+            match(info.Node)
+            {
+              | _ is PExpr => info.Skip();
+              | TExpr.Assign(target,value) when Ownership.IdentitySource(target)!=null
+                  && Ownership.IdentitySource(target).Id==local.Id =>
+                unless(fresh(value)) valid=false;
+              | _ => ();
+            });
+          valid
+        | TExpr.DefFunctionsIn when !borrowed && Ownership.FreshRoot(expression) =>
+          plan.Leaves ::= expression; true
+        | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => fresh(last)
+        | TExpr.If(_,yes,no,_,_) => fresh(yes) && fresh(no)
+        | TExpr.Match(_,cases) => cases.ForAll(branch=>fresh(branch.body))
+        | TExpr.TryFinally(protectedBody,_) => fresh(protectedBody)
+        | TExpr.Try(protectedBody,handlers) =>
+          fresh(protectedBody) && handlers.ForAll(fun (handler)
+          {
+            | Try_case.Catch(_,code) | Try_case.Filter(_,_,code) => fresh(code)
+            | Try_case.Fault => true
+          })
+        | TExpr.Throw | TExpr.Goto => true
+        | TExpr.Array | TExpr.Tuple | TExpr.LocalRef => plan.Leaves ::= expression; true
+        | TExpr.Call(function,_,_) =>
+          def method=CalledMethod(function);
+          if(method!=null && method.IsConstructor || CallReturnsOwned(method) || borrowed && CallBorrowedResult(method)!=null)
+          { plan.Leaves ::= expression; true }
+          else false
+        | _ => false
+      }
+    }
+    def valid=fresh(body);
+    unless(valid)
+      Message.Error(body.Location,if(borrowed) "a borrowed result must return its source parameter on every returning path"
+        else "an owned result must return a fresh allocation or an owned binding on every returning path");
+    plan
+  }
+
+  public Consumes(method : IMethod) : bool
+  { method!=null && !IsOwnershipMask(method) && Get(method).Exists(policy=>policy!=null && policy.Mode=="owned") }
+
+  public CanTransfer(method : IMethod) : bool
+  {
+    !method.IsConstructor && !(method.Attributes %&& NemerleModifiers.Extern)
+      && (method.IsStatic || !method.DeclaringType.IsValueType)
+  }
+
+  public NeedsDispatch(method : IMethod) : bool
+  {
+    !method.IsStatic && (method.IsAbstract || method.DeclaringType.IsInterface
+      || method.Attributes %&& (NemerleModifiers.Virtual | NemerleModifiers.Override))
+  }
+
+  public TransferId(method : IMethod) : string
+  {
+    match(method)
+    { | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod => return TransferId(wrapped.OriginalMethod); | _ => (); }
+    lock(identities)
+    {
+      mutable id : string=null;
+      when(identities.TryGetValue(method,out id)) return id;
+      if(method.DeclaringType is TypeBuilder)
+      {
+        def key=Incremental.Key(method);
+        when(key!=null) id=System.IO.Path.GetFileNameWithoutExtension(manager.Options.OutputFileName) + ":" + key;
+      }
+      else
+      {
+        def handle=method.GetMethodBase();
+        when(handle!=null)
+          foreach(attribute in handle.GetCustomAttributesData())
+            when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipMethodAttribute"
+                 && attribute.ConstructorArguments.Count==1)
+              match(attribute.ConstructorArguments[0].Value) { | found is string => id=found; | _ => (); }
+      }
+      identities[method]=id;
+      id
+    }
+  }
+
+  public CalledMethod(expression : TExpr) : IMethod
+  {
+    match(Ownership.Strip(expression))
+    {
+      | TExpr.StaticRef(_,method is IMethod,_) | TExpr.MethodRef(_,method,_,_) => method
+      | _ => null
+    }
+  }
+
+  public Prepare(method : MethodBuilder, header : TFunHeader) : list[LocalValue]
+  {
+    unless(Enabled) return [];
+    Validate(method);
+    when(Consumes(method) && (method.HasAsyncBody || header.yield_type!=null))
+      Message.Error(method.Location,"consuming parameters cannot be retained in an async or iterator body");
+    mutable parameters=[];
+    def policies=Get(method);
+    mutable index=0;
+    foreach(parameter in header.Parameters)
+    {
+      def policy=if(index<policies.Length) policies.Nth(index) else null;
+      when(policy!=null)
+      {
+        manager.Incremental?.OnUserMacro();
+        when(parameter.Declaration!=null)
+        {
+          parameter.Declaration.BindingOwnership=policy;
+          parameters ::= parameter.Declaration;
+        }
+      }
+      index++;
+    }
+    parameters.Rev()
+  }
+
+  Validate(method : IMethod) : void
+  {
+    lock(validated) unless(validated.Add(method)) return;
+    def policies=Get(method);
+    when(policies.Exists(policy=>policy!=null) && (method.DeclaringType.IsDelegate || method.Attributes %&& NemerleModifiers.Extern))
+      Message.Error(method.Location,"ownership contracts require checked managed methods or abstract slots");
+    mutable index=0;
+    foreach(parameter in method.GetParameters())
+    {
+      def policy=if(index<policies.Length) policies.Nth(index) else null;
+      when(policy!=null)
+      {
+        when(parameter.Kind!=ParmKind.Normal || parameter.HasDefaultValue)
+          Message.Error(parameter.Location,"an ownership parameter cannot be ref, out, or optional");
+      }
+      index++;
+    }
+    def borrowed=BorrowedResult(method);
+    when(borrowed!=null)
+    {
+      def parameters=method.GetParameters();
+      if(!borrowed.Checked || borrowed.Index<0 || borrowed.Index>=parameters.Length)
+        Message.Error(method.Location,"a borrowed result needs a valid checked source parameter index");
+      else
+      {
+        def policy=Get(method).Nth(borrowed.Index);
+        unless(policy!=null && (policy.Mode=="shared" || policy.Mode=="exclusive"))
+          Message.Error(method.Location,"a borrowed result must name a shared or exclusive parameter");
+        unless(Nemerle.Compiler.type_var.TypeVar.StructuralEquals(parameters.Nth(borrowed.Index).Type,method.ReturnType))
+          Message.Error(method.Location,"a borrowed result must preserve its source parameter's type");
+      }
+      def source=method :> MethodBuilder;
+      unless(CanTransfer(method) && !source.HasAsyncBody
+             && !source.InferredResult && !ReturnsOwned(method))
+        Message.Error(method.Location,"a borrowed result needs a synchronous checked method with an explicit result type");
+    }
+    when(IsOwnershipMask(method))
+    {
+      def source=method :> MethodBuilder;
+      unless(CanTransfer(method) && !source.HasAbstractBody && !source.HasAsyncBody && !source.InferredResult)
+        Message.Error(method.Location,"a CLR ownership mask needs a synchronous checked method with an explicit result type");
+    }
+    when(ReturnsOwned(method))
+    {
+      def source=method :> MethodBuilder;
+      unless(CanTransfer(method) && !method.DeclaringType.IsDelegate
+             && !source.HasAsyncBody && !source.InferredResult
+             && !Ownership.RefLike(method.ReturnType) && !(method.ReturnType.Hint is Some(FixedType.Void)))
+        Message.Error(method.Location,"an owned result needs a synchronous checked method with an explicit result type");
+    }
+    when(Consumes(method))
+    {
+      unless(CanTransfer(method))
+        Message.Error(method.Location,"consuming parameters require a checked static or reference-type instance method");
+      when(method.GetParameters().Exists(parameter=>parameter.Kind!=ParmKind.Normal))
+        Message.Error(method.Location,"a consuming method cannot have ref or out parameters");
+      when(method.GetParameters().Exists(parameter=>Ownership.RefLike(parameter.Type)))
+        Message.Error(method.Location,"a consuming method cannot use byref-like parameters");
+      match(method.ReturnType.Hint)
+      { | Some(FixedType.Ref) | Some(FixedType.Out) => Message.Error(method.Location,"a consuming method cannot return by reference"); | _ => (); }
+      when((method :> MethodBuilder).InferredResult)
+        Message.Error(method.Location,"a consuming method needs an explicit result type");
+    }
+  }
+
+  public CheckLocalHeaders(functions : list[TFunHeader]) : void
+  {
+    match(marker)
+    {
+      | Some(marker) =>
+        foreach(function in functions)
+          foreach(parameter in function.Parameters)
+            when(parameter.modifiers.FindAttribute(marker,manager.CoreEnv).IsSome)
+              Message.Error(parameter.Location,"ownership-qualified parameters currently require a named member function");
+      | _ => ();
+    }
+  }
+
+  Finish() : void
+  {
+    unless(Enabled) return;
+    manager.Hierarchy.Iter(type=>
+      foreach(method is MethodBuilder in type.GetDirectMembers())
+      {
+        Validate(method);
+        def own=Get(method);
+        foreach(inherited in method.InheritedContractMethods)
+        {
+          when(ReturnsOwned(method)!=ReturnsOwned(inherited))
+            Message.Error(method.Location,"an implementation must preserve the owned result contract of `" + inherited.Name + "'");
+          def borrowed=BorrowedResult(method);
+          def inheritedBorrowed=BorrowedResult(inherited);
+          when((borrowed==null)!=(inheritedBorrowed==null)
+               || borrowed!=null && inheritedBorrowed!=null && borrowed.Index!=inheritedBorrowed.Index)
+            Message.Error(method.Location,"an implementation must preserve the borrowed result contract of `" + inherited.Name + "'");
+          when(IsOwnershipMask(method)!=IsOwnershipMask(inherited))
+            Message.Error(method.Location,"an implementation must preserve the CLR ownership mask of `" + inherited.Name + "'");
+          def expected=Get(inherited);
+          for(mutable index=0;index<expected.Length;index++)
+          {
+            def required=expected.Nth(index);
+            def actual=if(index<own.Length) own.Nth(index) else null;
+            when((required==null)!=(actual==null) || required!=null && actual!=null && required.Mode!=actual.Mode)
+              Message.Error(method.Location,"an implementation must preserve the ownership parameter contract of `" + inherited.Name + "'");
+          }
+        }
+        when(Has(method) && !method.SkipEmiting)
+          match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+          {
+            | Some(marker) =>
+              def attribute=manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,"NemerleOwnership");
+              manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),attribute);
+            | _ => Message.Error(method.Location,"this target cannot mark ownership contracts for CLR callers; use a target with CompilerFeatureRequiredAttribute");
+          };
+        when((Consumes(method) || CallReturnsOwned(method)) && !method.SkipEmiting)
+          match(manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipMethodAttribute"]))
+          {
+            | Some(marker) =>
+              def id=TransferId(method);
+              if(System.String.IsNullOrEmpty(id)) Message.Error(method.Location,"cannot construct an ownership transfer identity");
+              else manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,id));
+            | _ => Message.Error(method.Location,"the runtime is missing ownership transfer metadata");
+          }
+      });
+  }
+
+  public static Finish(manager : ManagerClass) : void
+  { mutable instance; when(instances.TryGetValue(manager,out instance)) instance.Finish(); }
+}

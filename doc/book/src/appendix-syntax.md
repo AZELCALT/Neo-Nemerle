@@ -6,10 +6,23 @@
 |---|---|
 | `def x = e;` | immutable binding |
 | `mutable x = e;` | mutable binding |
+| `def x = copy e;` | explicit deep immutable snapshot of supported scalar, array, or data-class values |
+| `def view = ref x;` | alias a lexical local cell, preserving its flow and ownership checks |
+| `rule Owner { owned; }` | name a standalone variable policy (`owned`, `shared`, `exclusive`, or `immutable`) |
+| `rule Frozen { immutable; }` | require initialized, provably immutable data while preserving its CLR type |
+| `decl x[Owner] : T = e;` | ownership-qualified local with a fixed type |
+| `Read(decl x[Reader] : T) : R { ... }` | shared parameter; read-only borrow for one direct call |
+| `Write(decl x[Writer] : T) : void { ... }` | exclusive parameter; permits mutation through the borrow |
+| `static Take(decl x[Owner] : T) : void { ... }` | consuming parameter; moves ownership to the callee |
+| `[Nemerle.Internal.OwnedResult] static Make() : T { ... }` | returns fresh storage or moves an owned binding to its caller |
+| `[Nemerle.Internal.BorrowedResult(0)] static View(decl x[Reader] : T) : T { x }` | returns a borrow tied to the specified parameter |
+| `[Nemerle.Internal.OwnershipMask]` | checks a library wrapper's policies while exposing ordinary CLR calls |
 | `def (x, y) = e;` | declares `x` and `y` (the pattern must fit every value) |
 | `def [x, y] = e else E;` | declares `x` and `y`; when `e` does not fit, `E` gives their values or leaves |
 | `def f(a, b) { ... }` | local function |
 | `Name(a : T) : R { ... }` | function (a member of the file module or type) |
+| `Name(a : T) : R \ effect{IO, State} { ... }` | named method with an exact effect contract |
+| `effect Work { IO + State }` | name a reusable effect formula |
 | `class C : Base, IFace { ... }` | class |
 | `struct S { ... }` | value type |
 | `interface I { ... }` | interface |
@@ -93,6 +106,9 @@ increase in indentation without a colon remains supported for existing code.
 | `array[a, b]`, `array(n)` | arrays |
 | `$"text $x $(e)"` | string interpolation |
 | `<[ code ]>`, `$e` | quotation and splice (in macros) |
+| `<{ code }>` | macro zone; an ordinary block in expression/statement positions, declarations in member/file positions |
+| `<{ provider tokens ... }>` | raw macro zone expanded by a visible `[Nemerle.Internal.MacroZone]` provider |
+| `pseudo T,U;` | declare generic parameters for the next function or type declaration |
 | `dial:.file.G::member(...)` | a dial: a call into `space G` of `file` (`dial:.main.G::twice(2)`) |
 | `dial:.file.(A, B)::member(...)` | a dial into the mixing space `space (A, B)` (any order) |
 | `dial:.file::member(...)` | a dial into the plain `space { }` of `file` |

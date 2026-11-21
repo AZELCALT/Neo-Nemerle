@@ -105,6 +105,18 @@ public static class ScriptingChecks {
   Check((int)host.Evaluate(Compile("Math.Abs(-42 : int)\n",imports),new ScriptInputs()).Value==42,"default imports");
   Check((int)Eval("class Box { public Value : int; public this(n : int) { Value = n; } }\ndef b = Box(7); b.Value\n").Value==7,"nested types");
   Check((int)Eval("mask math { class Box { public Value : int; public this(n : int) { Value = n; } } }\ndef b = x.math.Box(7); b.Value\n").Value==7,"masked types");
+  Check((int)Eval("Run():int {mutable value=41; def view=ref value; value=\"abcd\"; def length=view.Length; view=42; value+length-4} Run()\n").Value==42,
+        "embedded logical references retain type-changing cell identity");
+  var frozenArray=Eval("def source=array[42]; def snapshot=copy source; source[0]=43; snapshot\n").Value;
+  Check((int)frozenArray.GetType().GetProperty("Item").GetValue(frozenArray,new object[]{0})==42,
+        "embedded immutable array snapshot");
+  var graphScript=Compile("class Node[T] {public mutable Value:T; public mutable Next:Node[T]; public this(value:T) {Value=value;}} " +
+                          "Run() {def source:Node[array[int]]=Node(array[42]); source.Next=source; def snapshot=copy source; source.Value[0]=43; " +
+                          "if(System.Object.ReferenceEquals(snapshot,snapshot.Next)) snapshot.Value[0] else 0} Run()\n");
+  Check((int)host.Evaluate(graphScript,new ScriptInputs()).Value==42,"embedded cyclic generic snapshot");
+  var graphSnapshotPath=Path.Combine(root,"snapshot-graph.dll");host.Save(graphScript,graphSnapshotPath);
+  Check((int)host.Evaluate(host.Load(graphSnapshotPath,new ScriptDefinition()),new ScriptInputs()).Value==42,
+        "saved embedded snapshot graph");
   var closure=Eval("mutable value : int = 3;\n(n : int) => { value = value + n; value }\n");
   Check((int)closure.Value.GetType().GetMethod("apply",new[]{typeof(int)}).Invoke(closure.Value,new object[]{4})==7,"closure retains state");
   var debug=new ScriptDefinition();debug.Debug=true;

@@ -204,7 +204,9 @@ namespace Nemerle.Platform
 
         private static CustomAttribute CreateSavedAttribute(ModuleDefinition module, AttributeData data)
         {
-            var constructor = FindMethod(module, data.Constructor);
+            var constructor = data.RequiresMetadata
+                ? (MethodReference)FindMethod(module, data.Constructor)
+                : module.ImportReference(data.Constructor);
             var attribute = new CustomAttribute(constructor);
             for (int index = 0; index < data.Arguments.Length; index++)
                 attribute.ConstructorArguments.Add(SavedArgument(module, constructor.Parameters[index].ParameterType, data.Arguments[index]));

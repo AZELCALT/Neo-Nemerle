@@ -1,0 +1,223 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Lexer;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.pre_parser;
+using Nemerle.Compiler.effect_formula_parser;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+
+internal module EffectSyntax
+{
+  Quote(text : string) : string
+  { text.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n") }
+
+  OperationStart(group : Token) : Token
+  {
+    mutable token=match(group) { | Token.LooseGroup(child) => child | _ => group };
+    when(token is Token.Keyword("def") || token is Token.Identifier("def")) token=token.Next;
+    token
+  }
+
+  OperationBody(body : Token.BracesGroup) : bool
+  {
+    def token=OperationStart(body.Child);
+    token is Token.Identifier && token.Next is Token.RoundGroup
+  }
+
+  Operations(body : Token.BracesGroup, name : string) : string
+  {
+    def text=System.Text.StringBuilder();
+    _=text.Append("[Nemerle.Internal.EffectDefinitionAttribute] sealed class ").Append(name).Append(" {");
+    mutable group=body.Child;
+    while(group!=null)
+    {
+      def start=OperationStart(group);
+      match(start)
+      {
+        | operation is Token.Identifier when operation.Next is Token.RoundGroup =>
+          mutable item : Token=start;
+          while(item!=null)
+          {
+            when(item is Token.BracesGroup) Message.Error(item.Location,"an effect operation declares a signature without an implementation body");
+            item=item.Next;
+          }
+          def header=PreParser.Dump(Token.LooseGroup(start.Location,start),"").Trim().TrimEnd(array[';']);
+          _=text.Append("[Nemerle.Internal.EffectOperationAttribute(typeof(").Append(name)
+            .Append("),\"").Append(Quote(operation.name)).Append("\")]")
+            .Append("[Nemerle.Internal.EffectContractAttribute(\"{").Append(name).Append("}\")]")
+            .Append(" public static ").Append(header)
+            .Append(" { throw System.InvalidOperationException(\"An algebraic operation must be performed by compiler-lowered code.\"); }");
+        | _ => Message.Error(group.Location,"expected an algebraic operation signature");
+      }
+      group=group.Next;
+    }
+    _=text.Append("}");
+    text.ToString()
+  }
+
+  NormalizeTypeGroups(first : Token, manager : ManagerClass, qualify : bool = false) : void
+  {
+    mutable current=first;
+    while(current!=null)
+    {
+      match(current)
+      {
+        | Token.LooseGroup as group =>
+          when(qualify)
+          {
+            mutable previous : Token=null;
+            mutable item=group.Child;
+            mutable declaration=false;
+            while(item!=null)
+            {
+              when(item is Token.Operator(":") || item is Token.Operator("=")) declaration=true;
+              match(item)
+              {
+                | Token.Operator("\\") when !declaration && previous!=null && item.Next is Token.Identifier
+                    && (item.Next :> Token.Identifier).name=="effect" =>
+                  match(item.Next.Next)
+                  {
+                    | Token.BracesGroup as formula when formula.Next==null =>
+                      def text=PreParser.Dump(formula,"");
+                      previous.Next=null;
+                      def lexer=LexerString(manager,"_N_effect_type(_N_type_placeholder,\""+Quote(text)+"\")",item.Location.AsGenerated());
+                      mutable replacement=PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
+                      mutable call=replacement.Child.Next :> Token.RoundGroup;
+                      mutable argument=call.Child :> Token.LooseGroup;
+                      argument.Child=group.Child;
+                      group.Child=replacement.Child;
+                      item=null;
+                    | _ => ();
+                  }
+                | _ => ();
+              }
+              when(item!=null) { previous=item; item=item.Next; }
+            }
+          }
+          NormalizeTypeGroups(group.Child,manager);
+        | Token.RoundGroup(child,_,_) | Token.SquareGroup(child,_,_) => NormalizeTypeGroups(child,manager,true);
+        | Token.BracesGroup(child,_,_,_) when !current.IsMacroZone => NormalizeTypeGroups(child,manager);
+        | _ => ();
+      }
+      current=current.Next;
+    }
+  }
+
+  NormalizeMask(group : Token.LooseGroup, manager : ManagerClass) : bool
+  {
+    mutable word=group.Child;
+    mutable prefix : Token=null;
+    mutable scanning=true;
+    while(word!=null && scanning)
+      match(word)
+      {
+        | Token.Keyword("public") | Token.Keyword("internal") | Token.Keyword("private") | Token.Keyword("protected") =>
+          prefix=word; word=word.Next;
+        | _ => scanning=false;
+      }
+    match(word)
+    {
+      | Token.Identifier("effect") when word.Next is Token.Identifier =>
+        mutable name=word.Next :> Token.Identifier;
+        match(name.Next)
+        {
+          | Token.BracesGroup as formula =>
+            Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(manager);
+            when(["IO","State","Throw","Any","Pure"].Contains(name.name))
+              Message.Error(name.Location,"an effect mask cannot replace a built-in effect name");
+            def text=if(OperationBody(formula))
+              {Nemerle.Compiler.effect_operations.EffectOperations.Enable(manager);Operations(formula,name.name)}
+              else
+              {
+                def body=PreParser.Dump(formula,"");
+                try { _=EffectFormulaParser.Parse(body); }
+                catch { | error is System.FormatException => Message.Error(formula.Location,error.Message); }
+                "[Nemerle.Internal.EffectMaskAttribute(\"" + Quote(body) + "\")] sealed class " + name.name + " {}"
+              };
+            def lexer=LexerString(manager,text,word.Location.AsGenerated());
+            mutable generated=PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
+            mutable attribute=generated.Child;
+            mutable item=attribute.Next;
+            while(item!=null)
+            {
+              match(item) { | Token.Identifier(id) when id==name.name => item.Location=name.Location; | _ => (); }
+              item=item.Next;
+            }
+            if(prefix==null) group.Child=attribute;
+            else { prefix.Next=attribute.Next; attribute.Next=group.Child; group.Child=attribute; }
+          | _ => Message.Error(name.Location,"expected an effect mask formula in braces");
+        }
+        true
+      | _ => false
+    }
+  }
+
+  // Keep the annotation as symbolic metadata until ordinary name resolution
+  // can distinguish nominal effects from declaration-bound effect parameters.
+  public Normalize(first : Token, manager : ManagerClass) : void
+  {
+    NormalizeTypeGroups(first,manager);
+    NormalizeDeclarations(first,manager);
+  }
+
+  NormalizeDeclarations(first : Token, manager : ManagerClass) : void
+  {
+    mutable current = first;
+    while (current != null)
+    {
+      match (current)
+      {
+        | Token.LooseGroup as group when NormalizeMask(group,manager) => ();
+        | Token.LooseGroup as group =>
+          mutable item : Token = group.Child;
+          mutable parameterList = false;
+          mutable previous : Token = null;
+          while (item != null && !(item is Token.BracesGroup))
+          {
+            when (item is Token.RoundGroup) parameterList = true;
+            match (item)
+            {
+              | Token.Operator("\\") when parameterList && previous != null
+                  && item.Next is Token.Identifier && (item.Next :> Token.Identifier).name == "effect" =>
+                match (item.Next.Next)
+                {
+                  | Token.BracesGroup as formula =>
+                    Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(manager);
+                    def text = PreParser.Dump(formula, "");
+                    try { _ = EffectFormulaParser.Parse(text); }
+                    catch { | error is System.FormatException => Message.Error(formula.Location, error.Message); }
+                    def quoted = text.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+                    def lexer = LexerString(manager, "[Nemerle.Internal.EffectContractAttribute(\"" + quoted + "\")]", item.Location.AsGenerated());
+                    mutable generated = PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
+                    mutable attribute = generated.Child;
+                    previous.Next = formula.Next;
+                    // PreParser ends a declaration group at a brace pair. The
+                    // annotation's braces are not its body: join the following
+                    // body group before normal declaration classification.
+                    when (previous.Next == null)
+                      match (group.Next)
+                      {
+                        | Token.LooseGroup(Token.BracesGroup) as continuation =>
+                          previous.Next = continuation.Child;
+                          group.Next = continuation.Next;
+                        | _ => ();
+                      }
+                    attribute.Next = group.Child;
+                    group.Child = attribute;
+                    item = previous;
+                  | _ => Message.Error(item.Location, "expected an effect formula in braces after '\\ effect'");
+                }
+              | _ => ();
+            }
+            previous = item;
+            item = item.Next;
+          }
+          NormalizeDeclarations(group.Child, manager);
+        | Token.BracesGroup(child, _, _, _) when !current.IsMacroZone => NormalizeDeclarations(child, manager);
+        | _ => ();
+      }
+      current = current.Next;
+    }
+  }
+}

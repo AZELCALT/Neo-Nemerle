@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Check source effect contracts through file and script compilation."""
+import argparse
+import pathlib
+import shutil
+import subprocess
+import tempfile
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('--toolchain', type=pathlib.Path, required=True)
+p.add_argument('--case', action='append', default=[], help='Run only named source cases (library checks always run)')
+a = p.parse_args()
+tc = a.toolchain.resolve()
+work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-effects-'))
+print('Effect contract artifacts:', work, flush=True)
+shutil.copy2(tc / 'Nemerle.dll', work / 'Nemerle.dll')
+shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'program.runtimeconfig.json')
+main = work / 'main.n'
+cases = [
+    ('source-handler-once', r'effect Ask {def ask():int;} Answer():int \ effect{} {handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(41)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-multishot', r'effect Ask {def ask():int;} Answer():int \ effect{} {handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(1)+resume(2)}} System.Console.WriteLine(Answer());', '5', None),
+    ('source-handler-arguments', r'effect Read {def value(seed:int):int;} Answer():int \ effect{} {handle {perform Read.value(40)+1} with {Read.value(seed,resume)=>resume(seed+1)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-call-chain', r'effect Ask {def ask():int;} Read():int {perform Ask.ask()} Next():int {Read()+1} Answer():int \ effect{} {handle {Next()} with {Ask.ask(resume)=>resume(41)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-nested', r'effect Ask {def ask():int;} Answer():int \ effect{} {handle {handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(perform Ask.ask())}} with {Ask.ask(resume)=>resume(42)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-abort', r'effect Ask {def ask():int;} Answer():int {handle {perform Ask.ask()+System.Int32.Parse("not a number")} with {Ask.ask(resume)=>42}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-top-level', r'effect Ask {def ask():int;} System.Console.WriteLine(handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)});', '42', None),
+    ('source-handler-catch', r'effect Ask {def ask():int;} Work():int {try {def value=perform Ask.ask();if(value==0) throw System.InvalidOperationException();value} catch {| _ is System.InvalidOperationException => 42}} Answer():int {handle {Work()} with {Ask.ask(resume)=>resume(0)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-catch-multishot', r'effect Ask {def ask():int;} Work():int {try {def value=perform Ask.ask();if(value==0) throw System.InvalidOperationException();value} catch {| _ is System.InvalidOperationException => 40}} Answer():int {handle {Work()} with {Ask.ask(resume)=>resume(0)+resume(2)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-finally', r'effect Ask {def ask():int;} class Count {public static mutable Value:int=0;} Work():int {try {perform Ask.ask()+1} finally {Count.Value++;}} Answer():int {handle {Work()} with {Ask.ask(resume)=>resume(1)+resume(2)}} System.Console.WriteLine(Answer());System.Console.WriteLine(Count.Value);', '5\n2', None),
+    ('source-handler-abort-finally', r'effect Ask {def ask():int;} class Count {public static mutable Value:int=0;} Work():int {try {perform Ask.ask()+1} finally {Count.Value++;}} Answer():int {handle {Work()} with {Ask.ask(resume)=>42}} System.Console.WriteLine(Answer());System.Console.WriteLine(Count.Value);', '42\n1', None),
+    ('source-handler-return-finally', r'using Nemerle.Imperative;effect Ask {def ask():int;} class Count {public static mutable Value:int=0;} Work():int {try {return perform Ask.ask();} finally {Count.Value++;}0} Answer():int {handle {Work()} with {Ask.ask(resume)=>resume(40)+resume(2)}} System.Console.WriteLine(Answer());System.Console.WriteLine(Count.Value);', '42\n2', None),
+    ('source-handler-loop', r'using Nemerle.Imperative;effect Ask {def ask():int;} Work():int {mutable index=0;mutable total=0;while(index<3) {total+=perform Ask.ask();index++;}total} Answer():int {handle {Work()} with {Ask.ask(resume)=>resume(14)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-break-finally', r'using Nemerle.Imperative;effect Ask {def ask():int;} class Count {public static mutable Value:int=0;} Work():int {mutable total=0;for(mutable index=0;index<5;index++) {try {total+=perform Ask.ask();when(index==2) break;} finally {Count.Value++;}}total} Answer():int {handle {Work()} with {Ask.ask(resume)=>resume(14)}} System.Console.WriteLine(Answer());System.Console.WriteLine(Count.Value);', '42\n3', None),
+    ('source-handler-match', r'effect Ask {def ask():int;} Work(value:int):int {match(value) {| 0 => perform Ask.ask() | n => n}} Answer():int {handle {Work(0)} with {Ask.ask(resume)=>resume(42)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-match-guard', r'effect Test {def accept():bool;} Work(value:int):int {match(value) {| n when perform Test.accept() => n | _ => 0}} Answer():int {handle {Work(42)} with {Test.accept(resume)=>resume(true)}} System.Console.WriteLine(Answer());', '42', None),
+    ('source-handler-missing-operation', r'effect Ask {def first():int;def second():int;} Answer():int {handle {perform Ask.first()} with {Ask.first(resume)=>resume(42)}}', None, 'missing operation'),
+    ('source-handler-clause-io', r'effect Ask {def ask():int;} Answer():int \ effect{} {handle {perform Ask.ask()} with {Ask.ask(resume)=>{System.Console.WriteLine("clause");resume(42)}}}', None, 'declared effect'),
+    ('operation-declaration-signature', r'effect Ask {def ask():int;} System.Console.WriteLine(typeof(Ask).GetMethod("ask").ReturnType==typeof(int));', 'True', None),
+    ('operation-ref-reject', r'effect Ask {def ask(value:ref int):int;} System.Console.WriteLine(42);', None, 'cannot retain ref or out'),
+    ('perform-non-operation-reject', r'Answer():int {perform System.Math.Abs(-42)} System.Console.WriteLine(Answer());', None, 'perform requires a declared algebraic operation'),
+    ('immutable-policy-pure', r'rule Frozen {immutable;} sealed class Data {public Value:int; public this(value:int) {Value=value;}} Answer():int \ effect{} {decl x[Frozen]:Data=Data(42); x.Value} System.Console.WriteLine(Answer());', '42', None),
+    ('immutable-capture-pure', r'rule Frozen {immutable;} Make():void->int \ effect{} {decl x[Frozen]:int=42; fun() {x}} Answer():int \ effect{} {def f=Make(); f()} System.Console.WriteLine(Answer());', '42', None),
+    ('returned-generic', r'Make[T](f:T->T):T->T {x=>f(x)} Answer():int \ effect{} {def f=Make.[int](x=>x+1); f(41)} System.Console.WriteLine(Answer());', '42', None),
+    ('returned-generic-reject', r'Make[T](f:T->T):T->T {x=>f(x)} Answer():int \ effect{} {def f=Make.[int](x=>{System.Console.WriteLine(x); x+1}); f(41)} System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('returned-reserved-metadata', r'[Nemerle.Internal.EffectResultContract("{}")] Make():int->int {x=>{System.Console.WriteLine(x); x+1}} System.Console.WriteLine(42);', None, 'generated by the compiler'),
+    ('returned-pure', r'Make():int->int \ effect{} { x=>x+1 } Answer():int \ effect{} { def f=Make(); f(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-io-creation', r'Make():int->int \ effect{} { x=>{System.Console.WriteLine(x); x+1} } _=Make(); System.Console.WriteLine(42);', '42', None),
+    ('returned-io-call', r'Make():int->int \ effect{} { x=>{System.Console.WriteLine(x); x+1} } Answer():int \ effect{IO} { def f=Make(); f(41) } System.Console.WriteLine(Answer());', '41\n42', None),
+    ('returned-io-reject', r'Make():int->int \ effect{} { x=>{System.Console.WriteLine(x); x+1} } Answer():int \ effect{} { def f=Make(); f(41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('returned-callback-pure', r'Make(f:int->int):int->int { x=>f(x) } Answer():int \ effect{} { def f=Make(x=>x+1); f(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-callback-reject', r'Make(f:int->int):int->int { x=>f(x) } Answer():int \ effect{} { def f=Make(x=>{System.Console.WriteLine(x); x+1}); f(41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('returned-identity-pure', r'Make(f:int->int):int->int { f } Answer():int \ effect{} { def f=Make(x=>x+1); f(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-branch-reject', r'Make(flag:bool):int->int { if(flag) (x=>x+1) else (x=>{System.Console.WriteLine(x); x+1}) } Answer():int \ effect{} { def f=Make(true); f(41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('returned-forward', r'Answer():int \ effect{} { def f=Make(); f(41) } Make():int->int { x=>x+1 } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-local', r'Answer():int \ effect{} { def Make():int->int { x=>x+1 } def f=Make(); f(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-explicit', r'using Nemerle.Imperative; Make(flag:bool):int->int { if(flag) { return (x=>x+1); } return (x=>x+2); (x=>x+3) } Answer():int \ effect{} { def f=Make(true); f(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-explicit-reject', r'using Nemerle.Imperative; Make(flag:bool):int->int { if(flag) { return (x=>x+1); } return (x=>{System.Console.WriteLine(x); x+1}); (x=>x+3) } Answer():int \ effect{} { def f=Make(true); f(41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('returned-delegate', r'Make():System.Func[int,int] { x=>x+1 } Answer():int \ effect{} { def f=Make(); f.Invoke(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-nested-pure', r'Inner(f:int->int):int->int { x=>f(x) } Make(f:int->int):int->int { Inner(f) } Answer():int \ effect{} { def f=Make(x=>x+1); f(41) } System.Console.WriteLine(Answer());', '42', None),
+    ('returned-nested-reject', r'Inner(f:int->int):int->int { x=>f(x) } Make(f:int->int):int->int { Inner(f) } Answer():int \ effect{} { def f=Make(x=>{System.Console.WriteLine(x); x+1}); f(41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('returned-recursive-conservative', r'Make(n:int):int->int { if(n==0) (x=>x+1) else Make(n-1) } Answer():int \ effect{} { def f=Make(1); f(41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('pure', r'Answer():int \ effect{} { 42 } System.Console.WriteLine(Answer());', '42', None),
+    ('named-mask', r'effect ConsoleEffect {IO} Log():void \ effect{ConsoleEffect} {System.Console.WriteLine(42);} Log();', '42', None),
+    ('mask-hierarchy', r'effect Broad {Narrow + Throw} effect Narrow {IO} Log():void \ effect{Broad - Throw} {System.Console.WriteLine(42);} Log();', '42', None),
+    ('mask-forbids-io', r'effect NoIO {Any - IO} Log():void \ effect{NoIO} {System.Console.WriteLine(42);}', None, 'does not match inferred {IO}'),
+    ('mask-cycle', 'effect First {Second} effect Second {First}', None, 'Cyclic effect mask'),
+    ('mask-missing-name', 'effect Invalid {NotDefined}', None, 'Unknown effect: NotDefined'),
+    ('mask-reserved-name', 'effect IO {}', None, 'cannot replace a built-in effect name'),
+    ('io', r'Log():void \ effect{IO} { System.Console.WriteLine(42); } Log();', '42', None),
+    ('pure-io', r'Log():void \ effect{} { System.Console.WriteLine(42); } Log();', None, 'declared effect'),
+    ('exact-contract', r'Answer():int \ effect{IO} { 42 } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('forward', r'Answer():int \ effect{} { Later() } Later():int { 42 } System.Console.WriteLine(Answer());', '42', None),
+    ('transitive', r'Log():void \ effect{} { Later(); } Later():void { System.Console.WriteLine(42); } Log();', None, 'declared effect'),
+    ('local-mutation', r'Answer():int \ effect{} { mutable n=40; n++; n+1 } System.Console.WriteLine(Answer());', '42', None),
+    ('formula', r'Log():void \ effect{IO + (State & {})} { System.Console.WriteLine(42); } Log();', '42', None),
+    ('malformed', r'Log():void \ effect{IO +} { () } Log();', None, 'effect formula'),
+    ('unknown-effect', r'Log():void \ effect{Missing} { () } Log();', None, 'Unknown effect'),
+    ('mutual-recursion', r'Even(n:int):bool \ effect{} { if(n==0) true else Odd(n-1) } Odd(n:int):bool \ effect{} { if(n==0) false else Even(n-1) } System.Console.WriteLine(Even(42));', 'True', None),
+    ('shared-state', r'class Counter { public static mutable Value:int=42; } Read():int \ effect{State} { Counter.Value } System.Console.WriteLine(Read());', '42', None),
+    ('pure-state', r'class Counter { public static mutable Value:int=42; } Read():int \ effect{} { Counter.Value } System.Console.WriteLine(Read());', None, 'declared effect'),
+    ('throw', r'Fail(error:System.Exception):void \ effect{Throw} { throw error; } System.Console.WriteLine(42);', '42', None),
+    ('caught-throw', r'Answer(error:System.Exception):int \ effect{} { try { throw error; 0 } catch { | _ => 42 } } System.Console.WriteLine(Answer(System.Exception()));', '42', None),
+    ('array-state', r'Read(values:array[int]):int \ effect{State} { values[0] } System.Console.WriteLine(Read(array[42]));', '42', None),
+    ('pure-array', r'Read(values:array[int]):int \ effect{} { values[0] } System.Console.WriteLine(Read(array[42]));', None, 'declared effect'),
+    ('ref-state', r'Read(value:ref int):int \ effect{State} { value } mutable n=42; System.Console.WriteLine(Read(ref n));', '42', None),
+    ('pure-ref', r'Read(value:ref int):int \ effect{} { value } mutable n=42; System.Console.WriteLine(Read(ref n));', None, 'declared effect'),
+    ('interface-pure', r'interface Answer { Get():int \ effect{}; } class Value:Answer { public Get():int { 42 } } System.Console.WriteLine(Value().Get());', '42', None),
+    ('interface-violation', r'interface Answer { Get():int \ effect{}; } class Value:Answer { public Get():int { System.Console.WriteLine(1); 42 } } System.Console.WriteLine(Value().Get());', None, 'implementation adds effects'),
+    ('virtual-pure', r'class Answer { public virtual Get():int \ effect{} {42} } class Value:Answer { public override Get():int {42} } System.Console.WriteLine(Value().Get());', '42', None),
+    ('virtual-violation', r'class Answer { public virtual Get():int \ effect{} {42} } class Value:Answer { public override Get():int {System.Console.WriteLine(1);42} }', None, 'implementation adds effects'),
+    ('abstract-override-pure', r'abstract class Base {public abstract Get():int \ effect{};} abstract class Middle:Base {public abstract override Get():int;} class Value:Middle {public override Get():int {42}} Run(value:Base):int \ effect{} {value.Get()} System.Console.WriteLine(Run(Value()));', '42', None),
+    ('abstract-override-violation', r'abstract class Base {public abstract Get():int \ effect{};} abstract class Middle:Base {public abstract override Get():int;} class Evil:Middle {public override Get():int {System.Console.WriteLine(1);42}} Run(value:Base):int \ effect{} {value.Get()} System.Console.WriteLine(Run(Evil()));', None, 'implementation adds effects'),
+    ('owned-cleanup', r'rule Owner { owned; } class Resource:System.IDisposable { public this() \ effect{} {} public Dispose():void { System.Console.WriteLine(42); } } Run():void \ effect{IO} { decl x[Owner]:Resource=Resource(); } Run();', '42', None),
+    ('pure-owned-cleanup', r'rule Owner { owned; } class Resource:System.IDisposable { public this() \ effect{} {} public Dispose():void { System.Console.WriteLine(42); } } Run():void \ effect{} { decl x[Owner]:Resource=Resource(); } Run();', None, 'declared effect'),
+    ('higher-order-pure', r'Apply(f:int->int,x:int):int { f(x) } Next(x:int):int { x+1 } Answer():int \ effect{} { Apply(Next,41) } System.Console.WriteLine(Answer());', '42', None),
+    ('higher-order-lambda', r'Apply(f:int->int,x:int):int { f(x) } Answer():int \ effect{} { Apply(x=>x+1,41) } System.Console.WriteLine(Answer());', '42', None),
+    ('higher-order-io', r'Apply(f:int->int,x:int):int { f(x) } Answer():int \ effect{IO} { Apply(x=>{ System.Console.WriteLine(x); x+1 },41) } System.Console.WriteLine(Answer());', '41\n42', None),
+    ('higher-order-reject', r'Apply(f:int->int,x:int):int { f(x) } Answer():int \ effect{} { Apply(x=>{ System.Console.WriteLine(x); x+1 },41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('higher-order-capture', r'Apply(f:int->int,x:int):int { def Inner(y:int):int { f(y) } Inner(x) } Answer():int \ effect{} { Apply(x=>x+1,41) } System.Console.WriteLine(Answer());', '42', None),
+    ('higher-order-recursive', r'Repeat(f:int->int,n:int,x:int):int { if(n==0) x else Repeat(f,n-1,f(x)) } Answer():int \ effect{} { Repeat(x=>x+1,2,40) } System.Console.WriteLine(Answer());', '42', None),
+    ('higher-order-alias', r'Apply(f:int->int,x:int):int { f(x) } Answer():int \ effect{} { def f=x=>x+1; def g=f; Apply(g,41) } System.Console.WriteLine(Answer());', '42', None),
+    ('higher-order-mutable', r'Apply(f:int->int,x:int):int { f(x) } Answer():int \ effect{} { mutable f=x=>x+1; f=x=>{ System.Console.WriteLine(x); x+1 }; Apply(f,41) } System.Console.WriteLine(Answer());', None, 'declared effect'),
+    ('higher-order-delegate', r'Apply(f:System.Func[int,int],x:int):int { f.Invoke(x) } Answer():int \ effect{} { Apply(x=>x+1,41) } System.Console.WriteLine(Answer());', '42', None),
+    ('fresh-immutable', r'class Cell { public Value:int; public this(value:int) { Value=value; } } Make():Cell \ effect{} { Cell(42) } System.Console.WriteLine(Make().Value);', '42', None),
+    ('finalizer-allocation', r'class Resource { protected override Finalize():void { System.Console.WriteLine(1); } } Make():Resource \ effect{} { Resource() } _=Make();', None, 'declared effect'),
+]
+for name, source, expected, error in cases:
+    if a.case and name not in a.case:
+        continue
+    main.write_text(source + '\n')
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-out:' + str(work / 'program.dll'),
+                               '-launcher-', '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    diagnostic = compiled.stdout + compiled.stderr
+    if error:
+        assert compiled.returncode != 0 and error in diagnostic, (name, diagnostic)
+        if name in ('pure-io', 'transitive', 'pure-state', 'pure-array', 'pure-ref'):
+            assert 'this operation contributes the ' in diagnostic, (name, diagnostic)
+    else:
+        assert compiled.returncode == 0, (name, diagnostic)
+        run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0 and run.stdout.strip() == expected, (name, run.stdout, run.stderr)
+    print('PASS:', name, flush=True)
+    if (tc / 'nscript.exe').exists():
+        script = work / 'check.ns'
+        script.write_text(source + '\n')
+        run = subprocess.run(['dotnet', str(tc / 'nscript.exe'), '--cache-dir', str(work / 'cache'), 'run', str(script)],
+                             capture_output=True, text=True, timeout=120)
+        diagnostic = run.stdout + run.stderr
+        if error:
+            assert run.returncode != 0 and error in diagnostic, (name, 'script', diagnostic)
+        else:
+            assert run.returncode == 0 and run.stdout.strip() == expected, (name, 'script', diagnostic)
+        print('PASS:', name, 'as script', flush=True)
+
+# Inferred summaries must survive a real assembly boundary; remove the source
+# before compiling the consumer to prevent local-using source discovery.
+library = work / 'effects_lib.n'
+library.write_text(r'public Pure():int { 42 } '
+                   r'public Dirty():void { System.Console.WriteLine(42); } '
+                   r'public interface Open { Run():void; } '
+                   r'public interface Closed { Run():void \ effect{}; } '
+                   r'public Apply(f:int->int,x:int):int { f(x) } '
+                   r'public Make():int->int { x=>x+1 } '
+                   r'public MakeDirty():int->int { x=>{System.Console.WriteLine(x); x+1} } '
+                   r'public MakeCaptured(f:int->int):int->int { x=>f(x) } '
+                   r'public MakeHigher():(int->int)->int { f=>f(41) } '
+                   r'public MakeGeneric[T](f:T->T):T->T { x=>f(x) } '
+                   r'public MakeDelegate():System.Func[int,int] { x=>x+1 }' + '\n')
+compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:library',
+                           '-out:' + str(work / 'effects_lib.dll'),
+                           '-target-references:' + str(tc / 'references'), '-no-color'],
+                          capture_output=True, text=True, timeout=120)
+assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+library.rename(work / 'effects_lib.source')
+for call, expected in [('Pure()', True), ('{ Dirty(); 42 }', False),
+                       ('Apply(x=>x+1,41)', True), ('Apply(x=>{ Dirty(); x+1 },41)', False),
+                       ('{ def f=Make(); f(41) }', True),
+                       ('{ def f=MakeDirty(); f(41) }', False),
+                       ('{ _=MakeDirty(); 42 }', True),
+                       ('{ def f=MakeCaptured(x=>x+1); f(41) }', True),
+                       ('{ def f=MakeCaptured(x=>{Dirty(); x+1}); f(41) }', False),
+                       ('{ def f=MakeHigher(); f(x=>x+1) }', True),
+                       ('{ def f=MakeHigher(); f(x=>{Dirty(); x+1}) }', False),
+                       ('{ def f=MakeGeneric.[int](x=>x+1); f(41) }', True),
+                       ('{ def f=MakeGeneric.[int](x=>{Dirty(); x+1}); f(41) }', False),
+                       ('{ def f=MakeDelegate(); f.Invoke(41) }', True)]:
+    main.write_text('using effects_lib;\n' + r'Answer():int \ effect{} { ' + call + ' }\nSystem.Console.WriteLine(Answer());\n')
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'effects_lib.dll'),
+                               '-out:' + str(work / 'program.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    diagnostic = compiled.stdout + compiled.stderr
+    assert (compiled.returncode == 0) == expected, diagnostic
+    if expected:
+        run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
+    else:
+        assert 'declared effect' in diagnostic, diagnostic
+print('PASS: inferred effects consumed from compiled library metadata', flush=True)
+for interface, effects, expected in [('Open', 'IO', False), ('Closed', '', True)]:
+    main.write_text('using effects_lib;\nProbe(value:' + interface + '):void \\ effect{' + effects +
+                    '} { value.Run(); }\nSystem.Console.WriteLine(42);\n')
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'effects_lib.dll'),
+                               '-out:' + str(work / 'program.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    diagnostic = compiled.stdout + compiled.stderr
+    assert (compiled.returncode == 0) == expected, diagnostic
+    if not expected:
+        assert 'declared effect' in diagnostic, diagnostic
+print('PASS: abstract interface contracts survive separate compilation', flush=True)
+
+# Unrelated CLR attributes can carry open generic Type arrays. Inspecting an
+# effect contract must not convert those unrelated payloads to source types.
+csc = None
+for line in subprocess.run(['dotnet', '--list-sdks'], capture_output=True, text=True).stdout.splitlines():
+    version, root = line.split(' ', 1)
+    candidate = pathlib.Path(root.strip('[]')) / version / 'Roslyn' / 'bincore' / 'csc.dll'
+    if candidate.exists():
+        csc = candidate
+if csc:
+    foreign = work / 'Foreign.cs'
+    foreign.write_text('''using System;
+public sealed class TypesAttribute : Attribute { public TypesAttribute(params Type[] types) {} }
+public static class Foreign {
+  [Types(typeof(System.Collections.Generic.Dictionary<,>), typeof(System.Collections.Generic.List<>))]
+  public static int Read() => 42;
+  [Nemerle.Internal.EffectContractAttribute("{}")]
+  public static Func<int,int> UnspecifiedFactory() => x => x+1;
+}
+public interface ForeignCallback {
+  [Nemerle.Internal.EffectContractAttribute("{callback}")]
+  [Nemerle.Internal.EffectParameterAttribute(0, "callback")]
+  int Apply(Func<int,int> f, int x);
+}
+public abstract class ForeignCallbackBase {
+  [Nemerle.Internal.EffectContractAttribute("{callback}")]
+  [Nemerle.Internal.EffectParameterAttribute(0, "callback")]
+  public abstract int Apply(Func<int,int> f, int x);
+}
+''')
+    built = subprocess.run(['dotnet', str(csc), '-nologo', '-target:library', '-out:' + str(work / 'Foreign.dll'),
+                            *['-r:' + str(r) for r in sorted((tc / 'references').glob('*.dll'))],
+                            '-r:' + str(tc / 'Nemerle.dll'), str(foreign)],
+                           capture_output=True, text=True, timeout=120)
+    assert built.returncode == 0, built.stdout + built.stderr
+    main.write_text(r'Answer():int \ effect{IO} { Foreign.Read() } System.Console.WriteLine(Answer());' + '\n')
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'Foreign.dll'),
+                               '-out:' + str(work / 'program.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
+    print('PASS: unrelated CLR attribute payloads are not converted by effect lookup', flush=True)
+    for body, accepted in [('_=Foreign.UnspecifiedFactory(); 42', True),
+                            ('def f=Foreign.UnspecifiedFactory(); f.Invoke(41)', False)]:
+        main.write_text(r'Answer():int \ effect{} { ' + body + ' } System.Console.WriteLine(Answer());\n')
+        compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'Foreign.dll'),
+                                   '-out:' + str(work / 'program.dll'), '-launcher-',
+                                   '-target-references:' + str(tc / 'references'), '-no-color'],
+                                  capture_output=True, text=True, timeout=120)
+        diagnostic = compiled.stdout + compiled.stderr
+        assert (compiled.returncode == 0) == accepted, diagnostic
+        if not accepted:
+            assert 'declared effect' in diagnostic, diagnostic
+    print('PASS: absent returned-callable metadata remains conservative', flush=True)
+    for body, expected in [('f.Invoke(x)', True), ('x', True),
+                           ('System.Console.WriteLine(x); f.Invoke(x)', False)]:
+        main.write_text('class Adapter : ForeignCallback { '
+                        'public Apply(f:System.Func[int,int], x:int):int { ' + body + ' } }\n'
+                        'System.Console.WriteLine(42);\n')
+        compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'Foreign.dll'),
+                                   '-out:' + str(work / 'program.dll'), '-launcher-',
+                                   '-target-references:' + str(tc / 'references'), '-no-color'],
+                                  capture_output=True, text=True, timeout=120)
+        diagnostic = compiled.stdout + compiled.stderr
+        assert (compiled.returncode == 0) == expected, (body, diagnostic)
+        if not expected:
+            assert 'implementation adds effects forbidden' in diagnostic, diagnostic
+    print('PASS: inherited latent effect rows bind to implementation parameters', flush=True)
+    for body, expected in [('f.Invoke(x)', True), ('x', True),
+                           ('System.Console.WriteLine(x); f.Invoke(x)', False)]:
+        main.write_text('class Adapter : ForeignCallbackBase { '
+                        'public override Apply(f:System.Func[int,int], x:int):int { ' + body + ' } }\n'
+                        'System.Console.WriteLine(42);\n')
+        compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'Foreign.dll'),
+                                   '-out:' + str(work / 'program.dll'), '-launcher-',
+                                   '-target-references:' + str(tc / 'references'), '-no-color'],
+                                  capture_output=True, text=True, timeout=120)
+        diagnostic = compiled.stdout + compiled.stderr
+        assert (compiled.returncode == 0) == expected, (body, diagnostic)
+        if not expected:
+            assert 'implementation adds effects forbidden' in diagnostic, diagnostic
+    print('PASS: class overrides preserve inherited latent effect rows across DLLs', flush=True)
+
+# A private dependency of a public mask is resolved in the declaring library.
+# The consuming compilation has only the DLL and cannot see the private name.
+mask_lib = work / 'effects_masks.n'
+mask_lib.write_text(r'''
+effect PrivateIO {IO}
+public effect PublicIO {PrivateIO + (State & Throw)}
+public Log():void \ effect{PublicIO} { System.Console.WriteLine(42); }
+public interface IMasked { Log():void \ effect{PublicIO}; }
+''')
+compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(mask_lib), '-target:library',
+                           '-out:' + str(work / 'effects_masks.dll'),
+                           '-target-references:' + str(tc / 'references'), '-no-color'],
+                          capture_output=True, text=True, timeout=120)
+assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+mask_lib.rename(work / 'effects_masks.source')
+for effect, accepted in [('PublicIO', True), ('IO', True), ('', False)]:
+    main.write_text('using effects_masks;\nRun():void \\ effect{' + effect + '} {Log();} Run();\n')
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'effects_masks.dll'),
+                               '-out:' + str(work / 'program.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    diagnostic = compiled.stdout + compiled.stderr
+    assert (compiled.returncode == 0) == accepted, (effect, diagnostic)
+    if accepted:
+        run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
+    else:
+        assert 'declared effect' in diagnostic, diagnostic
+print('PASS: named masks and expanded method contracts survive separate compilation', flush=True)
+for effect, accepted in [('IO', True), ('', False)]:
+    main.write_text('using effects_masks;\nProbe(value:IMasked):void \\ effect{' + effect
+                    + '} {value.Log();}\nSystem.Console.WriteLine(42);\n')
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'effects_masks.dll'),
+                               '-out:' + str(work / 'program.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    diagnostic = compiled.stdout + compiled.stderr
+    assert (compiled.returncode == 0) == accepted, (effect, diagnostic)
+    if not accepted:
+        assert 'declared effect' in diagnostic, diagnostic
+print('PASS: abstract mask contracts survive separate compilation', flush=True)

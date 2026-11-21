@@ -1,0 +1,209 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.effect_analysis;
+using Nemerle.Compiler.effect_formula;
+using Nemerle.Compiler.effect_formula_parser;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+using IO = System.IO;
+
+internal sealed class DecodedEffectGraph
+{
+  public mutable Root : EffectTerm;
+  public Locals : SCG.Dictionary[string, EffectTerm] = SCG.Dictionary(System.StringComparer.Ordinal);
+  public Rows : SCG.Dictionary[string,list[int * string]] = SCG.Dictionary(System.StringComparer.Ordinal);
+}
+
+// Cache semantic dependencies, not just a verdict: a reused caller must be
+// checked again when a callee's body introduces or removes an effect.
+internal module EffectGraph
+{
+  public Encode(root : EffectTerm, locals : SCG.Dictionary[TFunHeader, EffectTerm],
+                sourceKey : IMethod -> string, freeze : IMethod -> EffectTerm,
+                rows : TFunHeader -> list[int * string] = null) : string
+  {
+    def indices : SCG.Dictionary[TFunHeader,int] = SCG.Dictionary();
+    def pending : SCG.List[TFunHeader] = SCG.List();
+    def discover(term : EffectTerm) : void
+    {
+      match(term)
+      {
+        | EffectTerm.Local(header) =>
+          unless(indices.ContainsKey(header)) { indices[header]=pending.Count; pending.Add(header); }
+        | EffectTerm.Join(children) => foreach(child in children) discover(child);
+        | EffectTerm.Remove(body,_) => discover(body);
+        | EffectTerm.Apply(function,arguments) => discover(function); foreach(argument in arguments) discover(argument);
+        | _ => ();
+      }
+    }
+    discover(root);
+    mutable at=0;
+    while(at<pending.Count) { discover(locals[pending[at]]); at++; }
+    def stream=IO.MemoryStream();
+    using(writer=IO.BinaryWriter(stream))
+    {
+      writer.Write(3 : byte);
+      writer.Write(pending.Count);
+      def write(term : EffectTerm, depth : int) : void
+      {
+        when(depth>256) throw System.FormatException("effect graph nesting exceeds the cache limit");
+        writer.Write(term.HasLocation);
+        when(term.HasLocation)
+        {
+          writer.Write(term.At.File ?? ""); writer.Write(term.At.Line); writer.Write(term.At.Column);
+          writer.Write(term.At.EndLine); writer.Write(term.At.EndColumn);
+        }
+        match(term)
+        {
+          | EffectTerm.Empty => writer.Write(0 : byte);
+          | EffectTerm.Null => writer.Write(11 : byte);
+          | EffectTerm.Atom(name) => writer.Write(1 : byte); writer.Write(name);
+          | EffectTerm.Unknown => writer.Write(2 : byte);
+          | EffectTerm.Invoke(method) =>
+            def key=sourceKey(method);
+            if(key!=null) { writer.Write(3 : byte); writer.Write(key); }
+            else writePayload(freeze(method),depth);
+          | EffectTerm.Local(header) => writer.Write(4 : byte); writer.Write(indices[header]);
+          | EffectTerm.Join(children) => writer.Write(5 : byte); writer.Write(children.Length); foreach(child in children) write(child,depth+1);
+          | EffectTerm.Remove(body,name) => writer.Write(6 : byte); writer.Write(name); write(body,depth+1);
+          | EffectTerm.Constant(value) => writeSet(value);
+          | EffectTerm.Callback(symbol) => writer.Write(8 : byte); writer.Write(symbol);
+          | EffectTerm.Apply(function,arguments) =>
+            writer.Write(9 : byte); write(function,depth+1); writer.Write(arguments.Length);
+            foreach(argument in arguments) write(argument,depth+1);
+          | EffectTerm.FrozenCall => writePayload(term,depth);
+          | EffectTerm.CachedLocal => throw System.FormatException("a restored graph retains its original cache record");
+          | EffectTerm.Returned => throw System.FormatException("a returned callable requires its source result scheme");
+          | EffectTerm.Require => throw System.FormatException("effect-qualified types require their source constraints");
+          | EffectTerm.GenericCreation => throw System.FormatException("qualified generic creation requires its source safety summary");
+        }
+      }
+      and writePayload(term : EffectTerm, _depth : int) : void
+      {
+        match(term)
+        {
+          | EffectTerm.FrozenCall(formula,bindings,includeArguments) =>
+            writer.Write(10 : byte); writer.Write(formula); writer.Write(includeArguments);
+            writer.Write(bindings.Length);
+            foreach((index,symbol) in bindings) { writer.Write(index); writer.Write(symbol); }
+          | _ => throw System.FormatException("invalid frozen callable summary");
+        }
+      }
+      and writeSet(value : EffectSet) : void
+      {
+        when(value.Symbolic!=null) throw System.FormatException("an unbound symbolic constant cannot be frozen in a cache graph");
+        writer.Write(7 : byte); writer.Write(value.Other); writer.Write(value.Names.Count);
+        foreach(name in value.Names) writer.Write(name);
+      }
+      write(root,0);
+      foreach(header in pending)
+      {
+        def bindings=if(rows==null) [] else rows(header);
+        writer.Write(bindings.Length);
+        foreach((index,symbol) in bindings) { writer.Write(index); writer.Write(symbol); }
+        write(locals[header],0);
+      }
+    }
+    System.Convert.ToBase64String(stream.ToArray())
+  }
+
+  public Decode(text : string, prefix : string, members : SCG.Dictionary[string,IMember]) : DecodedEffectGraph
+  {
+    def bytes=System.Convert.FromBase64String(text);
+    def result=DecodedEffectGraph();
+    using(stream=IO.MemoryStream(bytes,false))
+    using(reader=IO.BinaryReader(stream))
+    {
+      unless(reader.ReadByte()==3) throw System.FormatException("unsupported effect graph cache version");
+      def localCount=reader.ReadInt32();
+      when(localCount<0 || localCount>bytes.Length) throw System.FormatException("invalid effect graph local count");
+      def read(depth : int) : EffectTerm
+      {
+        when(depth>256) throw System.FormatException("invalid effect graph nesting");
+        def located=reader.ReadBoolean();
+        mutable location=Location.Default;
+        when(located)
+        {
+          def file=reader.ReadString();
+          def line=reader.ReadInt32(); def column=reader.ReadInt32();
+          def endLine=reader.ReadInt32(); def endColumn=reader.ReadInt32();
+          unless(System.String.IsNullOrEmpty(file)) location=Location(file,line,column,endLine,endColumn);
+        }
+        def term=match(reader.ReadByte())
+        {
+          | 0 => EffectTerm.Empty()
+          | 11 => EffectTerm.Null()
+          | 1 => EffectTerm.Atom(reader.ReadString())
+          | 2 => EffectTerm.Unknown()
+          | 3 =>
+            def key=reader.ReadString();
+            mutable member;
+            unless(members.TryGetValue(key,out member) && member is IMethod)
+              throw System.FormatException("effect graph references a missing source method");
+            EffectTerm.Invoke(member :> IMethod)
+          | 4 =>
+            def index=reader.ReadInt32();
+            when(index<0 || index>=localCount) throw System.FormatException("effect graph references a missing local function");
+            EffectTerm.CachedLocal(prefix + ":" + index.ToString())
+          | 5 =>
+            def count=reader.ReadInt32();
+            when(count<0 || count>bytes.Length) throw System.FormatException("invalid effect graph term count");
+            mutable children=[];
+            repeat(count) children ::= read(depth+1);
+            EffectTerm.Join(children.Rev())
+          | 6 => def name=reader.ReadString(); EffectTerm.Remove(read(depth+1),name)
+          | 7 =>
+            def value=EffectSet(); value.Other=reader.ReadBoolean();
+            def count=reader.ReadInt32();
+            when(count<0 || count>bytes.Length) throw System.FormatException("invalid effect graph effect count");
+            repeat(count) _=value.Names.Add(reader.ReadString());
+            EffectTerm.Constant(value)
+          | 8 => EffectTerm.Callback(reader.ReadString())
+          | 9 =>
+            def function=read(depth+1);
+            def count=reader.ReadInt32();
+            when(count<0 || count>bytes.Length) throw System.FormatException("invalid effect graph argument count");
+            mutable arguments=[];
+            repeat(count) arguments ::= read(depth+1);
+            EffectTerm.Apply(function,arguments.Rev())
+          | 10 =>
+            def formula=reader.ReadString(); def includeArguments=reader.ReadBoolean();
+            def count=reader.ReadInt32();
+            when(count<0 || count>bytes.Length) throw System.FormatException("invalid frozen callable binding count");
+            mutable bindings=[];
+            def positions : SCG.HashSet[int]=SCG.HashSet();
+            def symbols : SCG.HashSet[string]=SCG.HashSet(System.StringComparer.Ordinal);
+            repeat(count)
+            {
+              def position=reader.ReadInt32(); def symbol=reader.ReadString();
+              when(position<0 || !positions.Add(position) || System.String.IsNullOrEmpty(symbol) || !symbols.Add(symbol))
+                throw System.FormatException("invalid frozen callable binding");
+              bindings ::= (position,symbol);
+            }
+            def parsed=EffectFormulaParser.Parse(formula,bindings.Map(pair=>pair[1]));
+            def universe=EffectUniverse(); foreach(name in ["IO","State","Throw"]) universe.Add(name);
+            _=universe.Normalize(parsed);
+            EffectTerm.FrozenCall(formula,bindings.Rev(),includeArguments)
+          | _ => throw System.FormatException("invalid effect graph opcode")
+        };
+        term.HasLocation=located; term.At=location;
+        term
+      }
+      result.Root=read(0);
+      for(mutable index=0;index<localCount;index++)
+      {
+        def key=prefix + ":" + index.ToString();
+        def count=reader.ReadInt32();
+        when(count<0 || count>bytes.Length) throw System.FormatException("invalid effect graph row count");
+        mutable bindings=[];
+        repeat(count) { def position=reader.ReadInt32(); def symbol=reader.ReadString(); bindings ::= (position,symbol); }
+        result.Rows[key]=bindings.Rev();
+        result.Locals[key]=read(0);
+      }
+      when(stream.Position!=stream.Length) throw System.FormatException("trailing data in effect graph cache");
+    }
+    result
+  }
+}
