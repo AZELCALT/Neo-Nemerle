@@ -1,0 +1,133 @@
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.incremental;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.expr_walker;
+using PT=Nemerle.Compiler.Parsetree;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+// A representation proof, separate from ordinary source effects. Reading a
+// mutable source field is State, but reading its captured readonly image is not.
+// Compute before T3 mutates the tree; persist only the verdict, never the tree.
+internal module SnapshotProjection
+{
+  Scalar(type : TypeVar) : bool
+  {
+    when(type==null) return false;
+    match(type.Hint)
+    {
+      | Some(FixedType.Class(info,_)) when info.FullName=="System.IntPtr" || info.FullName=="System.UIntPtr" => false
+      | _ => Nemerle.Compiler.ownership.Ownership.ScalarType(type)
+    }
+  }
+
+  Arithmetic(name : string) : bool
+  {
+    when(["==","!=","bool.!","|","&","^"].Contains(name)) return true;
+    foreach(suffix in [".s",".u",".f"])
+      foreach(operation in ["+","-","*","/","%","<",">","<=",">=","<<",">>","|","&","^","unary.+","unary.-","unary.~"])
+        when(name==operation+suffix) return true;
+    false
+  }
+
+  public Record(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    when(method.SnapshotGetterBody==null) return;
+    mutable explicitTypes=false;
+    ExprWalker().Walk(method.SnapshotGetterBody,info=>
+      match(info.Node)
+      {
+        | PT.PExpr.TypeConversion | PT.PExpr.TypeEnforcement | PT.PExpr.Typed => explicitTypes=true;
+        | _ => ();
+      });
+    // 0 = unproved/unsafe, 1 = unchanged scalar, 2 = projected value,
+    // 3 = the projected receiver. Only known local bindings may be read.
+    def locals : SCG.Dictionary[LocalValue,int]=SCG.Dictionary();
+    def variables : SCG.HashSet[LocalValue]=SCG.HashSet();
+    foreach(parameter in method.GetParameters())
+      when(parameter.Declaration!=null)
+        locals[parameter.Declaration]=if(Scalar(parameter.Type)) 1 else 0;
+    def visit(node : TExpr) : int
+    {
+      when(node==null) return 0;
+      when((node.ParsedObject is PT.PExpr.TypeConversion || node.ParsedObject is PT.PExpr.TypeEnforcement)
+        && !Scalar(node.Type)) return 0;
+      match(node)
+      {
+        | TExpr.This | TExpr.Base => 3
+        | TExpr.Literal(value) =>
+          if(value is Literal.Null || value is Literal.Void || Scalar(node.Type)) 1 else 0
+        | TExpr.LocalRef(local) when local.ValKind is LocalValue.Kind.ClosurisedThisPointer => 3
+        | TExpr.LocalRef(local) =>
+          mutable kind;
+          if(locals.TryGetValue(local,out kind)) kind else 0
+        | TExpr.FieldMember(obj,_) =>
+          def owner=visit(obj);
+          if(owner==2 || owner==3) {if(Scalar(node.Type)) 1 else 2} else 0
+        | TExpr.StaticRef(_,field is IField,_) when field.IsLiteral && Scalar(node.Type) => 1
+        | TExpr.ArrayIndexer(obj,indices) =>
+          if(visit(obj)==2 && indices.ForAll(index=>visit(index)==1))
+            {if(Scalar(node.Type)) 1 else 2} else 0
+        | TExpr.TupleIndexer(obj,_,_) =>
+          if(visit(obj)==2) {if(Scalar(node.Type)) 1 else 2} else 0
+        | TExpr.Tuple(elements) => if(elements.ForAll(element=>visit(element)>0)) 2 else 0
+        | TExpr.Sequence(first,second) => if(visit(first)>0) visit(second) else 0
+        | TExpr.DefValIn(local,value,rest) =>
+          def kind=visit(value);
+          if(kind==0) 0 else {locals[local]=kind;_=variables.Add(local);visit(rest)}
+        | TExpr.Assign(TExpr.LocalRef(local),value) =>
+          if(variables.Contains(local) && Scalar(local.Type) && visit(value)==1) 1 else 0
+        | TExpr.If(condition,yes,no,_,_) =>
+          if(visit(condition)!=1) 0
+          else
+          {
+            def left=visit(yes);def right=visit(no);
+            if(left==0 || right==0) 0 else if(left==1 && right==1) 1 else 2
+          }
+        | TExpr.TypeConversion(inner,_,ConversionKind.UpCast,_) when visit(inner)==3 => 3
+        | TExpr.TypeConversion(inner,target,_,_) =>
+          if(Scalar(inner.Type) && Scalar(target) && visit(inner)==1) 1 else 0
+        | TExpr.Call(function,arguments,_) =>
+          unless(arguments.ForAll(argument=>argument.kind==ParmKind.Normal && visit(argument.expr)==1)) return 0;
+          unless(Scalar(node.Type)) return 0;
+          match(function)
+          {
+            | TExpr.OpCode(name) => if(Arithmetic(name)) 1 else 0
+            | TExpr.StaticRef(_,callee is IMethod,_) =>
+              match(callee.BuiltinKind)
+              {
+                | BuiltinMethodKind.OpCode(checkedName,uncheckedName) =>
+                  if(Arithmetic(checkedName) && Arithmetic(uncheckedName)) 1 else 0
+                | _ => if(callee.DeclaringType.FullName=="System.Math" || callee.DeclaringType.FullName=="System.MathF") 1 else 0
+              }
+            | _ => 0
+          }
+        | TExpr.DebugInfo(null,_) => 1
+        | TExpr.DebugInfo(inner,_) => visit(inner)
+        | TExpr.MacroEnvelope(_,provider,expanded,_) =>
+          def assembly=provider.GetType().Assembly.GetName().Name;
+          if(["Nemerle.Compiler","Nemerle.Macros","Nemerle"].Contains(assembly)) visit(expanded) else 0
+        | TExpr.DefaultValue | TExpr.ImplicitValueTypeCtor => if(Scalar(node.Type)) 1 else 0
+        | _ => 0
+      }
+    }
+    def proof=if(!explicitTypes && !method.HasOwnershipBindings && visit(body)>0) 1 else -1;
+    manager.OnCommit(() =>
+    {
+      method.SnapshotGetterProjection=proof;
+      when(System.Environment.GetEnvironmentVariable("NEMERLE_SNAPSHOT_DEBUG")=="1")
+        System.Console.Error.WriteLine("snapshot getter "+method.DeclaringType.FullName+"."+method.Name
+          +" proof="+proof.ToString()+" explicit-types="+explicitTypes.ToString()+" body="+body.ToString());
+      when(manager.Incremental!=null)
+        manager.Incremental.Record(method.Location.File).SnapshotProjections[Incremental.Key(method)]=
+          if(proof==1) "1" else "0";
+    });
+  }
+}

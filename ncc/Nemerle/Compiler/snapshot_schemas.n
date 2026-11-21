@@ -1,0 +1,404 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.subst;
+using Nemerle.Collections;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.snapshot_hierarchy;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+// A source class owns its companion, including access to private instance data.
+// Install the shell before mapping fields: recursive graphs must use one schema.
+internal sealed class SnapshotSchemas
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SnapshotSchemas]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  schemas : SCG.Dictionary[TypeInfo,TypeInfo]=SCG.Dictionary();
+  failed : SCG.HashSet[TypeInfo]=SCG.HashSet();
+  pending : SCG.HashSet[TypeBuilder]=SCG.HashSet();
+  mutable depth : int;
+  mutable discovering : bool;
+  manager : ManagerClass;
+  hierarchy : SnapshotHierarchy;
+  private this(manager : ManagerClass)
+  { this.manager=manager;hierarchy=SnapshotHierarchy(manager,schemas,failed,HasMarker); }
+  public static For(manager : ManagerClass) : SnapshotSchemas
+  { instances.GetValue(manager,value=>SnapshotSchemas(value)) }
+
+  HasMarker(type : TypeInfo) : bool
+  {
+    // Imported immutable schemas use the actual runtime marker identity.
+    // While rebuilding the runtime, its source marker is not a RuntimeType;
+    // locally generated schemas are already identified by the schema table.
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","SnapshotOfAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) => type.HasAttribute(marker)
+      | _ => false
+    }
+  }
+
+  public IsSnapshot(type : TypeInfo) : bool
+  { schemas.ContainsValue(type) || (!(type is TypeBuilder) && HasMarker(type)) }
+
+  DiscoverableType(type : TypeVar, seen : SCG.HashSet[TypeInfo]) : bool
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.Class(info,_)) when info.FullName=="System.IntPtr" || info.FullName=="System.UIntPtr"
+          || info.IsCustomAttributeDefined("Nemerle.Internal.ReferenceOnlyAttribute") => return false;
+      | _ => ();
+    }
+    when(Nemerle.Compiler.ownership.Ownership.ImmutableType(type)) return true;
+    match(type.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef) => true
+      | Some(FixedType.Array(element,1)) => DiscoverableType(element,seen)
+      | Some(FixedType.Tuple(elements)) => elements.ForAll(element=>DiscoverableType(element,seen))
+      | Some(FixedType.Class(info,arguments)) =>
+        when(IsSnapshot(info)) return true;
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(frozen) when frozen.Equals(info) => return true;
+          | _ => ();
+        }
+        arguments.ForAll(argument=>DiscoverableType(argument,seen)) && DiscoverableClass(info,seen)
+      | _ => false
+    }
+  }
+
+  DiscoverableClass(type : TypeInfo, seen : SCG.HashSet[TypeInfo]) : bool
+  {
+    when(failed.Contains(type)) return false;
+    when(schemas.ContainsKey(type)) return true;
+    when(type.IsCustomAttributeDefined("Nemerle.Internal.ReferenceOnlyAttribute")) return false;
+    match(manager.CoreEnv.LookupType(["System","IDisposable"]))
+    {
+      | Some(resource) when type.IsDerivedFrom(resource) => return false;
+      | _ => ();
+    }
+    unless(type is TypeBuilder)
+      return type.LookupMember("_N_ImmutableSnapshot").Exists((member : IMember)=>
+        match(member)
+        {
+          | companion is TypeInfo when companion.DeclaringType.Equals(type) => HasMarker(companion)
+          | _ => false
+        });
+    when(type.IsInterface || type.BaseType==null || type.IsModule) return false;
+    when(type.LookupMember("_N_ImmutableSnapshot").Exists(member=>member.DeclaringType.Equals(type))) return false;
+    unless(seen.Add(type)) return true;
+    def owner=type :> TypeBuilder;
+    when(owner.parent_type!=null)
+      foreach(argument in owner.parent_type.args)
+        unless(DiscoverableType(argument,seen)) return false;
+    def flags=System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+      | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+    foreach(member in type.GetMembers(flags))
+    {
+      when(member.Name=="Finalize") return false;
+      match(member)
+      {
+        | property is IProperty =>
+          match(property.GetGetter())
+          {
+            | getter is MethodBuilder when getter.IsAbstract || getter.SnapshotGetterProjection==1 =>
+              unless(DiscoverableType(getter.ReturnType,seen)) return false;
+            | _ => return false;
+          }
+        | _ => ();
+      }
+    }
+    foreach(field in type.GetFields(flags))
+      unless(DiscoverableType(field.GetMemType(),seen)) return false;
+    type.IsValueType || type.BaseType.FullName=="System.Object" || DiscoverableClass(type.BaseType,seen)
+  }
+
+  // Run after ordinary method typing but before CLR types are finalized.
+  // A demand for a base snapshot also reserves safe data-only source subtypes.
+  // Resource/opaque layouts remain runtime rejections rather than introducing
+  // errors into subclasses that a program never copies.
+  public DiscoverDerivedSchemas() : void
+  {
+    when(schemas.Count==0 || discovering) return;
+    manager.CheckShared("derived immutable snapshot schema discovery");
+    discovering=true;
+    depth++;
+    mutable completed=false;
+    mutable valid=true;
+    try
+    {
+      def candidates : SCG.List[TypeBuilder]=SCG.List();
+      manager.Hierarchy.Iter(type=>
+      {
+        when(schemas.ContainsKey(type) || schemas.ContainsValue(type) || type.IsInterface || type.IsValueType) return;
+        mutable parent=type.BaseType;
+        while(parent!=null)
+        {
+          when(schemas.ContainsKey(parent))
+          {
+            when(DiscoverableClass(type,SCG.HashSet())) candidates.Add(type);
+            break;
+          }
+          parent=parent.BaseType;
+        }
+      });
+      foreach(type in candidates)
+      {
+        def report(reason : string) : void {valid=false;Message.Error(type.Location,reason);}
+        when(hierarchy.Ensure(type,report)!=null)
+        {
+          mutable definition;
+          when(hierarchy.Definitions.TryGetValue(type,out definition)) Build(definition,report,()=>valid);
+        }
+      }
+      FillReferencedSchemas(reason=>{valid=false;Message.Error(reason);},()=>valid);
+      completed=valid;
+    }
+    finally
+    {
+      depth--;
+      discovering=false;
+      when(completed && depth==0) Flush();
+    }
+  }
+
+  Flush() : void
+  {
+    def compile(companion : TypeBuilder) : void
+    {
+      when(pending.Remove(companion))
+      {
+        when(companion.BaseType is TypeBuilder) compile(companion.BaseType :> TypeBuilder);
+        companion.Compile();
+      }
+    }
+    while(pending.Count>0)
+    {
+      mutable first : TypeBuilder=null;
+      foreach(companion in pending) {first=companion;break;}
+      compile(first);
+    }
+  }
+
+  public Shape(source : TypeVar, variable : TypeVar->TypeVar,
+               report : string->void, valid : void->bool) : TypeVar
+  {
+    match(source.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef(parameter)) =>
+        return if(parameter.RequiresImmutable) source else variable(source);
+      | Some(FixedType.Class(type,_)) =>
+        when(type.IsCustomAttributeDefined("Nemerle.Internal.ReferenceOnlyAttribute"))
+        {
+          report("a reference-only value cannot be copied into an immutable snapshot: " + source);
+          return manager.InternalType.Object;
+        }
+        when(type.FullName=="System.IntPtr" || type.FullName=="System.UIntPtr")
+        {
+          report("a native handle is reference-only and cannot be copied into an immutable snapshot");
+          return manager.InternalType.Object;
+        }
+      | _ => ();
+    }
+    when(Nemerle.Compiler.ownership.Ownership.ImmutableType(source)) return source;
+    def map(item) { Shape(item,variable,report,valid) }
+    match(source.Hint)
+    {
+      | Some(FixedType.Tuple(elements)) =>
+        def frozen=elements.Map(map);
+        if(frozen.Equals(elements)) source else FixedType.Tuple(frozen)
+      | Some(FixedType.Array(element,1)) =>
+        def item=map(element);
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(arrayType) => FixedType.Class(arrayType,[item])
+          | _ => report("this runtime has no immutable snapshot support; rebuild the toolchain"); manager.InternalType.Object
+        }
+      | Some(FixedType.Class(type,arguments)) =>
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(snapshot) when type.Equals(snapshot) => source
+          | _ => if(IsSnapshot(type)) source else Create(type,arguments,map,report,valid)
+        }
+      | _ =>
+        report("copy needs a known immutable value or a one-dimensional array");
+        manager.InternalType.Object
+    }
+  }
+
+  public Create(type : TypeInfo, arguments : list[TypeVar], map : TypeVar->TypeVar, report : string->void, valid : void->bool) : TypeVar
+  {
+    manager.CheckShared("immutable snapshot schema generation");
+    depth++;
+    mutable completed=false;
+    try
+    {
+      def result=CreateCore(type,arguments,map,report,valid);
+      when(depth==1) FillReferencedSchemas(report,valid);
+      completed=true;
+      result
+    }
+    finally
+    {
+      depth--;
+      when(depth==0 && completed) Flush();
+    }
+  }
+
+  FillReferencedSchemas(report : string->void, valid : void->bool) : void
+  {
+    while(true)
+    {
+      mutable next : SnapshotDefinition=null;
+      foreach(definition in hierarchy.Definitions.Values)
+        when(definition.Complete && !definition.Filled && !definition.Filling) {next=definition;break;}
+      when(next==null) return;
+      Trace("referenced",next);
+      Build(next,report,valid);
+    }
+  }
+
+  CreateCore(type : TypeInfo, arguments : list[TypeVar], map : TypeVar->TypeVar, report : string->void, valid : void->bool) : TypeVar
+  {
+    when(failed.Contains(type))
+    {
+      hierarchy.ReportFailure(type,report);
+      return manager.InternalType.Object;
+    }
+    def companion=hierarchy.Ensure(type,report);
+    when(companion==null) return manager.InternalType.Object;
+    mutable definition;
+    when(hierarchy.Definitions.TryGetValue(type,out definition)) Build(definition,report,valid);
+    hierarchy.Instantiate(type,companion,arguments,map)
+  }
+
+  Build(definition : SnapshotDefinition, report : string->void, valid : void->bool) : void
+  {
+    Trace("build",definition);
+    when(definition.Filling || definition.Filled) return;
+    definition.Filling=true;
+    def type : TypeInfo=definition.Source;
+    def companion=definition.Companion;
+    def inherited= !type.IsValueType && type.BaseType.FullName!="System.Object";
+    try
+    {
+      mutable parent;
+      when(inherited && hierarchy.Definitions.TryGetValue(type.BaseType,out parent)) Build(parent,report,valid);
+      when(inherited) companion.RefreshDefinedClassInheritedMembers();
+      def sourceParameters=companion.Typarms.FirstN(type.TyparmsCount);
+      def snapshotParameters=companion.Typarms.LastN(type.TyparmsCount);
+      def substitution=Subst();
+      NList.Iter2(type.Typarms,sourceParameters,(from,to)=>substitution.Add(from,FixedType.StaticTypeVarRef(to)));
+      def variable(source : TypeVar) : TypeVar
+      {
+        match(source.Hint)
+        {
+          | Some(FixedType.StaticTypeVarRef(parameter)) =>
+            mutable index=0;
+            foreach(original in sourceParameters)
+            {
+              when(original.Equals(parameter)) return FixedType.StaticTypeVarRef(snapshotParameters.Nth(index));
+              index++;
+            }
+            report("copy needs a known immutable representation for generic parameter " + source);
+            manager.InternalType.Object
+          | _ => report("copy needs a known immutable representation for " + source); manager.InternalType.Object
+        }
+      }
+      def fieldShape(source : FixedType) : TypeVar
+      { Shape(substitution.Apply(source),variable,report,valid) }
+      def sourceType=PExpr.TypedType(FixedType.Class(type,sourceParameters.Map(parameter=>FixedType.StaticTypeVarRef(parameter) : TypeVar)));
+      def result=PExpr.TypedType(companion.GetMemType());
+      mutable statements : list[PExpr]=if(inherited) [<[ base(source,context) ]>]
+        else [<[ context.Remember(source,this) ]>];
+      foreach(field in type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                                     | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+      {
+        def target=PExpr.TypedType(fieldShape(field.GetMemType()));
+        def mods=AttributesAndModifiers(field.GetModifiers().mods %& NemerleModifiers.AccessModifiers,[]);
+        companion.Define(<[ decl: ..$mods $(field.Name : dyn) : $target; ]>);
+        statements += [<[ this.$(field.Name : dyn)=context.CopyElement(source.$(field.Name : dyn),typeof($target)) :> $target ]>];
+      }
+      foreach(member in type.GetMembers(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+        match(member)
+        {
+          | property is PropertyBuilder when property.GetGetter() is MethodBuilder =>
+            def getter=property.GetGetter() :> MethodBuilder;
+            match(getter.SnapshotGetterBody)
+            {
+              | body when body!=null || getter.IsAbstract =>
+                def target=PExpr.TypedType(fieldShape(getter.ReturnType.Fix()));
+                def mods=AttributesAndModifiers(property.GetModifiers().mods %&
+                  (NemerleModifiers.AccessModifiers | NemerleModifiers.VirtualityModifiers | NemerleModifiers.Sealed),[]);
+                def declaration = if(getter.IsAbstract)
+                  <[ decl: ..$mods $(property.Name : dyn) : $target
+                    { [Nemerle.Internal.EffectContract("{}")] get; } ]> :> ClassMember.Property
+                  else <[ decl: ..$mods $(property.Name : dyn) : $target
+                    { [Nemerle.Internal.EffectContract("{}")] get { $body } } ]> :> ClassMember.Property;
+                if(property.IsIndexer)
+                {
+                  def parameters=getter.GetParameters().Map(parameter=>
+                    <[ parameter: $(parameter.Name : dyn) : $(PExpr.TypedType(parameter.Type)) ]>);
+                  def accessor=declaration.getter.Value;
+                  def header=PFunHeader(getter.Location,accessor.name,target,parameters);
+                  def copiedGetter=ClassMember.Function(getter.Location,accessor.name,accessor.modifiers,header,
+                                                        accessor.implemented,accessor.body);
+                  companion.Define(ClassMember.Property(property.Location,declaration.name,mods,target,parameters,
+                                                       Some(copiedGetter),None()));
+                }
+                else companion.Define(declaration);
+
+              | _ => report("an immutable snapshot needs a source getter body");
+            }
+          | _ => ();
+        }
+      def constructorModifiers=AttributesAndModifiers(if(type.IsSealed || type.IsValueType)
+        NemerleModifiers.Private else NemerleModifiers.Protected,[]);
+      companion.Define(<[ decl:
+        ..$constructorModifiers this(source : $sourceType, context : Nemerle.snapshot_runtime.SnapshotContext)
+        { ..$statements }
+      ]>);
+      def checkNull=if(type.IsValueType) <[ () ]> else <[ when(source==null) return null ]>;
+      def construct=if(type.IsAbstract)
+        <[ throw System.InvalidOperationException("An abstract snapshot must be captured through a concrete derived schema.") ]>
+        else <[ $result(source,context) ]>;
+      companion.Define(<[ decl:
+        public static Capture(source : $sourceType, context : Nemerle.snapshot_runtime.SnapshotContext) : $result
+        {
+          $checkNull;
+          unless((source : object).GetType()==typeof($sourceType))
+            return context.CopyDerived(source,typeof($result)) :> $result;
+          def cached=context.Find(source);
+          if(cached!=null) cached :> $result else $construct
+        }
+      ]>);
+      unless(valid()) _=failed.Add(type);
+    }
+    catch { | error => _=failed.Add(type); throw error; }
+    finally
+    {
+      definition.Filling=false;definition.Filled=true;_=pending.Add(companion);
+      Trace("filled",definition);
+    }
+  }
+
+  Trace(stage : string, definition : SnapshotDefinition) : void
+  {
+    when(System.Environment.GetEnvironmentVariable("NEMERLE_SNAPSHOT_DEBUG")=="1")
+    {
+      def fields=definition.Companion.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
+      System.Console.Error.WriteLine("snapshot "+stage+" "+definition.Source.FullName+" -> "+definition.Companion.FullName
+        +" #"+System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(definition.Companion).ToString()
+        +" ready="+definition.Complete.ToString()+" filling="+definition.Filling.ToString()+" filled="+definition.Filled.ToString()
+        +" fields="+string.Join(",",fields.Map(field=>field.Name).ToArray()));
+    }
+  }
+}

@@ -1,0 +1,333 @@
+using SCG = System.Collections.Generic;
+using Nemerle.Imperative;
+
+// Runtime support for compiler-generated access adapters. The compiler must check
+// operation signatures before emitting calls; this table is not a type checker.
+public abstract class GenericAccessAdapter
+{
+  public abstract Invoke(receiver : object, arguments : array[object]) : object;
+  public virtual InvokeRef(receiver : ref object, arguments : array[object]) : object
+  {Invoke(receiver,arguments)}
+}
+
+// A witness describes a constructor, not a value of the native generic type.
+// Application also represents a constructor prefix when further arguments are
+// needed. No reflection access to the receiver is performed by this carrier.
+[Nemerle.Internal.ReferenceOnly]
+public sealed class Application[F,A] : System.IDisposable
+{
+  private mutable value : object;
+  private mutable live : int=1;
+  public this(value : object)
+  {
+    def native = ConstructorWitness.Close(typeof(Application[F,A]));
+    if(value == null)
+    {
+      when(native.IsValueType && System.Nullable.GetUnderlyingType(native) == null)
+        throw System.ArgumentException("A non-null value is required for this constructor application.", "value");
+    }
+    else unless(native.IsInstanceOfType(value))
+      throw System.ArgumentException("The value does not match the applied type constructor.", "value");
+    this.value=value;
+  }
+
+  public Unpack() : object
+  {
+    when(System.Threading.Volatile.Read(ref live)==0)
+      throw System.ObjectDisposedException("constructor application");
+    value
+  }
+
+  public Dispose() : void
+  {
+    when(System.Threading.Interlocked.Exchange(ref live,0)!=0)
+    {
+      mutable held=value;
+      value=null;
+      Nemerle.ownership_runtime.Drop(held);
+    }
+  }
+
+  public Invoke(operation : string, arguments : array[object]) : object
+  {
+    _=Unpack();
+    GenericAccessRegistry.Resolve(ConstructorWitness.Close(typeof(Application[F,A])),operation)
+      .InvokeRef(ref value,arguments)
+  }
+
+  public InvokeTyped[R](operation : string, arguments : array[object], argumentTypes : array[System.Type]) : R
+  {
+    when(arguments==null || argumentTypes==null || arguments.Length!=argumentTypes.Length)
+      throw System.ArgumentException("The access arguments must match their profile.");
+    _=Unpack();
+    GenericAccessRegistry.Resolve(ConstructorWitness.Close(typeof(Application[F,A])),operation,argumentTypes,typeof(R))
+      .InvokeRef(ref value,arguments) :> R
+  }
+
+  public InvokeVoid(operation : string, arguments : array[object], argumentTypes : array[System.Type]) : void
+  {
+    when(arguments==null || argumentTypes==null || arguments.Length!=argumentTypes.Length)
+      throw System.ArgumentException("The access arguments must match their profile.");
+    _=Unpack();
+    _=GenericAccessRegistry.Resolve(ConstructorWitness.Close(typeof(Application[F,A])),operation,argumentTypes,typeof(void))
+      .InvokeRef(ref value,arguments);
+  }
+}
+
+internal sealed class ConstructorWitness
+{
+  private definition : System.Type;
+  private rank : int;
+  private arguments : array[System.Type];
+  private this(definition : System.Type, rank : int, arguments : array[System.Type])
+  {this.definition=definition;this.rank=rank;this.arguments=arguments;}
+
+  static Read(witness : System.Type) : ConstructorWitness
+  {
+    if(witness.IsGenericType &&
+       witness.GetGenericTypeDefinition() == typeof(Application[object,object]).GetGenericTypeDefinition())
+    {
+      def parts=witness.GetGenericArguments();
+      def prefix=Read(parts[0]);
+      def arguments=array(prefix.arguments.Length+1);
+      System.Array.Copy(prefix.arguments,arguments,prefix.arguments.Length);
+      arguments[prefix.arguments.Length]=parts[1];
+      ConstructorWitness(prefix.definition,prefix.rank,arguments)
+    }
+    else
+    {
+      def attributes=witness.GetCustomAttributes(typeof(Nemerle.Internal.HigherKindConstructorAttribute),false);
+      unless(attributes.Length == 1)
+        throw System.ArgumentException("The type is not a compiler-declared constructor witness.","witness");
+      def marker=attributes[0] :> Nemerle.Internal.HigherKindConstructorAttribute;
+      def definition=if(marker.Definition != null && marker.Definition.IsGenericType)
+        marker.Definition.GetGenericTypeDefinition() else marker.Definition;
+      when(definition == null || marker.ArrayRank < 0 ||
+           (marker.ArrayRank == 0 && !definition.IsGenericTypeDefinition) ||
+           (marker.ArrayRank > 0 && definition != typeof(System.Array)))
+        throw System.ArgumentException("Invalid type-constructor witness metadata.","witness");
+      ConstructorWitness(definition,marker.ArrayRank,array(0))
+    }
+  }
+
+  public static Close(witness : System.Type) : System.Type
+  {
+    def constructor=Read(witness);
+    def arity=if(constructor.rank > 0) 1 else constructor.definition.GetGenericArguments().Length;
+    unless(constructor.arguments.Length == arity)
+      throw System.ArgumentException("The type constructor is not fully applied.","witness");
+    if(constructor.rank == 0) constructor.definition.MakeGenericType(constructor.arguments)
+    else if(constructor.rank == 1) constructor.arguments[0].MakeArrayType()
+    else constructor.arguments[0].MakeArrayType(constructor.rank)
+  }
+}
+
+// The complete profile distinguishes slot/key overloads and getters/setters.
+// Actual Type identities, rather than their names, retain assembly identity.
+internal sealed class GenericAccessProfile : System.IEquatable[GenericAccessProfile]
+{
+  public Receiver : System.Type;
+  public Operation : string;
+  public Arguments : array[System.Type];
+  public Result : System.Type;
+  public this(receiver : System.Type, operation : string, arguments : array[System.Type], result : System.Type)
+  {Receiver=receiver;Operation=operation;Arguments=arguments.Clone() :> array[System.Type];Result=result;}
+  public Equals(other : GenericAccessProfile) : bool
+    implements System.IEquatable[GenericAccessProfile].Equals
+  {
+    when(other==null || Receiver!=other.Receiver || Operation!=other.Operation || Result!=other.Result
+      || Arguments.Length!=other.Arguments.Length) return false;
+    for(mutable index=0;index<Arguments.Length;index++)
+      when(Arguments[index]!=other.Arguments[index]) return false;
+    true
+  }
+  public override Equals(other : object) : bool
+  {match(other) { | profile is GenericAccessProfile => Equals(profile) | _ => false }}
+  public override GetHashCode() : int
+  {
+    mutable hash=Receiver.GetHashCode() ^ Operation.GetHashCode() ^ Result.GetHashCode();
+    foreach(argument in Arguments) hash=unchecked(hash*31+argument.GetHashCode());
+    hash
+  }
+}
+
+internal sealed class GenericAccessTemplate
+{
+  public Adapter : System.Type;
+  public Scheme : string;
+  private signature : System.Reflection.MethodInfo;
+  public this(adapter : System.Type, scheme : string, signature : System.Reflection.MethodInfo)
+  {Adapter=adapter;Scheme=scheme;this.signature=signature;}
+
+  public Close(profile : GenericAccessProfile) : System.Type
+  {
+    def bindings : SCG.Dictionary[System.Type,System.Type]=SCG.Dictionary();
+    def matchType(pattern : System.Type, actual : System.Type) : bool
+    {
+      if(pattern.IsGenericParameter)
+      {
+        // Only parameters owned by this adapter can be solved by its profile.
+        when(pattern.DeclaringMethod!=null || pattern.DeclaringType!=Adapter) return false;
+        mutable previous;
+        if(bindings.TryGetValue(pattern,out previous)) previous==actual
+        else {bindings.Add(pattern,actual);true}
+      }
+      else if(pattern.IsArray)
+        actual.IsArray && pattern.GetArrayRank()==actual.GetArrayRank()
+          && matchType(pattern.GetElementType(),actual.GetElementType())
+      else if(pattern.IsGenericType)
+      {
+        unless(actual.IsGenericType && pattern.GetGenericTypeDefinition()==actual.GetGenericTypeDefinition()) return false;
+        def left=pattern.GetGenericArguments();
+        def right=actual.GetGenericArguments();
+        mutable matched=true;
+        for(mutable index=0;index<left.Length && matched;index++) matched=matchType(left[index],right[index]);
+        matched
+      }
+      else pattern==actual
+    }
+    def parameters=signature.GetParameters();
+    unless(parameters.Length==profile.Arguments.Length+1 && matchType(parameters[0].ParameterType,profile.Receiver)
+      && matchType(signature.ReturnType,profile.Result)) return null;
+    for(mutable index=0;index<profile.Arguments.Length;index++)
+      unless(matchType(parameters[index+1].ParameterType,profile.Arguments[index])) return null;
+    unless(Adapter.IsGenericTypeDefinition) return Adapter;
+    def variables=Adapter.GetGenericArguments();
+    def arguments=array(variables.Length);
+    for(mutable index=0;index<variables.Length;index++)
+    {
+      mutable bound;
+      unless(bindings.TryGetValue(variables[index],out bound)) return null;
+      arguments[index]=bound;
+    }
+    // CLR constraints remain checked when a registered generic adapter closes.
+    try {Adapter.MakeGenericType(arguments)}
+    catch { | _ is System.ArgumentException => null }
+  }
+}
+
+public sealed class GenericAccessRegistry
+{
+  private static gate : object = object();
+  private static entries : SCG.Dictionary[System.Type * string, GenericAccessAdapter] = SCG.Dictionary();
+  private static profiles : SCG.Dictionary[GenericAccessProfile,GenericAccessAdapter]=SCG.Dictionary();
+  private static templates : SCG.Dictionary[string,SCG.List[GenericAccessTemplate]]=SCG.Dictionary();
+  private static discoveryGate : object=object();
+  private static discovered : SCG.HashSet[System.Reflection.Assembly]=SCG.HashSet();
+
+  // Discovery reads signatures only. User constructors run after all registry
+  // locks are released, and only for a matching closed profile.
+  public static Discover(assembly : System.Reflection.Assembly) : void
+  {
+    when(assembly==null) throw System.ArgumentNullException("assembly");
+    lock(discoveryGate)
+    {
+      when(discovered.Contains(assembly)) return;
+      mutable types : array[System.Type]=null;
+      try {types=assembly.GetTypes();}
+      catch { | error is System.Reflection.ReflectionTypeLoadException => types=error.Types; }
+      def pending : SCG.List[string * GenericAccessTemplate]=SCG.List();
+      foreach(type in types)
+        when(type!=null && typeof(GenericAccessAdapter).IsAssignableFrom(type) && !type.IsAbstract)
+        {
+          def markers=type.GetCustomAttributes(typeof(Nemerle.Internal.GenericAccessRegistrationAttribute),false);
+          when(markers.Length==1)
+          {
+            def marker=markers[0] :> Nemerle.Internal.GenericAccessRegistrationAttribute;
+            def signature=type.GetMethod("_N_Profile",System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static
+              | System.Reflection.BindingFlags.DeclaredOnly);
+            when(System.String.IsNullOrEmpty(marker.Operation) || System.String.IsNullOrEmpty(marker.Scheme)
+              || signature==null || signature.IsGenericMethod || signature.GetParameters().Length==0
+              || type.GetConstructor(System.Type.EmptyTypes)==null)
+              throw System.InvalidOperationException("Invalid generated generic access registration: "+type.FullName);
+            pending.Add((marker.Operation,GenericAccessTemplate(type,marker.Scheme,signature)));
+          }
+        }
+      lock(gate)
+        foreach((operation,template) in pending)
+        {
+          mutable group;
+          unless(templates.TryGetValue(operation,out group))
+          {group=SCG.List();templates.Add(operation,group);}
+          group.Add(template);
+        }
+      _=discovered.Add(assembly);
+    }
+  }
+
+  public static Resolve(constructor : System.Type, operation : string,
+                        arguments : array[System.Type], result : System.Type) : GenericAccessAdapter
+  {
+    when(constructor==null) throw System.ArgumentNullException("constructor");
+    when(System.String.IsNullOrEmpty(operation)) throw System.ArgumentException("An operation signature is required.","operation");
+    when(arguments==null) throw System.ArgumentNullException("arguments");
+    when(result==null) throw System.ArgumentNullException("result");
+    foreach(argument in arguments) when(argument==null) throw System.ArgumentException("A profile argument type is missing.","arguments");
+    def profile=GenericAccessProfile(constructor,operation,arguments,result);
+    lock(gate)
+    {
+      mutable retained;
+      when(profiles.TryGetValue(profile,out retained)) return retained;
+    }
+    foreach(assembly in System.AppDomain.CurrentDomain.GetAssemblies()) Discover(assembly);
+    mutable candidates : array[GenericAccessTemplate]=null;
+    lock(gate)
+    {
+      mutable group;
+      candidates=if(templates.TryGetValue(operation,out group)) group.ToArray() else array(0);
+    }
+    mutable selected : System.Type=null;
+    mutable scheme : string=null;
+    foreach(candidate in candidates)
+    {
+      def closed=candidate.Close(profile);
+      when(closed!=null)
+      {
+        when(selected!=null && scheme!=candidate.Scheme)
+          throw System.InvalidOperationException("Conflicting generic access schemes: "+operation);
+        when(selected==null) {selected=closed;scheme=candidate.Scheme;}
+      }
+    }
+    when(selected==null) throw System.InvalidOperationException("Missing generic access profile: "+operation);
+    def created=System.Activator.CreateInstance(selected) :> GenericAccessAdapter;
+    lock(gate)
+    {
+      mutable retained;
+      if(profiles.TryGetValue(profile,out retained)) retained
+      else {profiles.Add(profile,created);created}
+    }
+  }
+
+  // Use actual CLR Type identities, including their assembly load context. A
+  // registration never replaces an adapter already retained by a compiled call.
+  public static Register(constructor : System.Type, operation : string,
+                         adapter : GenericAccessAdapter) : void
+  {
+    when (constructor == null) throw System.ArgumentNullException("constructor");
+    when (System.String.IsNullOrEmpty(operation)) throw System.ArgumentException("An operation signature is required.", "operation");
+    when (adapter == null) throw System.ArgumentNullException("adapter");
+    lock (gate)
+    {
+      def key = (constructor, operation);
+      mutable existing;
+      if (entries.TryGetValue(key, out existing))
+      {
+        unless (System.Object.ReferenceEquals(existing, adapter))
+          throw System.InvalidOperationException("Conflicting generic access registration: " + operation);
+      }
+      else entries.Add(key, adapter);
+    }
+  }
+
+  public static Resolve(constructor : System.Type, operation : string) : GenericAccessAdapter
+  {
+    when (constructor == null) throw System.ArgumentNullException("constructor");
+    when (System.String.IsNullOrEmpty(operation)) throw System.ArgumentException("An operation signature is required.", "operation");
+    lock (gate)
+    {
+      mutable adapter;
+      if (entries.TryGetValue((constructor, operation), out adapter)) adapter
+      else throw System.InvalidOperationException("Missing generic access registration: " + operation)
+    }
+  }
+}

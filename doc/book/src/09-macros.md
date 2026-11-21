@@ -192,6 +192,78 @@ hello from Robot
 `WithTypedMembers` runs when member types are known, so a macro can inspect them. `[Record]` is an attribute macro of
 this kind.
 
+## Macro zones
+
+`<{ ... }>` delimits a macro zone. Its meaning depends on its position: inside an expression or a function it is a
+block with local bindings; at a file or type declaration position it contributes declarations at that position.
+
+```nemerle
+<{ Answer():int { 42 } }>
+def value = <{ def x = Answer(); x + 1 }>;
+System.Console.WriteLine(value)
+```
+
+```text
+43
+```
+
+Macros inside the zone use ordinary visibility and `using`. A zone does not make an unimported macro visible.
+Existing quotation and splice syntax, `<[ ... ]>` and `$e`, keeps its separate meaning. Expanded code is checked
+as ordinary Nemerle code in the position where the zone appears.
+
+### Owning a zone's syntax
+
+A provider marked `[Nemerle.Internal.MacroZone]` receives the zone before its contents are parsed as ordinary
+Nemerle. Its two parameters are a `MacroZoneContext` and the raw `Token` brace group, with the provider's name
+removed. The provider can construct an expression AST, insert member ASTs, or return replacement token groups.
+It lives in a compiled macro library and is opened with the library's ordinary `using`.
+
+```nemerle,lib=zone_dsl
+// ncc: -r:{toolchain}/Nemerle.Compiler.dll
+// file: zone_dsl.n
+using Nemerle.Compiler;
+using Nemerle.Compiler.macro_zones;
+
+[Nemerle.Internal.MacroZone]
+macro answer(context, body)
+{
+  _ = body;
+  if (context.Position == MacroZonePosition.Expression)
+    MacroZoneExpansion.Expression(<[ 42 ]>)
+  else
+    MacroZoneExpansion.Members([
+      <[ decl: public $(context.UseSite("Answer") : name)():int { 42 } ]>
+    ])
+}
+```
+
+```nemerle
+// ncc: -r:{chapter}/zone_dsl.dll
+using zone_dsl;
+
+<{ answer declarations go here !! }>
+def value = <{ answer different syntax here !! }>;
+System.Console.WriteLine(Answer() + value)
+```
+
+```text
+84
+```
+
+`context.Position` distinguishes file, member, and expression insertion. An expression position requires an
+expression result; a member position requires members. File positions accept members or top-level expressions.
+`MacroZoneExpansion.Tokens(context.ParseTokens(text))` sends replacement tokens through normal parsing.
+`context.ParseExpression(body)` parses a raw fragment using the caller's bindings, including local variables.
+Quotations retain definition-site hygiene; `context.UseSite(name)` deliberately introduces a name visible to the
+caller. Return fresh AST nodes for each expansion, as with ordinary macros.
+
+Providers add no keywords to surrounding Nemerle code. A normal function, lambda, or macro may have the same name.
+Two visible providers with the same name are ambiguous; qualify the selection, for example
+`<{ zone_dsl.answer ... }>`. The normal lexer still groups strings, comments, and balanced delimiters inside the
+zone. Provider failures are reported at the zone, and the language server recognizes the provider name as a macro
+with hover and definition navigation. Parser-stage providers run before typing; emit ordinary macro calls when
+part of the expansion needs the existing typed-macro phases.
+
 ## Macros and the license
 
 Macros change the language. This fork's license therefore asks that a distributed macro library, and any macro or

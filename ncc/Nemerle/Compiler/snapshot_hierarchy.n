@@ -1,0 +1,272 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.subst;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+internal sealed class SnapshotDefinition
+{
+  public Source : TypeBuilder;
+  public Companion : TypeBuilder;
+  public mutable Prepared : bool;
+  public mutable Bound : bool;
+  public mutable Complete : bool;
+  public mutable Filling : bool;
+  public mutable Filled : bool;
+  public this(source : TypeBuilder, companion : TypeBuilder)
+  {Source=source;Companion=companion;}
+}
+
+// Reserve the entire inheritance/type-argument graph before binding it. A
+// recursive generic argument may refer to another snapshot's parameters while
+// neither class has members yet. This follows the ordinary source-type phases.
+internal sealed class SnapshotHierarchy
+{
+  manager : ManagerClass;
+  schemas : SCG.Dictionary[TypeInfo,TypeInfo];
+  failed : SCG.HashSet[TypeInfo];
+  marker : TypeInfo->bool;
+  failures : SCG.Dictionary[TypeInfo,string]=SCG.Dictionary();
+  public Definitions : SCG.Dictionary[TypeInfo,SnapshotDefinition]=SCG.Dictionary();
+
+  public this(manager : ManagerClass, schemas : SCG.Dictionary[TypeInfo,TypeInfo],
+              failed : SCG.HashSet[TypeInfo], marker : TypeInfo->bool)
+  {this.manager=manager;this.schemas=schemas;this.failed=failed;this.marker=marker;}
+
+  Inherited(type : TypeInfo) : bool
+  {!type.IsValueType && type.BaseType!=null && type.BaseType.FullName!="System.Object"}
+
+  Reject(type : TypeInfo, reason : string, report : string->void) : TypeInfo
+  {
+    failures[type]=reason;
+    _=failed.Add(type);
+    report(reason);
+    null
+  }
+
+  public ReportFailure(type : TypeInfo, report : string->void) : void
+  {
+    mutable reason;
+    if(failures.TryGetValue(type,out reason)) report(reason)
+    else report("copy needs an immutable snapshot representation for "+type.FullName);
+  }
+
+  Raw(type : TypeInfo, report : string->void) : TypeInfo
+  {
+    mutable cached;
+    when(schemas.TryGetValue(type,out cached)) return cached;
+    when(failed.Contains(type)) return null;
+    unless(type is TypeBuilder)
+      match(type.LookupMember("_N_ImmutableSnapshot").Find((member : IMember)=>
+        member is TypeInfo && member.DeclaringType.Equals(type)))
+      {
+        | Some(companion is TypeInfo) when marker(companion) =>
+          schemas.Add(type,companion);return companion;
+        | _ =>
+          return Reject(type,"copy needs an immutable snapshot representation for "+type.FullName,report);
+      }
+    unless(!type.IsInterface && type.BaseType!=null)
+    {
+      return Reject(type,"copy needs an immutable snapshot representation for "+type.FullName,report);
+    }
+    match(manager.CoreEnv.LookupType(["System","IDisposable"]))
+    {
+      | Some(resource) when type.IsDerivedFrom(resource) =>
+        return Reject(type,"a resource is reference-only and cannot be copied into an immutable snapshot",report);
+      | _ => ();
+    }
+    when(type.GetMembers(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic
+      | System.Reflection.BindingFlags.DeclaredOnly).Exists(member=>member.Name=="Finalize"))
+    {
+      return Reject(type,"a finalizable resource is reference-only and cannot be copied into an immutable snapshot",report);
+    }
+    def owner=type :> TypeBuilder;
+    when(owner.TyManager.IsEmitting)
+    {
+      def prepare(parent : TypeBuilder) : void
+      {
+        when(parent.DeclaringType is TypeBuilder) prepare(parent.DeclaringType :> TypeBuilder);
+        parent.TyManager.EnsureEmitProgress(parent);
+      }
+      prepare(owner);
+    }
+    when(owner.LookupMember("_N_ImmutableSnapshot").Exists(member=>member.DeclaringType.Equals(owner)))
+    {
+      return Reject(type,"the reserved immutable snapshot companion name is already defined",report);
+    }
+    def name=Name("_N_ImmutableSnapshot",0,owner.GlobalEnv);
+    mutable parameters=owner.ParsedDeclaration.typarms;
+    def originals=if(parameters==null) [] else parameters.tyvars;
+    mutable index=0;
+    def images=owner.Typarms.Map(_=>
+    {
+      mutable generated="";
+      do {generated="_N_SnapshotParameter_"+index.ToString();index++;}
+      while(originals.Exists(parameter=>parameter.GetName().Id==generated));
+      Splicable.Name(Name(generated,0,owner.GlobalEnv)) : Splicable
+    });
+    def constraints=if(parameters==null) [] else parameters.constraints;
+    def declaration = <[ decl:
+      [Nemerle.Internal.SnapshotOf]
+      public class $(name : name) [..$(originals+images)] where ..$constraints {}
+    ]> :> ClassMember.TypeDeclaration;
+    when(type.IsSealed || type.IsValueType) declaration.td.modifiers.mods |= NemerleModifiers.Sealed;
+    when(type.IsAbstract) declaration.td.modifiers.mods |= NemerleModifiers.Abstract;
+    def companion=owner.DefineNestedType(declaration,false);
+    companion.DisableImplicitConstructor();
+    schemas.Add(type,companion);
+    Definitions.Add(type,SnapshotDefinition(owner,companion));
+    when(Inherited(type))
+    {
+      def parent=Raw(type.BaseType,report);
+      when(parent==null || parent.IsSealed)
+      {
+        return Reject(type,"copy needs an extensible immutable snapshot representation for base "+type.BaseType.FullName,report);
+      }
+      foreach(argument in owner.parent_type.args) Collect(argument,report);
+    }
+    companion
+  }
+
+  Collect(type : TypeVar, report : string->void) : void
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef) => ();
+      | Some(FixedType.Class(info,arguments)) =>
+        when(schemas.ContainsValue(info) || marker(info)) return;
+        when(Nemerle.Compiler.ownership.Ownership.ImmutableType(type)) return;
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(frozen) when frozen.Equals(info) => return;
+          | _ => ();
+        }
+        _=Raw(info,report);
+        foreach(argument in arguments) Collect(argument,report);
+      | Some(FixedType.Tuple(elements)) => foreach(element in elements) Collect(element,report);
+      | Some(FixedType.Array(element,1)) => Collect(element,report);
+      | _ => report("copy needs a known immutable representation in an inherited type argument");
+    }
+  }
+
+  Image(type : TypeVar, definition : SnapshotDefinition, report : string->void) : TypeVar
+  {
+    when(Nemerle.Compiler.ownership.Ownership.ImmutableType(type)) return type;
+    match(type.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef(parameter)) =>
+        mutable index=0;
+        foreach(original in definition.Companion.Typarms.FirstN(definition.Source.TyparmsCount))
+        {
+          when(original.Equals(parameter))
+            return FixedType.StaticTypeVarRef(definition.Companion.Typarms.Nth(definition.Source.TyparmsCount+index));
+          index++;
+        }
+        report("copy needs a known immutable representation for generic parameter "+type);
+        manager.InternalType.Object
+      | Some(FixedType.Array(element,1)) =>
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(frozen) => FixedType.Class(frozen,[Image(element,definition,report)])
+          | _ => report("this runtime has no immutable snapshot support");manager.InternalType.Object
+        }
+      | Some(FixedType.Tuple(elements)) => FixedType.Tuple(elements.Map(element=>Image(element,definition,report)))
+      | Some(FixedType.Class(info,arguments)) =>
+        when(schemas.ContainsValue(info) || marker(info)) return type;
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(frozen) when frozen.Equals(info) => return type;
+          | _ => ();
+        }
+        mutable companion;
+        unless(schemas.TryGetValue(info,out companion))
+        {
+          report("copy needs an immutable snapshot representation for "+info.FullName);
+          return manager.InternalType.Object;
+        }
+        Instantiate(info,companion,arguments,argument=>Image(argument,definition,report))
+      | _ => report("copy needs a known immutable representation in an inherited type argument");manager.InternalType.Object
+    }
+  }
+
+  public Instantiate(source : TypeInfo, companion : TypeInfo, arguments : list[TypeVar], map : TypeVar->TypeVar) : TypeVar
+  {
+    mutable index=0;
+    def images=arguments.Map(argument=>
+    {
+      def parameter=source.Typarms.Nth(index);index++;
+      if(parameter.RequiresImmutable) argument else map(argument)
+    });
+    FixedType.Class(companion,arguments+images)
+  }
+
+  public Ensure(type : TypeInfo, report : string->void) : TypeInfo
+  {
+    def result=Raw(type,report);
+    when(result==null) return null;
+    def batch : SCG.List[SnapshotDefinition]=SCG.List();
+    foreach(definition in Definitions.Values)
+      unless(definition.Complete)
+      {
+        unless(definition.Prepared)
+        {
+          definition.Companion.PrepareDefinedClassEnvironment();
+          definition.Prepared=true;
+        }
+        batch.Add(definition);
+      }
+    foreach(definition in batch)
+      when(Inherited(definition.Source))
+      {
+        def substitution=Subst();
+        NList.Iter2(definition.Source.Typarms,
+          definition.Companion.Typarms.FirstN(definition.Source.TyparmsCount),
+          (from,to)=>substitution.Add(from,FixedType.StaticTypeVarRef(to)));
+        def parent=substitution.Apply(definition.Source.parent_type).Fix() :> FixedType.Class;
+        mutable parentSchema;
+        when(schemas.TryGetValue(parent.tycon,out parentSchema))
+        {
+          def target=Instantiate(parent.tycon,parentSchema,parent.args,argument=>Image(argument,definition,report));
+          (definition.Companion.ParsedDeclaration :> TopDeclaration.Class).t_extends=[PExpr.TypedType(target)];
+        }
+      }
+    def bind(definition : SnapshotDefinition) : void
+    {
+      unless(definition.Bound)
+      {
+        mutable parent;
+        when(Inherited(definition.Source) && Definitions.TryGetValue(definition.Source.BaseType,out parent)) bind(parent);
+        definition.Companion.BindDefinedClassHierarchy();definition.Bound=true;
+      }
+    }
+    foreach(definition in batch) bind(definition);
+    // Inheritance can mention a snapshot that is not a nominal parent (for
+    // example Parent[BoxSnapshot[T]]). Give every referenced type and parameter
+    // its CLR builder before any inheritance clause asks for a System.Type.
+    foreach(definition in batch)
+      when(definition.Companion.TyManager.IsEmitting) definition.Companion.CreateEmitBuilder();
+    def complete(definition : SnapshotDefinition) : void
+    {
+      unless(definition.Complete)
+      {
+        mutable parent;
+        when(Inherited(definition.Source) && Definitions.TryGetValue(definition.Source.BaseType,out parent)) complete(parent);
+        definition.Companion.CompleteDefinedClass();definition.Complete=true;
+        unless(definition.Companion.LookupMemberAvailable)
+          throw System.InvalidOperationException("Immutable snapshot declaration "+definition.Companion.FullName
+            +" has no members at phase "+definition.Companion.TyManager.run_phase.ToString());
+      }
+    }
+    foreach(definition in batch) complete(definition);
+    result
+  }
+
+}

@@ -66,9 +66,10 @@ def step(name, command, env=None, required=True):
     text = log.read_text(errors='replace')
     scratch.extend(re.findall(r'/tmp/nemerle-[\w.-]+', text))
     passes = [l for l in text.splitlines() if l.startswith('PASS')]
-    status = 'ok' if rc == 0 else 'FAILED'
+    skipped = rc == 77 and not required
+    status = 'SKIP' if skipped else 'ok' if rc == 0 else 'FAILED'
     print('%-22s %-6s %5.0fs  %s' % (name, status, time.time() - started, (passes[-1][:90] if passes else '')), flush=True)
-    if rc != 0:
+    if rc != 0 and not skipped:
         failures.append(name)
         print('   see', log, flush=True)
         if required: finish()
@@ -79,6 +80,10 @@ def finish():
     for path in set(scratch):
         path = pathlib.Path(path)
         while path.parent != pathlib.Path('/tmp'): path = path.parent
+        # Build logs can mention the caller's own --output/--boot paths.
+        # Those are not disposable scratch directories, even under /tmp.
+        if any(path == keep or path in keep.parents for keep in (out, boot, refs)):
+            continue
         shutil.rmtree(path, ignore_errors=True)
     if failures:
         print('\nFAILED:', ', '.join(failures)); sys.exit(1)
@@ -147,6 +152,22 @@ suites = [
     ('scripting', ['check-scripting.py', '--toolchain', T, '--references', T / 'references']),
     ('script-imports', ['check-script-imports.py', '--toolchain', T, '--server', out / 'lsp/nemerle-lsp']),
     ('type-flow', ['check-type-flow.py', '--toolchain', T]),
+    ('pseudo-declarations', ['check-pseudo-declarations.py', '--toolchain', T]),
+    ('macro-zones', ['check-macro-zones.py', '--toolchain', T, '--server', out / 'lsp/nemerle-lsp']),
+    ('language-runtime', ['check-language-runtime.py', '--toolchain', T]),
+    ('ownership', ['check-ownership.py', '--toolchain', T]),
+    ('immutable-policies', ['check-immutable-policies.py', '--toolchain', T]),
+    ('ownership-resources', ['check-ownership-resources.py', '--toolchain', T]),
+    ('ownership-contracts', ['check-ownership-contracts.py', '--toolchain', T]),
+    ('ownership-dispatch', ['check-ownership-dispatch.py', '--toolchain', T]),
+    ('snapshots', ['check-snapshots.py', '--toolchain', T]),
+    ('cell-references', ['check-cell-references.py', '--toolchain', T]),
+    ('nonlocal-references', ['check-nonlocal-references.py', '--toolchain', T]),
+    ('synchronization', ['check-synchronization.py', '--toolchain', T]),
+    ('effect-formulas', ['check-effect-formulas.py', '--toolchain', T]),
+    ('effects', ['check-effects.py', '--toolchain', T]),
+    ('effects-incremental', ['check-effects-incremental.py', '--toolchain', T]),
+    ('effect-scaling', ['check-effect-scaling.py', '--toolchain', T]),
     ('extend', ['check-extend.py', '--toolchain', T]),
     ('extensions', ['check-extensions.py', '--toolchain', T]),
     ('casts', ['check-casts.py', '--toolchain', T, '--references', R]),

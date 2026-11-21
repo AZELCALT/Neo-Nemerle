@@ -1,0 +1,204 @@
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.kind_inference;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+// Constructor application is structural. The CLR carrier preserves its head
+// and argument separately, so inference can solve F rather than erasing it to
+// an object with unrelated get/set methods.
+internal module HigherKinds
+{
+  public Applied(carrier : TypeInfo, constructor : TypeVar, argument : TypeVar) : FixedType
+  {
+    def result=FixedType.Class(carrier,[constructor,argument]);
+    result.IsConstructorApplication=true;
+    result
+  }
+  public IsApplication(type : TypeVar) : bool
+  {match(type.Hint)
+    { | Some(FixedType.Class(info,[_,_])) => info.FullName=="Nemerle.generic_access_runtime.Application" | _ => false }}
+
+  public ContainsApplication(type : TypeVar) : bool
+  {
+    when(IsApplication(type)) return true;
+    match(type.Hint)
+    {
+      | Some(FixedType.Class(_,arguments)) | Some(FixedType.Tuple(arguments)) => arguments.Exists(ContainsApplication)
+      | Some(FixedType.Fun(from,to)) => ContainsApplication(from) || ContainsApplication(to)
+      | Some(FixedType.Array(element,_)) | Some(FixedType.Ref(element)) | Some(FixedType.Out(element)) => ContainsApplication(element)
+      | _ => false
+    }
+  }
+
+  static NativeApplication(manager : ManagerClass, native : TypeVar) : TypeVar
+  {
+    match(native.Hint,manager.CoreEnv.LookupType(["Nemerle","generic_access_runtime","Application"]))
+    {
+      | (Some(FixedType.Class(info,arguments)),Some(carrier))
+          when !arguments.IsEmpty && !IsApplication(native) =>
+        mutable result=Witness(manager,info);
+        foreach(argument in arguments) result=Applied(carrier,result,argument);
+        result
+      | (Some(FixedType.Array(element,rank)),Some(carrier)) =>
+        match(manager.CoreEnv.LookupType(["System","Array"]))
+        {
+          | Some(arrayType) => Applied(carrier,Witness(manager,arrayType,rank),element)
+          | _ => null
+        }
+      | _ => null
+    }
+  }
+
+  public NativeType(manager : ManagerClass, applied : TypeVar) : TypeVar
+  {
+    def collect(type : TypeVar, arguments : list[TypeVar]) : TypeVar
+    {
+      match(type.Hint)
+      {
+        | Some(FixedType.Class(info,[head,argument])) when IsApplication(type) =>
+          collect(head,argument::arguments)
+        | Some(FixedType.Class(info,[])) =>
+          match(Definition(manager,info))
+          {
+            | Some((_,rank)) when rank>0 && arguments.Length==1 => FixedType.Array(arguments.Head,rank)
+            | Some((native,0)) when native.TyparmsCount==arguments.Length => FixedType.Class(native,arguments)
+            | _ => null
+          }
+        | _ => null
+      }
+    }
+    collect(applied,[])
+  }
+
+  public TryCast(manager : ManagerClass, value : TExpr, target : TypeVar) : TExpr
+  {
+    if(IsApplication(target) && !IsApplication(value.Type))
+    {
+      def applied=NativeApplication(manager,value.Type);
+      when(applied!=null && target.TryUnify(applied))
+      {
+        target.ForceUnify(applied);
+        return TExpr.TypeConversion(value.Location,target,value,target,ConversionKind.HigherKindPack());
+      }
+      def imported=NativeType(manager,target);
+      when(imported!=null && value.Type.TryRequire(imported))
+      {
+        value.Type.ForceRequire(imported);
+        return TExpr.TypeConversion(value.Location,target,value,target,ConversionKind.HigherKindPack());
+      }
+    }
+    else when(IsApplication(value.Type) && !IsApplication(target))
+    {
+      def native=NativeType(manager,value.Type);
+      when(native!=null && native.TryRequire(target))
+      {
+        native.ForceRequire(target);
+        return TExpr.TypeConversion(value.Location,target,value,target,ConversionKind.HigherKindUnpack());
+      }
+    }
+    null
+  }
+
+  static witnesses : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SCG.Dictionary[TypeInfo * int,TypeBuilder]]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  static Definition(manager : ManagerClass, witness : TypeInfo) : option[TypeInfo * int]
+  {
+    def table=witnesses.GetValue(manager,_=>SCG.Dictionary());
+    lock(table)
+      foreach(pair in table) when(pair.Value.Equals(witness)) return Some(pair.Key);
+    when(witness is TypeBuilder) return None();
+    def library=witness.GetLibraryReference();
+    when(library==null) return None();
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","HigherKindConstructorAttribute"]))
+    {
+      | Some(marker) =>
+        foreach(attribute in witness.SystemType.GetCustomAttributesData())
+          when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==2)
+            match(attribute.ConstructorArguments[0].Value,attribute.ConstructorArguments[1].Value)
+            {
+              | (definition is System.Type,rank is int) when rank>=0 =>
+                return Some((library.TypeInfoOfType(definition),rank));
+              | _ => Message.Error(witness.Location,"invalid higher-kind constructor witness metadata");
+            }
+      | _ => ();
+    }
+    None()
+  }
+
+  public Witness(manager : ManagerClass, native : TypeInfo, rank : int=0) : TypeVar
+  {
+    def table=witnesses.GetValue(manager,_=>SCG.Dictionary());
+    lock(table)
+    {
+      mutable witness;
+      unless(table.TryGetValue((native,rank),out witness))
+      {
+        // Keep witnesses outside user classes: nesting here would accidentally
+        // capture the enclosing class's generic parameters.
+        def scope=manager.CoreEnv.EnterIntoNamespace(["_N_HigherKinds"]);
+        def name=Name("Constructor_"+manager.GetNewId().ToString(),0,scope);
+        def definition=PExpr.TypedType(FixedType.Class(native,[]));
+        witness=scope.Define(<[ decl:
+          [Nemerle.Internal.HigherKindConstructor(typeof($definition),$(rank : int))]
+          public sealed class $(name : name) {}
+        ]>);
+        table.Add((native,rank),witness);
+        witness.Compile();
+      }
+      FixedType.Class(witness,[])
+    }
+  }
+
+  public Kind(manager : ManagerClass, type : TypeVar) : TypeKind
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef(parameter)) => parameter.ParameterKind
+      | Some(FixedType.Class(info,[])) =>
+        match(Definition(manager,info))
+        {
+          | Some((_,rank)) when rank>0 => TypeKind.Arrow(TypeKind.Value(),TypeKind.Value())
+          | Some((native,_)) => KindSolver.Constructor(native.Typarms.Map(parameter=>parameter.ParameterKind))
+          | _ => TypeKind.Value()
+        }
+      | Some(FixedType.Class(info,[constructor,argument]) as application)
+          when application.IsConstructorApplication && info.FullName == "Nemerle.generic_access_runtime.Application" =>
+        def result=TypeKind.Variable(manager.GetNewId());
+        _=manager.Solver.Kinds.Require(Kind(manager,constructor),
+          TypeKind.Arrow(Kind(manager,argument),result),Location.Default);
+        result
+      | _ => TypeKind.Value()
+    }
+  }
+
+  public Apply(manager : ManagerClass, parameter : StaticTypeVar,
+               arguments : list[TypeVar], location : Location) : TypeVar
+  {
+    mutable applied : TypeVar=FixedType.StaticTypeVarRef(parameter);
+    mutable kind=parameter.ParameterKind;
+    foreach(argument in arguments)
+    {
+      def result=TypeKind.Variable(manager.GetNewId());
+      _=manager.Solver.Kinds.Require(kind,TypeKind.Arrow(Kind(manager,argument),result),location);
+      match(manager.CoreEnv.LookupType(["Nemerle","generic_access_runtime","Application"]))
+      {
+        | Some(carrier) => applied=Applied(carrier,applied,argument);
+        | None =>
+          Message.Error(location,"the runtime does not provide higher-kind constructor applications");
+      }
+      kind=result;
+    }
+    applied
+  }
+}

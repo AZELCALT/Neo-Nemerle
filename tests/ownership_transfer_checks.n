@@ -1,0 +1,190 @@
+using lib.Nemerle.ownership_runtime;
+using Nemerle.Imperative;
+
+Reject(action : void -> void) : void
+{
+  mutable rejected=false;
+  try { action(); }
+  catch { | _ is System.InvalidOperationException => rejected=true; }
+  unless(rejected) throw System.Exception("invalid ownership transfer was accepted");
+}
+
+Reject(() => OwnershipTransfer.Accept("unframed"));
+def outer=OwnershipTransfer.Begin("outer");
+try
+{
+  def inner=OwnershipTransfer.Begin("inner");
+  try
+  {
+    Reject(() => outer.Dispose());
+    Reject(() => OwnershipTransfer.Accept("outer"));
+    unless(!inner.Accepted && !outer.Accepted) throw System.Exception("the wrong call claimed ownership");
+    OwnershipTransfer.Accept("inner");
+    unless(inner.Accepted && !outer.Accepted) throw System.Exception("nested acceptance was not isolated");
+    Reject(() => OwnershipTransfer.Accept("inner"));
+  }
+  finally inner.Dispose();
+  // A different thread cannot claim or close the caller's live transfer.
+  System.Threading.Tasks.Task.Run(() =>
+  {
+    Reject(() => OwnershipTransfer.Accept("outer"));
+    Reject(() => outer.Dispose());
+  }).GetAwaiter().GetResult();
+  unless(!outer.Accepted) throw System.Exception("ownership was accepted on a different thread");
+  OwnershipTransfer.Accept("outer");
+  unless(outer.Accepted) throw System.Exception("the outer handoff was not restored");
+}
+finally outer.Dispose();
+outer.Dispose();
+Reject(() => OwnershipTransfer.Accept("outer"));
+
+def failed=OwnershipTransfer.Begin("entry-failed");
+try
+{
+  try { throw System.TypeInitializationException("Broken",System.Exception()); }
+  catch { | _ is System.TypeInitializationException => (); }
+  when(failed.Accepted) throw System.Exception("a call which never entered its body took ownership");
+}
+finally failed.Dispose();
+class ReturnedResource:System.IDisposable
+{
+  public static mutable Drops:int=0;
+  public Dispose():void { Drops++; }
+}
+
+// A partial move transfers one component; cleanup retains the other component.
+def components=(ReturnedResource(),ReturnedResource());
+def remainder=OwnershipRemainder.Create();
+remainder.Move("#0");
+remainder.Drop(components);
+unless(ReturnedResource.Drops==1) throw System.Exception("partial tuple cleanup lost a sibling or dropped the moved resource");
+components[0].Dispose();
+unless(ReturnedResource.Drops==2) throw System.Exception("the transferred component did not retain independent cleanup");
+ReturnedResource.Drops=0;
+
+def capture=OwnershipCapture[ReturnedResource].Create(ReturnedResource());
+def closureState=OwnershipClosureState.Create();
+closureState.Add(capture);
+closureState.Activate();
+def invocation=closureState.Enter();
+Reject(()=>{_=closureState.Enter();});
+Reject(()=>closureState.Dispose());
+invocation.Dispose();
+invocation.Dispose();
+def nextInvocation=closureState.Enter();
+nextInvocation.Dispose();
+closureState.Dispose();
+closureState.Dispose();
+unless(ReturnedResource.Drops==1) throw System.Exception("closure captures were not disposed exactly once");
+mutable closedInvocation=false;
+try { _=closureState.Enter(); }
+catch { | _ is System.ObjectDisposedException => closedInvocation=true; }
+unless(closedInvocation) throw System.Exception("a disposed closure was invoked");
+ReturnedResource.Drops=0;
+
+def onceCapture=OwnershipCapture[ReturnedResource].Create(ReturnedResource());
+def onceState=OwnershipClosureState.Create();
+onceState.Add(onceCapture);
+onceState.Activate();
+def onceLease=onceState.Enter();
+mutable movedCapture=onceCapture.Value;
+onceCapture.Live=false;
+onceLease.Dispose();
+Reject(()=>{_=onceState.Enter();});
+onceState.Dispose();
+unless(ReturnedResource.Drops==0) throw System.Exception("closure cleanup disposed a moved capture");
+movedCapture.Dispose();
+unless(ReturnedResource.Drops==1) throw System.Exception("a moved closure capture lost its independent owner");
+ReturnedResource.Drops=0;
+
+[Nemerle.Internal.OwnershipRule("owned")]
+class FieldOwner {}
+class FieldBundle
+{
+  [Nemerle.Internal.OwnershipField(typeof(FieldOwner))]
+  public mutable Item:ReturnedResource=ReturnedResource();
+}
+def bundle=FieldBundle();
+def fields=OwnershipRemainder.Create();
+def path=(typeof(FieldBundle).FullName :> string).Replace('+','.')+"::Item";
+fields.Move(path);
+mutable transferred=bundle.Item;
+bundle.Item=ReturnedResource();
+fields.DropPath(transferred,path);
+unless(ReturnedResource.Drops==0) throw System.Exception("replacement disposed a transferred field");
+fields.Drop(bundle);
+unless(ReturnedResource.Drops==1) throw System.Exception("replacement failed to restore owned field cleanup");
+transferred.Dispose();
+unless(ReturnedResource.Drops==2) throw System.Exception("field transfer lost its cleanup");
+ReturnedResource.Drops=0;
+
+def claimed=OwnershipResultTransfer.Begin("claimed");
+def resource=ReturnedResource();
+try
+{
+  _=OwnershipResultTransfer.Publish("claimed",resource);
+  claimed.Claim();
+}
+finally claimed.Dispose();
+unless(ReturnedResource.Drops==0) throw System.Exception("a claimed result was disposed");
+resource.Dispose();
+
+def abandoned=OwnershipResultTransfer.Begin("abandoned");
+try { _=OwnershipResultTransfer.Publish("abandoned",ReturnedResource()); }
+finally abandoned.Dispose();
+abandoned.Dispose();
+unless(ReturnedResource.Drops==2) throw System.Exception("an abandoned result was not disposed exactly once");
+
+def missing=OwnershipResultTransfer.Begin("missing");
+try { Reject(()=>missing.Claim()); }
+finally missing.Dispose();
+
+def replaced=OwnershipResultTransfer.Begin("replaced");
+try
+{
+  _=OwnershipResultTransfer.Publish("replaced",ReturnedResource());
+  _=OwnershipResultTransfer.Publish("replaced",ReturnedResource());
+  unless(ReturnedResource.Drops==3) throw System.Exception("replacing a result lost its cleanup");
+}
+finally replaced.Dispose();
+unless(ReturnedResource.Drops==4) throw System.Exception("the replacement result leaked");
+Reject(()=>{_=OwnershipResultTransfer.Publish("unframed",ReturnedResource());});
+unless(ReturnedResource.Drops==5) throw System.Exception("an unframed result leaked");
+
+class DispatchBase
+{
+  [Nemerle.Internal.OwnershipMethod("dispatch-base")]
+  public virtual Take():void {OwnershipTransfer.Accept("dispatch-base");}
+}
+class DispatchChild:DispatchBase
+{
+  [Nemerle.Internal.OwnershipMethod("dispatch-child")]
+  public override Take():void {OwnershipTransfer.Accept("dispatch-child");}
+  public CallBase():void {base.Take();}
+}
+class UncheckedChild:DispatchBase
+{
+  public override Take():void {throw System.Exception("an unchecked target ran");}
+}
+def slot=typeof(DispatchBase).GetMethod("Take");
+def receiver=DispatchChild();
+def dispatched=OwnershipTransfer.Begin(slot,receiver,true);
+try
+{
+  receiver.Take();
+  unless(dispatched.Accepted) throw System.Exception("the actual override did not accept its transfer");
+}
+finally dispatched.Dispose();
+def direct=OwnershipTransfer.Begin(slot,receiver,false);
+try
+{
+  receiver.CallBase();
+  unless(direct.Accepted) throw System.Exception("an explicit base call resolved to its override");
+}
+finally direct.Dispose();
+Reject(()=>{_=OwnershipTransfer.Begin(slot,UncheckedChild(),true);});
+def afterRejection=OwnershipTransfer.Begin("after-rejection");
+try {OwnershipTransfer.Accept("after-rejection");}
+finally afterRejection.Dispose();
+
+System.Console.WriteLine("ownership transfer checks passed");

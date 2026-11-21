@@ -75,6 +75,760 @@ A name keeps its kind: a `def` is not bound again as a `mutable`, nor the other 
 without a type can even be given a value of another type later; that comes at the end of this chapter, in
 [Values of several types](#values-of-several-types).
 
+## Ownership-qualified locals
+
+A `rule` gives a name to one ownership policy. Its body contains exactly one of
+`owned;`, `shared;`, or `exclusive;`. A `decl` uses that rule on a local binding
+and always states a fixed type:
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+rule Writer { exclusive; }
+
+Run() : void {
+  decl values[Owner] : array[int] = array[41];
+  {
+    decl view[Reader] : array[int] = values;
+    System.Console.WriteLine(view[0]);
+  }
+  {
+    decl edit[Writer] : array[int] = values;
+    edit[0] = 42;
+  }
+  System.Console.WriteLine(values[0]);
+}
+Run();
+```
+
+```text
+41
+42
+```
+
+An owned binding moves when assigned to another owned binding: its previous
+binding can no longer be read until it receives a new value. Reading an
+intrinsically immutable scalar into an ordinary binding copies its value.
+A shared borrow permits reads; an exclusive borrow permits writes through the
+borrow. Borrows last until their enclosing scope ends, so the example uses inner
+blocks to release each view before the next access. An exclusive borrow requires
+storage the compiler can establish as exclusive, such as a newly allocated array;
+an arbitrary object's constructor can publish aliases.
+
+Owned values implementing `System.IDisposable` are disposed when their scope
+ends, including exception and early-return paths. Moving transfers that cleanup
+responsibility. Replacing an owned value disposes its old value after the new
+value has been evaluated successfully. Async suspension keeps ownership alive;
+iterator disposal releases the resources held by the suspended iterator.
+
+These policies govern access, ownership transfers, and resource cleanup while
+preserving the declared CLR type. Managed memory remains under CLR garbage
+collection. Calling `Dispose` releases the resources its implementation manages;
+it does not free the managed object or force its finalizer to run. An ordinary
+managed value without a cleanup hook needs no generated memory-free operation.
+
+Rules follow ordinary visibility and `using` resolution, including rules from
+compiled libraries. Rule composition, escaping borrows, and unqualified calls
+that would transfer owned references require additional contracts and are
+currently rejected. Naming an ownership rule alone does not establish thread
+safety or an atomic operation.
+
+### Immutable policies
+
+An immutable variable policy uses `rule Frozen { immutable; }`. Its binding
+requires an initializer and cannot be rebound, written through, or passed as a
+writable CLR reference. Its declared CLR type stays the same. The compiler
+accepts immutable scalars, tuples of immutable values, immutable snapshots, and
+sealed data classes or structs whose instance fields are recursively readonly
+and immutable, including private fields inherited from base classes. Generic
+base arguments are checked after substitution. A readonly field containing a
+mutable array is insufficient. Settable properties, including CLR `init`
+setters, prevent this proof. Open polymorphic types, unconstrained generic values, native handles, and
+resource objects require further proof and are rejected by this policy.
+
+```nemerle
+rule Frozen { immutable; }
+sealed class Data
+{
+  public Value : int;
+  public this(value : int) { Value = value; }
+}
+Read(decl value[Frozen] : Data) : int { value.Value }
+Run() : void
+{
+  decl value[Frozen] : Data = Data(42);
+  def ordinary : Data = value;
+  System.Console.WriteLine(Read(ordinary));
+}
+Run();
+```
+
+```text
+42
+```
+
+Proven immutable values can be shared, returned, and captured by functions;
+their policy does not create a scoped loan. Captured bindings remain readonly.
+An immutable policy cannot freeze an existing mutable object through its other
+aliases. Use `copy` to construct a snapshot of mutable data first. Instance
+methods on non-scalar structs remain conservative because CLR methods can
+replace their receiver.
+
+Use an immutable rule in a `where` clause when a generic function needs the
+same proof for its type parameter:
+
+```nemerle
+rule Frozen { immutable; }
+pseudo T;
+Identity(value : T) : T where T : Frozen
+{
+  decl stable[Frozen] : T = value;
+  stable
+}
+System.Console.WriteLine(Identity(42));
+```
+
+```text
+42
+```
+
+Each call must supply a provably immutable type. An ordinary mutable class or
+array fails that check. Another generic function can forward its parameter
+when it declares the same constraint. Classes can also constrain their type
+parameters this way. The rule describes an immutability proof; `T` keeps its
+ordinary CLR representation. Function effects are checked separately.
+
+The proof also lets `def` retain the value of a mutable generic cell:
+
+```nemerle
+rule Frozen { immutable; }
+Retain[T](value : T, replacement : T) : T where T : Frozen
+{
+  mutable cell : T = value;
+  def saved : T = cell;
+  cell = replacement;
+  saved
+}
+System.Console.WriteLine(Retain(42, 43));
+```
+
+```text
+42
+```
+
+The saved binding is readonly and keeps native type `T`. Explicit `copy cell`
+has the same result. The constraint also supplies a native element representation
+for arrays and generated aggregate snapshots:
+
+```nemerle
+rule Frozen { immutable; }
+RetainFirst[T](value : T, replacement : T) : T where T : Frozen
+{
+  mutable values : array[T] = array[value];
+  def saved = values;
+  values[0] = replacement;
+  saved[0]
+}
+System.Console.WriteLine(RetainFirst(42, 43));
+```
+
+```text
+42
+```
+
+The array storage is copied. Its elements already have immutable data layouts,
+so their native representation remains usable. An unconstrained `T` still needs
+a known immutable snapshot representation before it can be copied this way.
+
+A generic `T` can be a struct. To call ordinary reference-type instance methods
+through an immutable generic binding, also require `class`, as in
+`where T : class, Frozen`. Struct calls still need a checked ownership contract
+when they could replace the receiver. An explicit boxed copy has its own storage.
+
+Nemerle stores these constraints in library metadata and checks them when the
+library is used. C# cannot check this predicate, so constrained public APIs
+require ordinary CLR mask functions for C# callers.
+
+### Immutable snapshots
+
+Use the prefix expression `copy value` when a binding must retain an immutable
+snapshot of an array. Nested arrays are copied recursively. The result exposes
+read-only indexing and `Length`; its element types are immutable snapshots too.
+Changing the source afterward does not change the snapshot. Repeated references
+to the same inner array remain shared within that snapshot.
+
+```nemerle
+def source = array[array[41]];
+def snapshot = copy source;
+source[0][0] = 42;
+System.Console.WriteLine(snapshot[0][0]);
+```
+
+```text
+41
+```
+
+An array snapshot has the CLR type `Nemerle.snapshot_runtime.FrozenArray[T]`,
+which implements `System.Collections.Generic.IReadOnlyList[T]`. C# callers can
+read its elements and cannot assign to them. A copy evaluates its source once.
+Immutable scalar values can be copied directly. Opaque resources marked
+`[Nemerle.Internal.ReferenceOnly]` cannot be copied. A compiler error reports
+an element type that has no supported immutable representation; there is no
+shallow-copy fallback. Copying mutable data contributes the `State` effect.
+
+Already immutable data keeps its CLR type. The compiler checks the complete
+reachable instance layout, including inherited fields; a reference type must be
+sealed. A copy can retain an immutable reference because its data cannot change.
+An immutable struct is copied as a readonly value, so a method cannot replace
+the snapshot's struct receiver. The same rules apply inside frozen arrays and
+to generic parameters constrained by an `immutable` policy.
+
+```nemerle
+class Parent
+{
+  public Value : int;
+  public this(value : int) { Value = value; }
+}
+sealed class Item : Parent
+{
+  public this(value : int) { base(value); }
+}
+mutable source = Item(41);
+def snapshot : Item = copy source;
+source = Item(42);
+System.Console.WriteLine(snapshot.Value);
+```
+
+```text
+41
+```
+
+For mutable data in a class that directly extends `object`, or a user-defined struct, the compiler generates
+an immutable companion when it encounters a copy. Instance fields are copied
+recursively, including private fields. Public fields remain readable; setters
+and ordinary methods are omitted. A source property getter is rechecked against
+the immutable fields and must satisfy an empty effect contract. A getter that
+mutates state is rejected. Copying does not rerun the source constructor.
+
+```nemerle
+class Node
+{
+  public mutable Value : int = 41;
+  public mutable Next : Node;
+}
+def source = Node();
+source.Next = source;
+def snapshot = copy source;
+source.Value = 42;
+System.Console.WriteLine(snapshot.Next.Value);
+System.Console.WriteLine(System.Object.ReferenceEquals(snapshot, snapshot.Next));
+```
+
+```text
+41
+True
+```
+
+Tuples are copied element by element into tuples of snapshot element types.
+Readonly tuple fields are initialized through internal capture constructors.
+This also preserves cycles through reference tuples and shares repeated inner
+objects across tuple and array elements.
+
+This preserves cycles and sharing across object and array fields. Null references
+remain null. `IDisposable` objects and objects with finalizers are reference-only.
+Generic data classes keep separate source and snapshot argument types: for
+example, a field of type `T` in `Box[array[int]]` becomes a frozen array in its
+snapshot. Generic constraints on the source type remain in force. A copy needs
+known snapshot representations for its actual arguments; an unconstrained type
+parameter alone does not supply one. Supported data-class inheritance preserves
+base fields and readonly getters, including generic bases:
+
+```nemerle
+class Parent[T]
+{
+  public mutable Value : T;
+  public this(value : T) { Value = value; }
+}
+class Child[T] : Parent[T]
+{
+  public this(value : T) { base(value); }
+}
+def source : Child[array[int]] = Child(array[42]);
+def frozen = copy source;
+source.Value[0] = 43;
+System.Console.WriteLine(frozen.Value[0]);
+```
+
+```text
+42
+```
+
+Fields declared as `object` do not yet have generated representations. A
+base-typed reference containing a derived object uses the derived object's
+snapshot schema when one has been emitted. If the derived class has no schema,
+the copy fails instead of discarding its extra data. A statically typed copy
+generates the needed class schemas, including those required by its field types.
+Demand for a base schema also discovers source subclasses with field-only
+layouts. Resource and opaque layouts are skipped. Subclasses that declare
+getters still require their own statically requested schema; automatic getter
+projection is not yet supported.
+
+Shared references must have compatible snapshot representations. If one field
+keeps a readonly object in its native CLR type while another requires a base
+snapshot companion for that same object, the copy rejects the incompatible
+views. It does not silently turn one shared object into two unrelated values.
+
+A library that uses `copy` emits its companion alongside the original class.
+Consumers can reuse that schema after the source is gone, and C# can read its
+public readonly fields. For mutable layouts, a library without a schema must provide a snapshot
+factory in its own assembly; the consumer cannot inspect its private fields.
+
+`copy(value)` and `copy (value)` remain ordinary function calls, so existing
+functions named `copy` keep working. Use `copy source` for a snapshot.
+A source `def` initialized from a mutable or policy-qualified cell
+uses the same snapshot operation by default. For example, `def saved = values;`
+freezes a mutable array cell's current contents. This applies to local definitions,
+typed local definitions, tuple patterns, and mutable file-state bindings. It also
+applies to direct reads of mutable fields, settable properties, array elements and
+settable indexers. `def saved = holder.Values;` freezes the value read from that
+mutable field; `def saved = rows[index];` freezes the selected array element. The
+receiver, index and getter are evaluated once. An ordinary function call, or reading
+an immutable local binding by name, does not implicitly request a snapshot. A readonly
+field or getter-only property likewise retains its existing binding semantics;
+readonly reference storage does not itself make the referenced object's data immutable.
+
+To keep tracking a local cell, use `def view = ref values;`. To retain the current
+mutable reference value independently of later cell replacements, use a mutable
+binding such as `mutable previous = values;`. These have different meanings:
+`ref` follows the original cell, while the mutable binding holds its current value.
+Macro-generated bindings retain their existing semantics.
+
+### Sharing a local cell explicitly
+
+Inside a function, `def view = ref value;` gives another name to the original
+local storage cell. Reads and writes through either name reach that cell. This
+also works when an untyped mutable changes its type: both names use the same
+flow checks and the same complete set of possible types.
+
+```nemerle
+Run() : void
+{
+  mutable value = 41;
+  def view = ref value;
+  value = "abcd";
+  System.Console.WriteLine(view.Length);
+  view = 42;
+  System.Console.WriteLine(value);
+}
+Run();
+```
+
+```text
+4
+42
+```
+
+A reference does not read or copy the current value when it is declared. The
+cell must still be initialized before a read. Referencing a read-only cell does
+not make it writable. Closures capture the original cell, and an alias to an
+alias still reaches that same cell. Rebinding a `def` name declares a new
+binding; an existing reference continues to name the cell it originally chose.
+
+An ownership-qualified cell retains its policy through a reference: moving its
+value invalidates reads through every name, shared borrows still forbid writes,
+and an alias adds no second cleanup obligation. An escaping closure still needs
+the ownership contract required for its captured cell.
+
+A reference can state the cell's type when that type stays fixed:
+
+```nemerle
+Run():void
+{
+  mutable value:int = 41;
+  def view:int = ref value;
+  view = 42;
+  System.Console.WriteLine(value);
+}
+Run();
+```
+
+```text
+42
+```
+
+The annotation must match the cell's stable type. A reference to a `string` cell
+cannot be widened to `object`, since writing another object through that view
+would break the original cell's type. Use an untyped reference for a cell that
+changes type; its reads and writes keep the original flow checks. An annotation
+does not initialize the cell, make a read-only cell writable, or change its
+ownership policy.
+
+References also select object fields, static fields and array slots:
+
+```nemerle
+class Counter {public mutable Value:int=41;}
+Run():void
+{
+  def counter=Counter();
+  def field=ref counter.Value;
+  def values=array[0];
+  def slot=ref values[0];
+  field++;
+  slot=field;
+  System.Console.WriteLine(values[0]);
+}
+Run();
+```
+
+```text
+42
+```
+
+The receiver and each array index are evaluated once, when the reference is
+declared. Null receivers and invalid indices fail at that declaration. Reassigning
+the receiver variable later does not redirect the reference. Closures retain the
+selected storage, including fields inside local structs and array elements.
+Readonly fields remain readonly; CLR constants have no storage to reference.
+Assigning a mutable field reference to an ordinary `def` requests a snapshot,
+just as assigning a mutable local does.
+
+You can also alias a CLR `ref` or `out` parameter inside its function. Such an
+alias retains the parameter's managed-reference lifetime and cannot be captured
+by an escaping closure. Selecting an object field through a `ref` object parameter
+retains the selected object; selecting a field inside a `ref` struct parameter
+still depends on that parameter's lifetime.
+
+Properties and temporary struct values currently require an explicit accessor
+boundary. A reference into struct `this` cannot escape its function. Ownership-qualified nonlocal
+storage still needs projection-loan support; these references do not bypass the
+ownership checker. Passing `ref view` to a function remains an ordinary CLR
+reference argument. References add no CLR wrapper type or public signature
+requirement.
+
+### Automatic scope protection
+
+The compiler protects accesses to mutable object fields, static fields, captured
+cells, and array elements with CLR monitors. Aliases use the monitor belonging
+to the same storage object. An arithmetic update such as `counter.Value =
+counter.Value + 1` keeps that protection through the read and write:
+
+```nemerle
+using Nemerle.Imperative;
+class Counter { public mutable Value:int; }
+Run():void
+{
+  def counter=Counter();
+  def Work():void
+  {
+    repeat(1000) counter.Value=counter.Value+1;
+  }
+  def first=System.Threading.Thread(Work);
+  def second=System.Threading.Thread(Work);
+  first.Start(); second.Start();
+  first.Join(); second.Join();
+  System.Console.WriteLine(counter.Value);
+}
+Run();
+```
+
+```text
+2000
+```
+
+An ordinary function call ends the current protected segment. The next access
+acquires its current storage again. For example, `counter.Value =
+Next(counter.Value)` has a call between its read and write; another thread can
+update the counter during that call. Choose an explicit `lock (counter)` around
+the complete operation when its intent requires several calls to observe one
+state. Explicit locks use the same object monitors. Automatic protection is
+released on exceptional exits and physical async/iterator suspension; it does
+not prevent deadlocks or infer transaction boundaries.
+
+Passing a field or array element by CLR `ref`/`out`, or invoking a method on a
+mutable struct stored there, carries the storage identity into the callee.
+Nested calls forward it. Delegate calls retain the original argument evaluation
+order and locations, including multicast calls. Immutable snapshot backing
+storage, non-escaping fresh local arrays, and arrays proven exclusive by
+ownership analysis can omit protection;
+the name of an affine rule alone is insufficient proof.
+
+Code compiled by another CLR language does not automatically take these locks.
+Use explicit synchronization when that code also accesses shared storage.
+A direct C# call to a Nemerle `ref` function supplies an address without its
+containing object's identity, so it uses a conservative fallback. For cooperation
+with ordinary Nemerle field or array accesses, expose a library wrapper that
+accepts the containing object or array and passes the member by `ref` inside
+Nemerle. The wrapper has an ordinary CLR signature and needs only the runtime
+when deployed.
+
+### Shared parameters
+
+A named function can borrow an argument for one call with `decl name[Reader]:T`.
+The body can read through that parameter and take another shared view. It cannot
+write through it, store it in an unqualified binding, return it, or capture it in
+an escaping function. The caller can use its original binding again after the
+call, including when an exception unwinds the call.
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+First(decl values[Reader]:array[int]):int { values[0] }
+
+Run():void
+{
+  decl numbers[Owner]:array[int] = array[42];
+  System.Console.WriteLine(First(numbers));
+  numbers[0] = 43;
+  System.Console.WriteLine(numbers[0]);
+}
+
+Run();
+```
+
+```text
+42
+43
+```
+
+The argument can be an ownership-qualified binding, a fresh array, or a scalar
+value. Later arguments cannot write to a binding already borrowed by an earlier
+argument. Implementations of an interface or virtual method preserve its parameter
+contract. The contract also survives compilation into a DLL.
+
+An exclusive parameter uses a rule such as `rule Writer { exclusive; }`.
+It can mutate the borrowed storage. The caller must pass a binding whose
+storage is known to be exclusive, or a fresh array. Later arguments cannot
+access that same storage while the loan is active. The caller can use the
+binding again when the call returns or throws.
+
+An owned parameter takes ownership. Declare it on a static method or a
+method on a reference type, with an explicit return type. Virtual methods and
+interface declarations carry the same contract. After the call, the caller must reinitialize a moved
+binding before using it again. The callee is responsible for cleanup once
+it starts; if argument evaluation or type initialization fails first, the
+caller's scope still disposes the resource. Give a fresh disposable
+resource an owned local before passing it. Consuming methods cannot be
+async or iterators.
+
+```nemerle
+rule Owner { owned; }
+rule Writer { exclusive; }
+
+SetFirst(decl values[Writer]:array[int]):void { values[0] = 42; }
+static PrintAndTake(decl values[Owner]:array[int]):void
+{
+  System.Console.WriteLine(values[0]);
+}
+
+Run():void
+{
+  decl numbers[Owner]:array[int] = array[0];
+  SetFirst(numbers);
+  PrintAndTake(numbers);
+}
+Run();
+```
+
+```text
+42
+```
+
+Call an ownership-qualified parameter directly from Nemerle. For C# callers
+or a function value with an ordinary CLR signature, expose a library wrapper
+that supplies a checked argument.
+
+Mark a synchronous factory with `[Nemerle.Internal.OwnedResult]` when its
+result transfers ownership to its caller. Every returning path must produce
+fresh storage or move an owned binding. The caller puts the result directly
+into an owned binding or assignment.
+
+```nemerle
+rule Owner { owned; }
+
+class Resource : System.IDisposable
+{
+  public Dispose():void { System.Console.WriteLine("closed"); }
+}
+
+[Nemerle.Internal.OwnedResult]
+static Open():Resource
+{
+  decl resource[Owner]:Resource = Resource();
+  resource
+}
+
+Run():void
+{
+  decl resource[Owner]:Resource = Open();
+  System.Console.WriteLine("using resource");
+}
+Run();
+```
+
+```text
+using resource
+closed
+```
+
+Returning a binding moves it out of the callee. The result stays protected
+while the callee runs its remaining cleanup. If cleanup throws, the pending
+result is disposed. After a successful return, the caller owns cleanup.
+
+Owned results support static methods and methods on reference types, including
+virtual and interface calls. Use an owned local before passing a factory result to another call,
+so it has cleanup if evaluation of a later argument throws.
+
+For a virtual or interface API, repeat parameter policies and result attributes
+in each implementation. An override cannot add, remove or change these contracts.
+The caller transfers ownership to the actual implementation selected by CLR
+dispatch; receiver and argument expressions still run once, in source order.
+
+```nemerle
+rule Owner { owned; }
+
+class Ticket : System.IDisposable
+{
+  public Dispose():void { System.Console.WriteLine("closed"); }
+}
+
+interface IFactory
+{
+  [Nemerle.Internal.OwnedResult] Make():Ticket;
+  Take(decl ticket[Owner]:Ticket):void;
+}
+
+class Factory : IFactory
+{
+  [Nemerle.Internal.OwnedResult] public Make():Ticket { Ticket() }
+  public Take(decl ticket[Owner]:Ticket):void { () }
+}
+
+Run():void
+{
+  def factory:IFactory = Factory();
+  decl ticket[Owner]:Ticket = factory.Make();
+  factory.Take(ticket);
+}
+Run();
+```
+
+```text
+closed
+```
+
+Consuming methods cannot also have CLR `ref`/`out` parameters. An owned-result
+method without consuming inputs can use ordinary `ref`/`out` parameters, including
+through virtual dispatch. These arguments still refer to the caller's original
+locations; ownership applies to the returned value.
+
+```nemerle
+using Nemerle.Imperative;
+rule Owner { owned; }
+
+class Factory
+{
+  [Nemerle.Internal.OwnedResult]
+  public virtual Next(value:ref int):array[int]
+  {
+    value++;
+    array[value]
+  }
+}
+
+Run():void
+{
+  mutable number:int = 41;
+  decl values[Owner]:array[int] = Factory().Next(ref number);
+  System.Console.WriteLine(number);
+  System.Console.WriteLine(values[0]);
+}
+Run();
+```
+
+```text
+42
+42
+```
+
+A borrowed result names the parameter it borrows with
+`[Nemerle.Internal.BorrowedResult(0)]`. Parameter indices start at zero.
+The parameter must have a shared or exclusive policy, and the result preserves
+its type and borrow mode. The returned value must refer to that parameter.
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+[Nemerle.Internal.BorrowedResult(0)]
+static View(decl values[Reader]:array[int]):array[int] { values }
+
+Run():void
+{
+  decl numbers[Owner]:array[int] = array[42];
+  {
+    decl view[Reader]:array[int] = View(numbers);
+    System.Console.WriteLine(view[0]);
+  }
+  numbers[0] = 43;
+  System.Console.WriteLine(numbers[0]);
+}
+Run();
+```
+
+```text
+42
+43
+```
+
+The caller binds the result to a borrowed `decl`. The source stays borrowed
+for that binding's scope. An exclusive result can initialize a shared view;
+a shared result cannot initialize an exclusive view. Source tracking also
+survives a compiled library boundary.
+
+Ownership-qualified results require synchronous static methods or
+methods on reference types. Async methods and iterators cannot
+return these results. Borrowed results refer to a complete parameter value;
+a field or element needs a separate lifetime contract.
+
+A library can expose an ordinary CLR wrapper with
+`[Nemerle.Internal.OwnershipMask]`. Its body still checks the declared
+parameter and result policies. Callers use an ordinary CLR signature, so C#
+can call the wrapper directly.
+
+```nemerle
+rule Owner { owned; }
+
+class Resource : System.IDisposable
+{
+  public Dispose():void { System.Console.WriteLine("closed"); }
+}
+
+[Nemerle.Internal.OwnedResult]
+static Open():Resource { Resource() }
+
+[Nemerle.Internal.OwnershipMask, Nemerle.Internal.OwnedResult]
+public OpenForClr():Resource { Open() }
+
+def resource = OpenForClr();
+System.Console.WriteLine("using resource");
+resource.Dispose();
+```
+
+```text
+using resource
+closed
+```
+
+A mask takes responsibility for its owned inputs when its body starts.
+Its shared inputs remain read-only inside the wrapper. An owned result stays
+protected through the wrapper's cleanup, then responsibility passes to the
+CLR caller. A borrowed result becomes an ordinary CLR reference. The wrapper
+author chooses those policies, and CLR callers follow that ownership
+agreement. Ownership masks require synchronous static methods or concrete
+methods on reference types. A virtual override must preserve the mask declaration
+as well as its parameter and result contracts.
+
 ## Types and inference
 
 Every value has a type, fixed at compile time. You rarely write it down: the compiler infers types from how values are
@@ -205,6 +959,24 @@ WriteLine(sum(100, 0))
 ```
 
 A call in tail position, like `sum(n - 1, acc + n)` here, becomes a jump, so the stack doesn't grow.
+
+### Declaring generic names
+
+`pseudo` declares generic names for the next function or type declaration:
+
+```nemerle
+pseudo T;
+Identity(value:T):T { value }
+System.Console.WriteLine(Identity(42))
+```
+
+```text
+42
+```
+
+The binding ends with that declaration. It does not make `T` generic elsewhere in the file; a concrete type named
+`T` remains an ordinary type outside it. Existing explicit parameter lists, such as `Identity[T](value:T):T`, also
+declare their parameters. Do not combine both forms on the same declaration.
 
 ## Comments
 

@@ -21,6 +21,7 @@ using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.AST;
 using Nemerle.Compiler.Parser;
 using Nemerle.Compiler.Source;
+using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.Utility;
 
 public class Incremental
@@ -67,6 +68,8 @@ public class Incremental
     public GeneratedObjects : SCG.List[IMember] = SCG.List();
     public GenTypes : SCG.List[string] = SCG.List();
     public GenMembers : SCG.List[string * string] = SCG.List();
+    public Effects : SCG.Dictionary[string,string] = SCG.Dictionary();
+    public SnapshotProjections : SCG.Dictionary[string,string] = SCG.Dictionary();
     /// It made a type outside its own types (anonymous classes, regexp holders): shared with other files.
     public mutable TopGenerated : bool;
     /// It expanded a user's macro (one not of the compiler or the standard macros): it may do anything.
@@ -241,6 +244,8 @@ public class Incremental
         lines.Add($"message\t$(Field(r.File))\t$(Field(f))\t$l\t$c\t$el\t$ec\t$(if (o) 1 else 0)\t$(Field(text))");
       foreach (key in r.Used) lines.Add($"used\t$(Field(r.File))\t$(Field(key))");
       foreach (key in r.Assigned) lines.Add($"assigned\t$(Field(r.File))\t$(Field(key))");
+      foreach (entry in r.Effects) lines.Add($"effect\t$(Field(r.File))\t$(Field(entry.Key))\t$(Field(entry.Value))");
+      foreach (entry in r.SnapshotProjections) lines.Add($"snapshot-projection\t$(Field(r.File))\t$(Field(entry.Key))\t$(entry.Value)");
       foreach (key in r.Generated) lines.Add($"generated\t$(Field(r.File))\t$(Field(key))");
       foreach (m in r.GeneratedObjects)
         match (m)
@@ -328,6 +333,10 @@ public class Incremental
         | "message" => get(f[1]).Messages.Add((f[2], int.Parse(f[3]), int.Parse(f[4]), int.Parse(f[5]), int.Parse(f[6]), f[8], f[7] == "1"))
         | "used" => _ = get(f[1]).Used.Add(f[2])
         | "assigned" => _ = get(f[1]).Assigned.Add(f[2])
+        | "effect" => get(f[1]).Effects[f[2]]=f[3]
+        | "snapshot-projection" =>
+          unless(f.Length==4 && (f[3]=="0" || f[3]=="1")) return false;
+          get(f[1]).SnapshotProjections[f[2]]=f[3]
         | "generated" => get(f[1]).Generated.Add(f[2])
         | "gentype" => get(f[1]).GenTypes.Add(f[2])
         | "genmember" => get(f[1]).GenMembers.Add((f[2], f[3]))
@@ -346,6 +355,10 @@ public class Incremental
     Time("deciding");
     def debug = System.Environment.GetEnvironmentVariable("NEMERLE_INCREMENTAL_DEBUG") != null;
     def refuse (why : string) { when (debug) System.Console.Error.WriteLine("incremental: everything is compiled: " + why) }
+    def members=MemberIndex();
+    Nemerle.Compiler.effect_analysis.EffectAnalysis.CacheMembers(Manager,members);
+    when(Manager.UserData.Contains("Nemerle.SourceEffects"))
+    {refuse("source computations require the complete stage-two call graph");return;}
     unless (Load()) { refuse("no previous build in " + Dir); return }
     unless (previousIdentity == Identity()) { refuse("the compiler, options or references changed"); return }
     def now = SCG.Dictionary();
@@ -366,7 +379,7 @@ public class Incremental
     });
     foreach (r in now.Values)
     {
-      def p = previous[r.File];
+      mutable p = previous[r.File];
       if (p.TextHash == r.TextHash && !p.TopGenerated && !p.UserMacro && !p.Errors && !early.Contains(r.File))
         _ = Reused.Add(r.File)
       else when (debug)
@@ -374,15 +387,48 @@ public class Incremental
           if (p.TextHash != r.TextHash) "its text changed" else if (p.TopGenerated) "it made a top-level type"
           else if (p.UserMacro) "it used a macro of this compile" else if (p.Errors) "it had errors" else "its code is typed early")
     }
-    when (debug) System.Console.Error.WriteLine($"incremental: $(Reused.Count) of $(now.Count) files reused");
-    when (Reused.Count == 0) return;
+    def reportReuse() { when (debug) System.Console.Error.WriteLine($"incremental: $(Reused.Count) of $(now.Count) files reused"); }
+    // Getter IL may be reused before any copy requests a projected companion.
+    // An absent or invalid proof requires retyping the file, not a guessed proof.
+    foreach(member in members.Values)
+      match(member)
+      {
+        | method is MethodBuilder when Reused.Contains(method.Location.File) && method.SnapshotGetterBody!=null =>
+          mutable proof;
+          if(previous[method.Location.File].SnapshotProjections.TryGetValue(Key(method),out proof)
+            && (proof=="0" || proof=="1")) method.SnapshotGetterProjection=if(proof=="1") 1 else -1;
+          else _=Reused.Remove(method.Location.File);
+        | _ => ();
+      }
+    when (Reused.Count == 0) { reportReuse(); return; }
+    when(Nemerle.Compiler.effect_analysis.EffectAnalysis.IsEnabled(Manager))
+    {
+      mutable graphs : list[MethodBuilder * string] = [];
+      def incomplete : SCG.HashSet[string] = SCG.HashSet();
+      foreach(member in members.Values)
+        match(member)
+        {
+          | method is MethodBuilder when Reused.Contains(method.Location.File) && !method.SkipEmiting
+              && method.Header.body is FunBody.Parsed =>
+            mutable text;
+            if(previous[method.Location.File].Effects.TryGetValue(Key(method),out text)) graphs ::= (method,text);
+            else _=incomplete.Add(method.Location.File);
+          | _ => ();
+        }
+      foreach(file in incomplete) _=Reused.Remove(file);
+      graphs=graphs.Filter(pair=>Reused.Contains(pair[0].Location.File));
+      unless(Nemerle.Compiler.effect_analysis.EffectAnalysis.Restore(Manager,graphs,members))
+      { refuse("the semantic effect cache is incomplete or invalid"); Reused.Clear(); reportReuse(); return; }
+      when(Reused.Count==0) { reportReuse(); return; }
+    }
+    reportReuse();
     Manager.Hierarchy.Iter(fun (tb : TypeBuilder)
     {
       foreach (m is MethodBuilder in tb.GetDirectMembers())
         when (IsReused(m.Location.File)) _ = reusedMethods.Add(m)
     });
     // the old quotations' macro contexts keep their indices
-    def tree = Manager.NameTree;
+    mutable tree = Manager.NameTree;
     foreach ((key, index) in previousContexts)
     {
       tree.macro_contexts[key] = index;
@@ -399,18 +445,26 @@ public class Incremental
   }
 
   // what the reused files' code did: the members it marked, what it reported, what it generated (recorded again)
-  Replay() : void
+  MemberIndex() : SCG.Dictionary[string,IMember]
   {
-    def members = SCG.Dictionary.[string, IMember]();
+    def members = SCG.Dictionary.[string,IMember]();
     Manager.Hierarchy.Iter(fun (tb : TypeBuilder)
     {
       members[Key(tb)] = tb;
       foreach (m is MemberBuilder in tb.GetDirectMembers()) members[Key(m)] = m
     });
+    members
+  }
+
+  Replay() : void
+  {
+    def members = MemberIndex();
     foreach (file in Reused)
     {
-      def p = previous[file];
+      mutable p = previous[file];
       def r = Record(file);
+      foreach(entry in p.Effects) r.Effects[entry.Key]=entry.Value;
+      foreach(entry in p.SnapshotProjections) r.SnapshotProjections[entry.Key]=entry.Value;
       Own(file, fun ()
       {
         foreach (key in p.Used) { mutable m; when (members.TryGetValue(key, out m)) Manager.MarkAsUsed(m, false) }

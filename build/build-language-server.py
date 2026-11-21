@@ -28,6 +28,11 @@ refs = ['Nemerle.Compiler.dll', 'Integrated.Nitra.Runtime.dll', 'Integrated.Nitr
 # The server is written as file modules (server.n is module server) rooted at its directory.
 command = ['dotnet', str(out / 'ncc.exe'), '-source-root:' + str(repo / 'tools/language-server'), *map(str, sources), '-target:exe', '-out:' + str(out / 'nemerle-lsp.exe'), '-launcher-',
            '-target-references:' + str(a.references.resolve()), '-no-color'] + ['-r:' + str(out / r) for r in refs]
+# Installers can build this source against an older pinned compiler. The event
+# and payload names are null-terminated entries in the compiler's metadata.
+compiler_metadata = (out / 'Nemerle.Compiler.dll').read_bytes()
+if b'MacroZoneUsed\0' in compiler_metadata and b'MacroZoneUse\0' in compiler_metadata:
+    command.append('-define:NEMERLE_HAS_MACRO_ZONE_EVENTS')
 log = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-lsp-build-')) / 'build.log'   # (not in out: that is the output)
 code = buildcache.run(command, log)   # (an unchanged compile is reused)
 sys.stdout.write(log.read_text())

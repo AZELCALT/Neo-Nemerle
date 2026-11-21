@@ -1,0 +1,138 @@
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.builtin_method;
+using Nemerle.Compiler.incremental;
+using SCG=System.Collections.Generic;
+using Nemerle.Imperative;
+
+public sealed class EffectOperation
+{
+  public Effect : TypeInfo;
+  public Name : string;
+  public Method : IMethod;
+  public Identity : string;
+  public EffectIdentity : string;
+  public this(effect : TypeInfo, name : string, method : IMethod, identity : string, effectIdentity : string)
+  {Effect=effect;Name=name;Method=method;Identity=identity;EffectIdentity=effectIdentity;}
+}
+
+internal module EffectOperations
+{
+  identities : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SCG.HashSet[IMethod]]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public EffectIdentity(manager : ManagerClass, effect : TypeInfo) : string
+  {
+    def assembly=if(effect is TypeBuilder) System.IO.Path.GetFileNameWithoutExtension(manager.Options.OutputFileName)
+      else effect.SystemType.Assembly.GetName().Name;
+    assembly+":"+effect.FullName
+  }
+
+  public Enable(manager : ManagerClass) : void
+  {
+    manager.UserData["Nemerle.SourceEffects"]=true;
+    Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(manager);
+  }
+
+  public Mark(ctx : Typer, expression : TExpr, last : bool) : option[TExpr]
+  {
+    match(expression)
+    {
+      | TExpr.Delayed(delayed) =>
+        match(delayed.DtKind)
+        {
+          | Typer.DelayedTyping.Kind.Resolved(inner) => Mark(ctx,inner,last)
+          | Typer.DelayedTyping.Kind.Error => Some(TExpr.Error())
+          | _ =>
+            when(last) Message.Error(expression.Location,"the performed operation could not be resolved");
+            None()
+        }
+      | TExpr.MacroEnvelope(_,_,inner,_) | TExpr.DebugInfo(inner,_)
+      | TExpr.TypeConversion(inner,_,_,_) =>
+        match(Mark(ctx,inner,last)) { | Some(_) => Some(expression) | None => None() }
+      | TExpr.Call(TExpr.StaticRef(_,method is IMethod,_),_,_) =>
+        def operation=Get(ctx.Manager,method);
+        when(operation==null) Message.Error(expression.Location,"perform requires a declared algebraic operation");
+        expression.SourceEffectOperation=operation;
+        ctx.Manager.Incremental?.OnUserMacro();
+        Some(expression)
+      | _ => Message.Error(expression.Location,"perform requires an operation invocation"); Some(expression)
+    }
+  }
+
+  public Get(manager : ManagerClass, method : IMethod) : EffectOperation
+  {
+    when(method==null || method is BuiltinMethod) return null;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectOperationAttribute"]))
+    {
+      | Some(marker) =>
+        match(method.DeclaringType)
+        {
+          | owner is TypeBuilder =>
+            foreach((attribute,arguments) in method.GetModifiers().FindAttributesWithArgs(marker,owner.GlobalEnv))
+              match(arguments)
+              {
+                | [<[ typeof($effect) ]>,PExpr.Literal(Literal.String(name))] =>
+                  def type=owner.BindType(method.Header.TypeVarEnv,effect).Fix().TypeInfo;
+                  def identity=System.IO.Path.GetFileNameWithoutExtension(manager.Options.OutputFileName)+":"+Incremental.Key(method);
+                  manager.OnCommit(()=>
+                  {
+                    def emitted=identities.GetValue(manager,_=>SCG.HashSet());
+                    when(emitted.Add(method)) owner.DoBeforeFinalization(()=>
+                    {
+                      match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectOperationIdentityAttribute"]))
+                      {
+                        | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),
+                            manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,identity));
+                        | _ => Message.Error(method.Location,"missing effect operation identity metadata");
+                      }
+                    });
+                  });
+                  return Check(method,type,name,attribute.Location,identity,EffectIdentity(manager,type));
+                | _ => Message.Error(attribute.Location,"an effect operation requires typeof(effect) and an operation name");
+              }
+          | _ =>
+            def handle=method.GetMethodBase();
+            when(handle!=null)
+              foreach(attribute in handle.GetCustomAttributesData())
+                when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==2)
+                  match(attribute.ConstructorArguments[0].Value,attribute.ConstructorArguments[1].Value)
+                  {
+                    | (effect is System.Type,name is string) =>
+                      unless(effect==method.DeclaringType.SystemType)
+                      {Message.Error(method.Location,"an effect operation must belong to its declaring effect");return null;}
+                      mutable identity : string=null;
+                      foreach(marker in handle.GetCustomAttributesData())
+                        when((marker.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.EffectOperationIdentityAttribute"
+                          && marker.AttributeType.Assembly==attribute.AttributeType.Assembly && marker.ConstructorArguments.Count==1)
+                          match(marker.ConstructorArguments[0].Value) { | value is string => identity=value | _ => (); }
+                      when(System.String.IsNullOrEmpty(identity)) Message.Error(method.Location,"missing effect operation identity metadata");
+                      return Check(method,method.DeclaringType,name,Location.Default,identity,EffectIdentity(manager,method.DeclaringType));
+                    | _ => Message.Error(method.Location,"invalid effect operation metadata");
+                  }
+        }
+      | _ => ();
+    }
+    null
+  }
+
+  Check(method : IMethod, effect : TypeInfo, name : string, location : Location, identity : string, effectIdentity : string) : EffectOperation
+  {
+    unless(method.IsStatic && !method.IsConstructor && effect!=null && effect.Equals(method.DeclaringType)
+      && !System.String.IsNullOrEmpty(name))
+      Message.Error(location,"an effect operation is a static member of its declaring effect");
+    when(method.GetParameters().Exists(parameter=>parameter.Kind!=ParmKind.Normal))
+      Message.Error(location,"an algebraic operation cannot retain ref or out arguments across a resumption");
+    unless(effect!=null && effect.IsCustomAttributeDefined("Nemerle.Internal.EffectDefinitionAttribute"))
+      Message.Error(location,"an algebraic operation requires an effect declaration");
+    EffectOperation(effect,name,method,identity,effectIdentity)
+  }
+}

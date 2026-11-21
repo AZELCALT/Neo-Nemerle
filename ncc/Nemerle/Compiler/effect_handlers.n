@@ -1,0 +1,113 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.effect_operations;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+[Record]
+public sealed class EffectHandlerClause
+{
+  public Operation : EffectOperation;
+  public mutable Function : TExpr;
+  public Header : TFunHeader
+  {
+    get
+    {
+      match(Ownership.Strip(Function))
+      {
+        | TExpr.DefFunctionsIn(functions,TExpr.LocalFunRef(local,_)) =>
+          match(functions.Find(function=>function.decl.Equals(local)))
+          { | Some(function) => function | _ => null }
+        | _ => null
+      }
+    }
+  }
+}
+
+internal module EffectHandlers
+{
+  Binding(expression : PExpr) : Name
+  {
+    match(expression)
+    {
+      | PExpr.Ref(name) => name
+      | PExpr.TypeEnforcement(PExpr.Ref(name),_) => name
+      | _ => Message.Error(expression.Location,"an effect clause parameter must name a binding"); Name("_N_invalid_handler_parameter")
+    }
+  }
+
+  public Type(ctx : Typer, body : PExpr, clauses : list[PExpr], expected : TypeVar) : TExpr
+  {
+    def typedBody=ctx.TypeExpr(body,expected);
+    mutable typedClauses : list[EffectHandlerClause]=[];
+    def seen : SCG.HashSet[string]=SCG.HashSet();
+    foreach(clause in clauses)
+      match(clause)
+      {
+        | PExpr.Tuple([PExpr.Call(PExpr.Member(effect,member),bindings),code]) =>
+          def effectType=match(ctx.TypeExpr(<[ typeof($effect) ]>))
+          { | TExpr.TypeOf(type) => type.TypeInfo | _ => null };
+          when(effectType==null)
+          {Message.Error(effect.Location,"an effect clause requires a declaring effect type");continue;}
+          def name=member.GetName().Id;
+          def candidates=effectType.LookupMember(name).Filter(method=>method is IMethod
+            && (method :> IMethod).GetParameters().Length+1==bindings.Length);
+          mutable matchingOperations : list[EffectOperation]=[];
+          foreach(candidate in candidates)
+          {
+            def method=candidate :> IMethod;
+            def operation=EffectOperations.Get(ctx.Manager,method);
+            mutable compatible=operation!=null;
+            mutable index=0;
+            foreach(binding in bindings)
+            {
+              when(index<method.GetParameters().Length)
+                match(binding)
+                {
+                  | PExpr.TypeEnforcement(_,annotation) =>
+                    match(ctx.TypeExpr(<[ typeof($annotation) ]>))
+                    {
+                      | TExpr.TypeOf(type) => compatible=compatible && TypeVar.StructuralEquals(type,method.GetParameters().Nth(index).Type);
+                      | _ => compatible=false;
+                    }
+                  | _ => ();
+                }
+              index++;
+            }
+            when(compatible) matchingOperations ::= operation;
+          }
+          unless(matchingOperations.Length==1)
+          {Message.Error(clause.Location,"the handler operation is missing or ambiguous; annotate its parameter types");continue;}
+          def operation=matchingOperations.Head;
+          unless(seen.Add(operation.Identity)) Message.Error(clause.Location,"an operation has exactly one clause in this handler");
+          def arguments=operation.Method.GetParameters().Map(parameter=>parameter.Type);
+          def resumeType=FixedType.ConstructFunctionType(if(operation.Method.ReturnType.Hint is Some(FixedType.Void)) []
+            else [operation.Method.ReturnType],expected);
+          def types=arguments+[resumeType : TypeVar];
+          def parameters=Nemerle.Collections.NList.Map2(bindings,types,(binding,type)=>
+            <[ parameter: $(Binding(binding) : name) : $(type : typed) ]>);
+          def signature=FixedType.ConstructFunctionType(types,expected);
+          def function=ctx.TypeExpr(<[ fun(..$parameters) { $code } ]>,signature);
+          typedClauses ::= EffectHandlerClause(operation,function);
+        | _ => Message.Error(clause.Location,"expected Effect.operation(arguments, resume) => body");
+      }
+    when(typedClauses.IsEmpty) Message.Error(body.Location,"an effect handler requires at least one operation clause");
+    foreach(clause in typedClauses)
+      foreach(method is IMethod in clause.Operation.Effect.GetMembers(System.Reflection.BindingFlags.Static
+        | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+      {
+        def operation=EffectOperations.Get(ctx.Manager,method);
+        when(operation!=null && !seen.Contains(operation.Identity))
+          Message.Error(body.Location,"the handler is missing operation `"+operation.Name+"'");
+      }
+    TExpr.HandleEffect(body.Location,expected,typedBody,typedClauses.Rev())
+  }
+}

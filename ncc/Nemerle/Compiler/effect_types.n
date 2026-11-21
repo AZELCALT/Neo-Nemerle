@@ -1,0 +1,143 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.effect_formula;
+using Nemerle.Compiler.effect_formula_parser;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+internal sealed class EffectTypeConstraint
+{
+  public Text : string;
+  public mutable Location : Location;
+  public Owner : TypeBuilder;
+  public Environment : GlobalEnv;
+  public this(text : string, location : Location, owner : TypeBuilder, environment : GlobalEnv)
+  { Text=text; Location=location; Owner=owner; Environment=environment; }
+}
+
+// Source qualifications live on compiler types, never on a runtime wrapper.
+// Each qualification gets its own root so a cached CLR type cannot acquire a
+// constraint merely because another source location annotated the same type.
+internal module EffectTypes
+{
+  public Bound(type : TypeVar) : EffectTypeConstraint
+  {
+    when(type==null) return null;
+    when(type.EffectConstraint!=null) return type.EffectConstraint;
+    match(type.Hint) { | Some(fixedType) => fixedType.EffectConstraint | _ => null }
+  }
+
+  public Copy(source : TypeVar, target : FixedType) : FixedType
+  {
+    match(source.Hint)
+    { | Some(fixedType) when fixedType.IsConstructorApplication => target.IsConstructorApplication=true; | _ => (); }
+    def bound=Bound(source); when(bound!=null) target.EffectConstraint=bound; target
+  }
+
+  public Children(type : TypeVar) : list[TypeVar]
+  {
+    when(type==null) return [];
+    match(type.Hint)
+    {
+      | Some(FixedType.Fun(from,to)) => [from,to]
+      | Some(FixedType.Class(_,arguments)) | Some(FixedType.Tuple(arguments)) => arguments
+      | Some(FixedType.Array(element,_)) | Some(FixedType.Ref(element)) | Some(FixedType.Out(element)) => [element]
+      | _ => []
+    }
+  }
+
+  public Contains(type : TypeVar) : bool
+  {
+    def pending : SCG.Stack[TypeVar]=SCG.Stack();
+    def seen : SCG.HashSet[TypeVar]=SCG.HashSet.[TypeVar](SCG.ReferenceEqualityComparer.Instance);
+    def declarations : SCG.HashSet[TypeInfo]=SCG.HashSet();
+    when(type!=null) pending.Push(type);
+    while(pending.Count>0)
+    {
+      def node=pending.Pop();
+      when(node!=null && seen.Add(node))
+      {
+        when(Bound(node)!=null) return true;
+        foreach(child in Children(node)) pending.Push(child);
+        // A nongeneric subclass can still expose qualified storage through a
+        // closed base/interface. Erasing that subclass must not erase the proof.
+        // Inspect declaration roots once, without substitution: actual arguments
+        // are already visited above, and expanding recursive generic parents
+        // afresh would create an unbounded sequence of equivalent roots.
+        match(node.Hint)
+        {
+          | Some(FixedType.Class(info,_)) when info.HasSuperTypes && declarations.Add(info) =>
+            foreach(parent in info.GetSuperTypes()) pending.Push(parent);
+          | _ => ();
+        }
+      }
+    }
+    false
+  }
+
+  // CLR generic statics are keyed by CLR types, not source effect refinements.
+  // Erase only substituted arguments; qualifications declared on the member
+  // itself remain part of its contract.
+  public WithoutBounds(type : TypeVar) : TypeVar
+  {
+    unless(Contains(type)) return type;
+    match(type.Hint)
+    {
+      | Some(FixedType.Fun(from=from,argsCount=count,to=to)) => FixedType.Fun(WithoutBounds(from),count,WithoutBounds(to))
+      | Some(FixedType.Class(info,args)) => FixedType.Class(info,args.Map(WithoutBounds))
+      | Some(FixedType.Tuple(args)) => FixedType.Tuple(args.Map(WithoutBounds))
+      | Some(FixedType.Array(element,rank)) => FixedType.Array(WithoutBounds(element),rank)
+      | Some(FixedType.Ref(element)) => FixedType.Ref(WithoutBounds(element))
+      | Some(FixedType.Out(element)) => FixedType.Out(WithoutBounds(element))
+      | _ => type
+    }
+  }
+
+  public UsesStaticStorage(member : IMember) : bool
+  {
+    unless(member.IsStatic) return false;
+    match(member)
+    {
+      | _ is IField | _ is IProperty => true
+      | method is IMethod when method.Attributes %&& NemerleModifiers.SpecialName =>
+        method.Name.StartsWith("get_",System.StringComparison.Ordinal) || method.Name.StartsWith("set_",System.StringComparison.Ordinal)
+          || method.Name.IndexOf(".get_",System.StringComparison.Ordinal)>=0 || method.Name.IndexOf(".set_",System.StringComparison.Ordinal)>=0
+      | _ => false
+    }
+  }
+
+  public DeclaredType(value : TExpr) : TypeVar
+  {
+    match(value)
+    {
+      | TExpr.TypeConversion(_,target,_,_) when Contains(target) => target
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => DeclaredType(inner)
+      | _ => value.Type
+    }
+  }
+
+  public Annotate(type : TypeVar, text : string, location : Location, owner : TypeBuilder, env : GlobalEnv) : TypeVar
+  {
+    Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(ManagerClass.Instance);
+    ManagerClass.Instance.Incremental?.OnUserMacro();
+    try { _=EffectFormulaParser.Parse(text); }
+    catch { | error is System.FormatException => Message.Error(location,error.Message); }
+    def qualified=match(type.Hint)
+    {
+      | Some(FixedType.Fun(from=from,argsCount=count,to=to)) => FixedType.Fun(from,count,to)
+      | Some(FixedType.Class(info,args)) when info.IsDelegate => FixedType.Class(info,args)
+      | _ => Message.Error(location,"an effect-qualified type must be a function or CLR delegate type"); null
+    };
+    when(qualified==null) return type;
+    qualified.EffectConstraint=EffectTypeConstraint(text,location,owner,env);
+    qualified
+  }
+}

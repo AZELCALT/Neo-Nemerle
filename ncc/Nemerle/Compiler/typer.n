@@ -418,11 +418,11 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         solver.InUse = true;
 
         // (the flow of the values starts again with what the last attempt learned, see typer_flow)
-        def parsed_body = current_fun.body;
+        mutable parsed_body = current_fun.body;
         // (and as an iterator only where it started as one: a yield found while typing switches it, see SwitchToYielding)
         def was_yielding = inside_yielding_function;
-        def yield_type = current_fun.yield_type;
-        def facts = current_method_builder.FlowFacts;
+        mutable yield_type = current_fun.yield_type;
+        mutable facts = current_method_builder.FlowFacts;
         facts.Grew = false;
         // (a function written without its result's type learns its return points' types from here, FunctionResultMacro)
         when (current_method_builder.InferredResult && current_fun.decl == null)
@@ -648,7 +648,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           when (CurrentFunction.decl == null) // if it is a method
             CurrentMethodBuilder.StartTyping();
 
-          def script = Manager.Options.Script;
+          mutable script = Manager.Options.Script;
           when (script != null && CurrentType.FullName == script.TypeName && CurrentFunction.decl == null && !CurrentMethodBuilder.IsStatic)
           {
             // Keep inferred initializer trees in this typing attempt's root
@@ -705,8 +705,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
              && CurrentType.IsVariantOption && CurrentType.Location.IsSourceAvailable
              && CurrentMethodBuilder.Location.IsGenerated && CurrentMethodBuilder.IsConstructor)
             {
-              def l = CurrentType.Location;
-              def l = Location (l.FileIndex, l.Line, l.Column, l.Line, l.Column + CurrentType.Name.Length);
+              mutable sourceLocation = CurrentType.Location;
+              def l = Location (sourceLocation.FileIndex, sourceLocation.Line, sourceLocation.Column, sourceLocation.Line, sourceLocation.Column + CurrentType.Name.Length);
               TExpr.DebugInfo (l, e1.ty, e1, null);
             }
             else e1;
@@ -756,6 +756,22 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       // (a `dynamic' value is checked before anything uses it, see typer_dynamic; a file's inference copy of its
       // top-level code, typed first, says which of its values are dynamic)
       match (current_fun.body) { | FunBody.Typed (body) => Nemerle.Compiler.typer_dynamic.Check (body, current_type.FullName, Manager) | _ => () }
+      def ownershipContracts=Nemerle.Compiler.ownership_contracts.OwnershipContracts.For(Manager);
+      def ownershipParameters=if(Manager.StateInference==0 && !meth.IsTypedOnly)
+        ownershipContracts.Prepare(meth,current_fun) else [];
+      def returnsOwned=Manager.StateInference==0 && !meth.IsTypedOnly && ownershipContracts.ReturnsOwned(meth);
+      def resultMask=Manager.StateInference==0 && !meth.IsTypedOnly && ownershipContracts.IsOwnershipMask(meth) && returnsOwned;
+      def checkedOwnedResult=returnsOwned || resultMask;
+      def borrowedResult=if(Manager.StateInference==0 && !meth.IsTypedOnly) ownershipContracts.BorrowedResult(meth) else null;
+      when(checkedOwnedResult || borrowedResult!=null) Manager.Incremental?.OnUserMacro();
+      def checkOwnership = Manager.StateInference == 0 && !meth.IsTypedOnly
+          && (meth.HasOwnershipBindings || ownershipContracts.Enabled)
+          && match (current_fun.body)
+      {
+        | FunBody.Typed(body) => Nemerle.Compiler.ownership.Ownership.Record(body,ownershipContracts)
+             || !ownershipParameters.IsEmpty || checkedOwnedResult || borrowedResult!=null
+        | _ => false;
+      };
       // (what C# says of its members beside their types: `init', `required', a nullable result, see typer_csharp)
       match (current_fun.body)
       {
@@ -776,10 +792,47 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       
       def t2 = Typer2 (current_type, meth, this);
       t2.Run ();
+      // T2 can introduce accessor and conversion calls with ownership contracts.
+      def loweredOwnership=Manager.StateInference==0 && ownershipContracts.Enabled && !checkOwnership
+        && match(current_fun.body)
+        {
+          | FunBody.Typed(body) => Nemerle.Compiler.ownership.Ownership.Record(body,ownershipContracts)
+          | _ => false
+        };
+      when (checkOwnership || loweredOwnership)
+        match (current_fun.body)
+        {
+          | FunBody.Typed(body) =>
+            def errors = Message.ErrorCount;
+            def resultPlan=if(checkedOwnedResult || borrowedResult!=null) ownershipContracts.CheckResult(body,borrowedResult!=null)
+              else Nemerle.Compiler.ownership_contracts.OwnedResultPlan();
+            def borrowedSource=if(borrowedResult!=null && borrowedResult.Index>=0 && borrowedResult.Index<current_fun.Parameters.Length)
+              current_fun.Parameters.Nth(borrowedResult.Index).Declaration else null;
+            when((checkedOwnedResult || borrowedResult!=null) && current_fun.yield_type!=null)
+              Message.Error(body.Location,"an iterator cannot return an ownership-qualified result");
+            def checkedBody = Nemerle.Compiler.ownership.OwnershipChecker(ownershipContracts).Run(body,ownershipParameters,if(checkedOwnedResult) resultPlan.Leaves else [],resultPlan.Slots,
+              if(borrowedResult!=null) resultPlan.Leaves else [],borrowedSource,!ownershipContracts.IsOwnershipMask(meth));
+            current_fun.body = FunBody.Typed(
+              if (Message.ErrorCount == errors && !Message.SeenError) Nemerle.Compiler.ownership_lowering.OwnershipLowering(this, t2).Run(checkedBody,ownershipParameters,
+                if(checkedOwnedResult) ownershipContracts.CheckResult(checkedBody).Leaves else [],resultMask)
+              else checkedBody);
+          | _ => ();
+        }
+      when (Manager.StateInference == 0)
+        match(current_fun.body)
+        {
+          | FunBody.Typed(body) =>
+            Nemerle.Compiler.higher_kind_schemes.HigherKindSchemes.Record(this,body);
+            Nemerle.Compiler.snapshot_projection.SnapshotProjection.Record(Manager,meth,body);
+            Nemerle.Compiler.effect_analysis.EffectAnalysis.Collect(Manager,meth,body);
+          | _ => ();
+        }
       FlowWarnBoxed ();
 
       when (StopAfterPhase > 0 && StopAfterPhase == 2)
         return;
+
+      when(Nemerle.Compiler.effect_lowering.EffectLowering.Queue(this,t2)) return;
       
       def t3 = Typer3 (meth, this, t2);
       t3.Run ();
@@ -800,7 +853,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     /// Reports what a typed body uses from the framework that the target framework lacks, where it is used.
     CheckTarget(body : TExpr) : void
     {
-      def contracts = Manager.TargetContracts;
+      mutable contracts = Manager.TargetContracts;
       def report(at : Location, problem : string) : void
       {
         when (problem != null && Manager.TargetReported.Add(at.ToString() + problem)) Message.Error(at, problem)
@@ -1008,7 +1061,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         expected = FreshTypeVar ();
       def action = DelayedMacro (this, expected, resolve);
       // (resolved at once, its code is typed where it is; resolved later, what it assigns the values may be from here)
-      def outer = flow_inline;
+      mutable outer = flow_inline;
       flow_inline = action;
       def delayed = try { <[ $(DelayAction(null, expected, action) : typed) ]> } finally { flow_inline = outer };
       FlowAfterNested ();
@@ -1081,7 +1134,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         // leaves the flow of the code typed since as it is, see typer_flow)
         // (typed at once, where it is, it is the flow there)
         def at_once = typer.flow_inline : object == this;
-        def resumed = typer.flow;
+        mutable resumed = typer.flow;
         unless (at_once) { typer.flow = typer.FlowEntryOf (flow_at); typer.flow_nested++ }
         try {
           match (fn (fail_loudly)) {
@@ -1298,6 +1351,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     IsLValue (e : TExpr, need_ref : bool) : bool
     {
+      when(e.IsReadOnlyLogicalCell) return false;
       match (e)
       {
         | TExpr.LocalRef (d) => d.IsMutable
@@ -1308,6 +1362,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         | TExpr.StaticRef (_, p is IProperty, _) when !need_ref => p.IsMutable
         | TExpr.StaticPropertyRef (_, p) when !need_ref => p.IsMutable
         | TExpr.FieldMember (TExpr.This, fld) when is_instance_ctor && fld.DeclaringType.Equals (current_type) => true
+        | TExpr.FieldMember (obj, _) when obj.IsReadOnlyLogicalCell && obj.Type.IsValueType => false
         | TExpr.FieldMember (_, mem) =>
           if (mem.IsMutable)
             true
@@ -1323,9 +1378,11 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
         | TExpr.PropertyMember (_, p) when !need_ref => p.IsMutable
         | TExpr.Call (TExpr.PropertyMember (_, p), _, _) when !need_ref => p.IsMutable
+        | TExpr.Call (TExpr.PropertyMember (_, p), _, _) when Nemerle.Compiler.typer_csharp.ReturnsWritableReference(p.GetGetter()) => true
         // a call returning a reference (`ref T', not `ref readonly'): the place it refers to is written
-        | TExpr.Call (TExpr.MethodRef (_, m, _, _), _, _) when !need_ref && Nemerle.Compiler.typer_csharp.ReturnsWritableReference (m) => true
-        | TExpr.Call (TExpr.StaticRef (_, m, _), _, _) when !need_ref && Nemerle.Compiler.typer_csharp.ReturnsWritableReference (m) => true
+        | TExpr.Call (TExpr.MethodRef (_, m, _, _), _, _) when Nemerle.Compiler.typer_csharp.ReturnsWritableReference (m) => true
+        | TExpr.Call (TExpr.StaticRef (_, m, _), _, _) when Nemerle.Compiler.typer_csharp.ReturnsWritableReference (m) => true
+        | TExpr.Call (TExpr.Delayed (dt), _, _) when dt.IsWritableReferenceCall => true
         | TExpr.Call (TExpr.Delayed (dt), _, _) when !need_ref => dt.IsMutableIndexer
         | TExpr.This when current_type.IsValueType && current_type.Equals (e.FixedType().TypeInfo)
         | TExpr.ArrayIndexer | PointerIndexer => true
@@ -1556,7 +1613,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     static public LiteralConversionPossible (lit : Literal, target : FixedType) : bool
     {
-      def InternalType = target.Manager.InternalType;
+      mutable InternalType = target.Manager.InternalType;
       match (lit) {
         | Literal.Integer (res, is_negative, _) =>
           if (target.Equals (InternalType.UInt64))
@@ -2006,7 +2063,11 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           // `(array[string], int)`, `def a : array[int] = [...]`). Anything a list already fits (`object`, the
           // interfaces it carries, `list` itself) took the normal path above and never reaches here.
           if (normal != null) normal
-          else match (StructuralListCast(expr, target)) { | null => ContentHold(expr, target) | built => built }
+          else match(Nemerle.Compiler.higher_kinds.HigherKinds.TryCast(Manager,expr,target))
+          {
+            | null => match (StructuralListCast(expr, target)) { | null => ContentHold(expr, target) | built => built }
+            | applied => applied
+          }
       }
     }
 
@@ -2035,7 +2096,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     /// ordinary "cannot cast" outcome in place.
     StructuralListCast(expr : TExpr, target : TypeVar) : TExpr
     {
-      def list_tc = InternalType.Nemerle_list_tc;
+      mutable list_tc = InternalType.Nemerle_list_tc;
       def inListFamily(ti : TypeInfo) { ti.Equals(list_tc) || { def dt = ti.DeclaringType; dt != null && dt.Equals(list_tc) } }
       // A real collection: a span (ref struct, built from an array) or a type that itself implements
       // IEnumerable (so it is a sequence, and takes one through a constructor) — not a `list` (handled by the
@@ -2353,19 +2414,34 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             def used = FlowReplace (expression, call, <[ $(bound : name) ]>);
             return TypeExpr (Nemerle.Compiler.UtilMacros.locate (expression.Location, <[ { def $(bound : name) = $call; $used } ]>), expected)
         }
+      // A content annotation deliberately holds the snapshot alternatives in
+      // one CLR container instead of demanding that their types unify.
+      match(expression)
+      {
+        | PExpr.TypeEnforcement(PExpr.Call(PExpr.Ref(marker),[PExpr.Ref(source)]) as copied,annotation)
+            when marker.Id=="_N_snapshot_copy" =>
+          def (cell,types)=FlowSet(source);
+          when(cell!=null && IsContentType(BindType(annotation)))
+          {
+            def captured=SnapshotUnionCapture(copied,cell,types);
+            return TypeExpr(<[ (Nemerle.Scopes.Content.Of($(captured : typed)) : $annotation) ]>,expected);
+          }
+        | _ => ();
+      }
       // a use of a value of several types (typer_flow): typed for each of them, the value checked first
       when (flow.Count > 0)
         match (FlowDispatch (expression))
         {
           | null => ()
           | dispatched =>
-            def (local, types, use) = flow_dispatched;
+            mutable selectedFlow = flow_dispatched;
+            def (local, types, use) = (selectedFlow[0], selectedFlow[1], selectedFlow[2]);
             // (each type tried first: the one the use does not fit, or a use whose value differs by type, is the error,
             // said as such)
             mutable results = [];
             foreach (t in FlowOrdered (local, types))
             {
-              def resumed = flow;
+              mutable resumed = flow;
               flow = FlowCopy ();
               flow [local] = Nemerle.Compiler.typer_flow.FlowPoint ([t], false);
               def (wrong, result) =
@@ -2434,6 +2510,21 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             | _ => ()
           }
           res
+
+        | PExpr.Define(PExpr.TypeEnforcement(PExpr.Ref as alias,annotation),PExpr.ParmByRef(value))
+        | PExpr.DefMutable(PExpr.TypeEnforcement(PExpr.Ref as alias,annotation),PExpr.ParmByRef(value))
+        | PExpr.Define(PExpr.Ref as alias,PExpr.TypeEnforcement(PExpr.ParmByRef(value),annotation))
+        | PExpr.DefMutable(PExpr.Ref as alias,PExpr.TypeEnforcement(PExpr.ParmByRef(value),annotation))
+        | PExpr.Define(PExpr.Ref as alias,PExpr.ParmByRef(value)) with annotation=null
+        | PExpr.DefMutable(PExpr.Ref as alias,PExpr.ParmByRef(value)) with annotation=null =>
+          if(Expect(expected,InternalType.Void,"reference binding"))
+          {
+            if(is_toplevel_in_seq) TypeLogicalAlias(expression is PExpr.DefMutable,alias,value,annotation)
+            else
+              try { PushLocals(); TypeLogicalAlias(expression is PExpr.DefMutable,alias,value,annotation) }
+              finally { PopLocals() }
+          }
+          else TExpr.Error()
 
         | PExpr.DefMutable (PExpr.Ref as name, val)
         | PExpr.Define (PExpr.Ref as name, val) =>
@@ -2642,7 +2733,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                       {
                         | PT.Splicable.Name(exn) when (System.Char.IsUpper(exn.idl[0])) => 
                           
-                          def loc = exn.Location;
+                          mutable loc = exn.Location;
                           def ty = PExpr.Ref(loc, exn);
                           def temp = PT.Name.NameInCurrentColor(Util.tmpname("wildcard"), "_", loc, env);
                           def name = PT.Splicable.Name(loc, temp);
@@ -2666,7 +2757,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                             // This code adds break point at the end of the catch expr.
                             when (x.Location.IsSourceAvailable)
                             {
-                              def l  = x.Location;
+                              mutable l  = x.Location;
                               def dl = Location(l.FileIndex, l.EndLine, l.EndColumn - 1, l.EndLine, l.EndColumn);
                               def di = TExpr.DebugInfo(dl, handler.Type, null, null);
 
@@ -3012,6 +3103,60 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               TExpr.Error()
           }
 
+        | PExpr.Call(PExpr.Ref(marker),[PExpr.Ref(name) as value]) when marker.Id=="_N_logical_cell_capture" =>
+          match(local_context.FindLocal(name))
+          {
+            | Some(local) when local.LogicalPlace!=null =>
+              mutable place=local.LogicalPlace;
+              DelayAction(expression,expected,DelayedLambdaAction(desc="logical cell snapshot",fn=last=>
+              {
+                unless(place.Creator.PrepareLogicalPlace(place,last)) return None();
+                Some(if(place.Writable) TypeSnapshot(value,expected) else TypeExpr(value,expected))
+              }))
+            | _ => TypeExpr(value,expected)
+          }
+
+        | PExpr.Call(PExpr.Ref(name),[body,PExpr.Tuple(clauses)]) when name.Id=="_N_handle" =>
+          Nemerle.Compiler.effect_handlers.EffectHandlers.Type(this,body,clauses,expected)
+
+        | PExpr.Call(PExpr.Ref(name),[value]) when name.Id=="_N_perform" =>
+          def typed=TypeExpr(value,expected);
+          DelayAction(expression,expected,DelayedLambdaAction(desc="algebraic operation",fn=last=>
+            Nemerle.Compiler.effect_operations.EffectOperations.Mark(this,typed,last)))
+
+        | PExpr.Call(PExpr.Ref(name),[value]) when name.Id=="_N_snapshot_copy" =>
+          TypeSnapshot(value,expected)
+
+        | PExpr.Call(PExpr.Ref(name),[value]) when name.Id=="_N_reference_capture" =>
+          // Internal macro binders (foreach/using) retain their selected value.
+          // Leave the underlying expression visible to ownership/lifetime checks.
+          TypeExpr(value,expected)
+
+        | PExpr.Call(PExpr.Ref(name),[value]) when name.Id=="_N_storage_capture" =>
+          // Method groups need the declared callable signature to select an
+          // overload. Other snapshot shapes may differ from their source type.
+          def context=if(expected.Hint.IsSome || expected.ImplicitCastHint==null) expected else expected.ImplicitCastHint;
+          def sourceType=match(context.Hint)
+          {
+            | Some(FixedType.Fun) => context
+            | _ =>
+              def (_,_,arguments,result)=TryExtractFunType(context.Hint);
+              if(arguments!=null && result!=null)
+                FixedType.Fun(TypeVar.FromList(arguments),arguments.Length,result) : TypeVar
+              else FreshTypeVar()
+          };
+          def source=TypeExpr(value,sourceType);
+          DelayAction(expression,expected,DelayedLambdaAction(desc="storage snapshot",fn=_=>
+          {
+            match(StorageSnapshotRequired(source))
+            {
+              | None => None()
+              | Some(required) =>
+                def selected=PExpr.Typed(value.Location,source);
+                Some(if(required) TypeSnapshot(selected,expected) else TypeExpr(selected,expected))
+            }
+          }))
+
         | PExpr.Call(Ref(name = (idl = "_N_skip_write_check")), [parm]) =>
           def e = TypeExpr(parm, expected);
           e.SkipWriteCheck = true;
@@ -3059,12 +3204,9 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             TExpr.Error ();
 
 
-        | PExpr.Assign (PExpr.Wildcard as wildcard, e2) =>
+        | PExpr.Assign (PExpr.Wildcard, e2) =>
           if (Expect (expected, InternalType.Void, "assignment ``result''"))
-          {
-            def e = Nemerle.Compiler.UtilMacros.locate(wildcard.Location, <[ def _ = $e2 ]>);
-            TypeExpr(e, expected)
-          }
+            TExpr.TypeConversion (InternalType.Void, TypeExpr(e2), InternalType.Void, ConversionKind.UpCast())
           else
             TExpr.Error();
 
@@ -3107,6 +3249,26 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             TExpr.Error();
 
         | PExpr.Assign(e1, e2) =>
+          match(e1)
+          {
+            | PExpr.Member(receiver,PT.Splicable.Name(name)) when DotOf(e1)!=MemberDot.Extension && HasValueRoot(receiver) =>
+              def typedReceiver=TypeExpr(receiver);
+              when(!IsError(typedReceiver) && HasHigherKindReceiver(typedReceiver))
+              {
+                expected.ForceUnify(InternalType.Void);
+                return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,typedReceiver,"set",name.Id,
+                  [TypeExpr(e2)],expected,expression.Location);
+              }
+            | PExpr.Indexer(receiver,indices) when HasValueRoot(receiver) =>
+              def typedReceiver=TypeExpr(receiver);
+              when(HasHigherKindReceiver(typedReceiver))
+              {
+                expected.ForceUnify(InternalType.Void);
+                return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,typedReceiver,"index-set","Item",
+                  indices.Map(TypeExpr)+[TypeExpr(e2)],expected,expression.Location);
+              }
+            | _ => ();
+          }
           // a C# extension property write (`obj.X = v' -> `set_X(obj, v)') when there is no settable member; else the
           // ordinary assignment. A static extension write (`string.Slot = v') is tried first, since it binds the
           // target as a type -- ExtensionSetter would type `string' as a value and report an ambiguity.
@@ -3487,7 +3649,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             {
               when (info.Node is Located)
               {
-                def l = (info.Node :> Located).Location;
+                mutable l = (info.Node :> Located).Location;
 
                 when (l.EndLine == loc.Line && l.EndColumn > lastLineLoc.EndColumn && (loc.EndLine != loc.Line || l.EndColumn < loc.EndColumn))
                   lastLineLoc = l;
@@ -3584,7 +3746,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     /// The flow `at' as nested code starts from it (FlowEntry).
     internal FlowEntryOf (at : SCG.Dictionary[LocalValue, Nemerle.Compiler.typer_flow.FlowPoint]) : SCG.Dictionary[LocalValue, Nemerle.Compiler.typer_flow.FlowPoint]
     {
-      def resumed = flow;
+      mutable resumed = flow;
       flow = at;
       try FlowEntry () finally flow = resumed
     }
@@ -3669,10 +3831,10 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     #endregion
 
-    TypeLocalDefinition (is_mutable : bool, name : PT.Name, val : PExpr) : TExpr.DefValIn
+    CheckLocalRedefinition(is_mutable : bool, name : PT.Name) : void
     {
       // check for mutable symbol redefinitions
-      match (local_context.FindLocal (name)) {
+      match (local_context.FindBinding (name)) {
         // (a state machine's own locals, as an async lambda's inside an async function's, each its own)
         | Some (l) when l.Name == "_N_current" || l.Name == "_N_state" => ()
         | Some (l) =>
@@ -3703,6 +3865,334 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           }
         | _ => {}
       }
+
+    }
+
+    TypeLogicalAlias(isMutable : bool, alias : PExpr.Ref, value : PExpr, annotation : PExpr = null) : TExpr
+    {
+      mutable name=alias.name;
+      CheckLocalRedefinition(isMutable,name);
+      match(value)
+      {
+        | PExpr.Ref(sourceName) =>
+          match(local_context.FindLocal(sourceName))
+          {
+            | Some(source) when !(source.ValKind is LocalValue.Kind.Function)
+                                && !(source.ValKind is LocalValue.Kind.MacroRedirection)
+                                && !source.IsManagedPtr =>
+              when(annotation!=null)
+              {
+                def declared=BindType(annotation);
+                unless(Nemerle.Compiler.effect_analysis.EffectAnalysis.SameTypeContracts(source.Type,declared))
+                {
+                  ReportError(messenger,"a typed ref binding must preserve the callable effect contract of its source cell");
+                  Message.Hint(source.Location,"the referenced cell is declared here");
+                  return TExpr.Error();
+                }
+                unless(source.Type.TryUnify(declared))
+                {
+                  ReportError(messenger,"a typed ref binding must exactly match its source cell type; it cannot widen or narrow the cell");
+                  Message.Hint(source.Location,"the referenced cell is declared here");
+                  return TExpr.Error();
+                }
+                source.Type.ForceUnify(declared);
+                def fixedDeclaration=declared.DeepFix();
+                when(source.Flow!=null && FlowFacts!=null
+                     && FlowFacts.AssignedAnywhere(source.Flow.Key).Exists(candidate => !TypeVar.StructuralEquals(fixedDeclaration,candidate.DeepFix())))
+                {
+                  ReportError(messenger,"a typed ref binding requires a stable cell type; use an untyped ref for a type-changing cell");
+                  Message.Hint(source.Location,"the referenced cell is declared here");
+                  return TExpr.Error();
+                }
+                unless(TypeVar.StructuralEquals(fixedDeclaration,source.Type.DeepFix()))
+                {
+                  ReportError(messenger,"a typed ref binding must exactly match its source cell type; it cannot widen or narrow the cell");
+                  Message.Hint(source.Location,"the referenced cell is declared here");
+                  return TExpr.Error();
+                }
+              }
+              def binding=DefineLocal(name,source.Type,LocalValue.Kind.Plain(),isMutable);
+              binding.LogicalCell=source;
+              AddLocal(name,binding);
+              binding.SetParsedObject(alias);
+              TExpr.Literal(name.Location,InternalType.Void,Literal.Void())
+            | None => TypeNonlocalLogicalAlias(isMutable,alias,value,annotation)
+            | _ =>
+              ReportError(messenger,"a ref binding requires a lexical cell, field or array slot; compiler-managed addresses need an explicit boundary");
+              TExpr.Error()
+          }
+        | PExpr.Member | PExpr.Indexer => TypeNonlocalLogicalAlias(isMutable,alias,value,annotation)
+        | _ => ReportError(messenger,"a ref binding requires a local cell, field, or array slot"); TExpr.Error()
+      }
+    }
+
+    TypeNonlocalLogicalAlias(isMutable : bool, alias : PExpr.Ref, value : PExpr, annotation : PExpr) : TExpr
+    {
+      // Type the operand before introducing the alias: a rebinding's RHS
+      // still sees the previous binding and its lexical context.
+      def actual=FreshTypeVar();
+      def raw=TypeExpr(value,actual);
+      def place=Nemerle.Compiler.logical_cells.LogicalPlace(this,current_fun,raw,actual,annotation,alias.Location);
+      def binding=DefineLocal(alias.name,actual,LocalValue.Kind.Plain(),isMutable);
+      binding.LogicalPlace=place;
+      AddLocal(alias.name,binding);
+      binding.SetParsedObject(alias);
+      Manager.Incremental?.OnUserMacro();
+      DelayAction(value,InternalType.Void,DelayedLambdaAction(desc="logical cell selection",fn=last=>
+        if(PrepareLogicalPlace(place,last)) Some(place.Definition) else None()))
+    }
+
+    LogicalCellTerm(value : TExpr) : option[TExpr]
+    {
+      match(value)
+      {
+        | TExpr.Delayed(delayed) =>
+          match(delayed.DtKind)
+          { | DelayedTyping.Kind.Resolved(inner) => LogicalCellTerm(inner) | DelayedTyping.Kind.Error => Some(TExpr.Error()) | _ => None() }
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => LogicalCellTerm(inner)
+        | _ => Some(value)
+      }
+    }
+
+    LogicalCellCapture(value : TExpr, place : Nemerle.Compiler.logical_cells.LogicalPlace,
+                       captures : SCG.List[LocalValue*TExpr]) : TExpr
+    {
+      def local=LocalValue(place.Owner,Util.tmpname("reference_receiver"),place.Location,value.Type,LocalValue.Kind.Plain(),false);
+      captures.Add((local,value));
+      TExpr.LocalRef(place.Location,local.Type,local)
+    }
+
+    SelectLogicalStorage(value : TExpr, place : Nemerle.Compiler.logical_cells.LogicalPlace,
+                         captures : SCG.List[LocalValue*TExpr], writable : ref bool) : TExpr
+    {
+      def resolved=LogicalCellTerm(value);
+      when(resolved.IsNone) return null;
+      def target=resolved.Value;
+      match(target)
+      {
+        | TExpr.LocalRef => target
+        | TExpr.This =>
+          when(current_type.IsValueType) place.ByRefThis=true;
+          target
+        | TExpr.FieldMember(receiver,field) =>
+          when(receiver.Type.Hint.IsNone) return null;
+          def owner=if(receiver.Type.IsValueType)
+            SelectLogicalStorage(receiver,place,captures,ref writable)
+            else LogicalCellCapture(receiver,place,captures);
+          when(owner==null) return null;
+          writable=writable && field.IsMutable;
+          TExpr.FieldMember(target.Location,target.Type,owner,field)
+        | TExpr.StaticRef(_,field is IField,_) => writable=writable && field.IsMutable; target.Copy()
+        | TExpr.ArrayIndexer(arrayValue,indices) =>
+          def owner=LogicalCellCapture(arrayValue,place,captures);
+          def saved=indices.Map(index=>LogicalCellCapture(index,place,captures));
+          TExpr.ArrayIndexer(target.Location,target.Type,owner,saved)
+        | TExpr.Error => target
+        | _ =>
+          Message.Error(place.Location,"a logical reference needs stable field or array-slot storage; properties and temporary values need an explicit accessor boundary");
+          TExpr.Error()
+      }
+    }
+
+    LogicalCellProbe(value : TExpr) : TExpr
+    {
+      def copy=match(value)
+      {
+        | TExpr.FieldMember(owner,field) => TExpr.FieldMember(value.Location,value.Type,LogicalCellProbe(owner),field) : TExpr
+        | _ => value.Copy()
+      };
+      copy.IsReadOnlyAddressProbe=true;
+      copy
+    }
+
+    PrepareLogicalPlace(place : Nemerle.Compiler.logical_cells.LogicalPlace, last : bool) : bool
+    {
+      when(place.Selected!=null) return true;
+      when(place.Preparing) return false;
+      place.Preparing=true;
+      try
+      {
+        when(place.Type.Hint.IsNone && place.Annotation!=null)
+        {
+          def stated=BindType(place.Annotation);
+          when(place.Type.TryUnify(stated)) place.Type.ForceUnify(stated);
+        }
+        def resolved=LogicalCellTerm(place.Raw);
+        when(resolved.IsNone) return false;
+        def target=resolved.Value;
+        when(target.Type.Hint.IsNone) return false;
+        def captures : SCG.List[LocalValue*TExpr]=SCG.List();
+        mutable writable=true;
+        def selected=SelectLogicalStorage(target,place,captures,ref writable);
+        when(selected==null) return false;
+        when(selected is TExpr.Error)
+        { place.Selected=selected;place.Definition=TExpr.Error();return true; }
+        unless(selected is TExpr.FieldMember || selected is TExpr.StaticRef || selected is TExpr.ArrayIndexer)
+        {
+          Message.Error(place.Location,"a nonlocal ref binding requires a field or array slot");
+          place.Selected=TExpr.Error();place.Definition=TExpr.Error();return true;
+        }
+        def cellType=match(selected)
+        {
+          | TExpr.FieldMember(receiver,field) => receiver.Type.Fix().TypeOfMember(field)
+          | TExpr.StaticRef(from,field,_) => from.Fix().TypeOfMember(field)
+          | TExpr.ArrayIndexer(arrayValue,_) =>
+            match(arrayValue.Type.Fix()) { | FixedType.Array(element,_) => element | _ => selected.Type }
+          | _ => selected.Type
+        };
+        unless(place.Type.TryUnify(cellType))
+        {
+          Message.Error(place.Location,"a typed ref binding must exactly match its source cell type; it cannot widen or narrow the cell");
+          place.Selected=TExpr.Error();place.Definition=TExpr.Error();return true;
+        }
+        place.Type.ForceUnify(cellType);
+        selected.ty=cellType;
+        when(place.Annotation!=null)
+        {
+          def stated=BindType(place.Annotation);
+          if(place.Type.TryUnify(stated) && TypeVar.StructuralEquals(cellType.DeepFix(),stated.DeepFix())
+            && Nemerle.Compiler.effect_analysis.EffectAnalysis.SameTypeContracts(cellType,stated)) place.Type.ForceUnify(stated);
+          else Message.Error(place.Location,"a typed ref binding must exactly match its source cell type; it cannot widen or narrow the cell");
+        }
+        place.Writable=writable;
+        place.Selected=selected;
+        // Taking and discarding an address validates null/bounds and type
+        // initialization without reading the cell. No pointer escapes this
+        // declaration, so later closures retain only receiver/index recipes.
+        def probe=LocalValue(place.Owner,Util.tmpname("reference_validation"),place.Location,selected.Type,LocalValue.Kind.Plain(),false);
+        probe.IsManagedPtr=true;probe.NeverClosurise=true;
+        mutable definition : TExpr=TExpr.DefValIn(InternalType.Void,probe,LogicalCellProbe(selected),
+          TExpr.Literal(place.Location,InternalType.Void,Literal.Void()));
+        for(mutable index=captures.Count-1;index>=0;index--)
+        {
+          mutable selectedCapture=captures[index];
+          def (local,expression)=(selectedCapture[0],selectedCapture[1]);
+          definition=TExpr.DefValIn(InternalType.Void,local,expression,definition);
+        }
+        place.Definition=definition;
+        true
+      }
+      finally {place.Preparing=false;}
+    }
+
+    ReadLogicalPlace(place : Nemerle.Compiler.logical_cells.LogicalPlace, location : Location, expected : TypeVar, last : bool) : option[TExpr]
+    {
+      unless(place.Creator.PrepareLogicalPlace(place,last)) return None();
+      when(place.ByRefThis && place.Owner!=current_fun)
+      {
+        Message.Error(location,"a reference into struct this cannot escape its defining function");
+        return Some(TExpr.Error());
+      }
+      def selected=place.Selected.Walk(node=>
+        match(node)
+        {
+          | TExpr.LocalRef(local) => TExpr.LocalRef(location,local.Type,local)
+          | _ => null
+        });
+      selected.Location=location;
+      selected.IsReadOnlyLogicalCell = !place.Writable;
+      Some(TypeExpr(PExpr.Typed(location,selected),expected))
+    }
+
+
+    DefaultSnapshot(value : PExpr, location : Location, color : int) : PExpr
+    {
+      unless(color==1 && WrittenByUser(location)) return value;
+      match(value)
+      {
+        | PExpr.TypeEnforcement(_,PExpr.Sequence) => value
+        | PExpr.TypeEnforcement(inner,type) =>
+          def copied=DefaultSnapshot(inner,location,color);
+          if(System.Object.ReferenceEquals(copied,inner)) value else PExpr.TypeEnforcement(value.Location,copied,type)
+        | PExpr.Ref(name) =>
+          match(local_context.FindLocal(name))
+          {
+            | Some(source) when source.BindingOwnership!=null && source.BindingOwnership.Mode=="immutable" => value
+            | Some(source) when source.LogicalPlace!=null =>
+              PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_logical_cell_capture")),[value])
+            | Some(source) when source.IsMutable || source.BindingOwnership!=null =>
+              PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_snapshot_copy")),[value])
+            | None => StorageSnapshot(value)
+            | _ => value
+          }
+        | PExpr.Member | PExpr.Indexer => StorageSnapshot(value)
+        | _ => value
+      }
+    }
+
+    StorageSnapshot(value : PExpr) : PExpr
+    {
+      PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_storage_capture")),[value])
+    }
+
+    StorageSnapshotRequired(value : TExpr) : option[bool]
+    {
+      match(value)
+      {
+        | TExpr.Delayed(delayed) =>
+          match(delayed.DtKind)
+          { | DelayedTyping.Kind.Resolved(inner) => StorageSnapshotRequired(inner)
+            | DelayedTyping.Kind.Error => Some(false) | _ => None() }
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => StorageSnapshotRequired(inner)
+        | TExpr.TypeConversion(inner,_,_,_) => StorageSnapshotRequired(inner)
+        | TExpr.FieldMember(_,field) | TExpr.StaticRef(_,field is IField,_) => Some(field.IsMutable)
+        | TExpr.PropertyMember(_,property) | TExpr.StaticPropertyRef(_,property) => Some(property.IsMutable)
+        | TExpr.Call(function,_,_) =>
+          // Indexer access still has a property reference here. Ordinary method
+          // calls remain result values, rather than reads of mutable storage.
+          match(LogicalCellTerm(function))
+          {
+            | None => None()
+            | Some(TExpr.PropertyMember(_,property)) | Some(TExpr.StaticPropertyRef(_,property)) => Some(property.IsMutable)
+            | _ => Some(false)
+          }
+        | TExpr.ArrayIndexer | TExpr.PointerIndexer => Some(true)
+        | TExpr.LocalRef(local) => Some((local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable")
+                                      && (local.IsMutable || local.BindingOwnership!=null))
+        | _ => Some(false)
+      }
+    }
+
+    SnapshotUnionCapture(value : PExpr, source : LocalValue, types : list[TypeVar]) : TExpr
+    {
+      FlowCheckAssigned(source,value.Location);
+      def cases=types.Map(type=>
+      {
+        def bound=Macros.NewSymbol("snapshot_value");
+        def shape=PExpr.TypedType(type);
+        def copy=PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_snapshot_copy")),[<[ $(bound : name) ]>]);
+        <[ case: | $(bound : name) is $shape => ($copy : object) ]>
+      }) + [<[ case: | null => null : object ]>,
+            <[ case: | _ => throw System.InvalidOperationException("The cell value does not match its checked types.") ]>];
+      def cell=PExpr.Typed(value.Location,TExpr.LocalRef(value.Location,InternalType.Object,source));
+      TypeExpr(<[ match($cell) { ..$cases } ]>,InternalType.Object)
+    }
+
+    SnapshotUnionBinding(name : PT.Name, value : PExpr, source : LocalValue, types : list[TypeVar]) : TExpr.DefValIn
+    {
+      def results=types.Map(SnapshotType);
+      def captured=SnapshotUnionCapture(value,source,types);
+      def binding=DefineLocal(name,InternalType.Object,LocalValue.Kind.Plain(),false);
+      binding.Flow=Nemerle.Compiler.typer_flow.LocalFlow(Nemerle.Compiler.typer_flow.FlowFacts.Key(name.Id,name.Location),true,false,this,flow_nested);
+      binding.Flow.TopLevel=FlowTopLevel(name);
+      AddLocal(name,binding);
+      flow[binding]=Nemerle.Compiler.typer_flow.FlowPoint(results,false);
+      FlowSeen(name.Location,results,true);
+      TExpr.DefValIn(name.Location.Combine(value.Location),null,binding,captured,null)
+    }
+
+    TypeLocalDefinition (is_mutable : bool, name : PT.Name, val : PExpr) : TExpr.DefValIn
+    {
+      CheckLocalRedefinition(is_mutable,name);
+      def val=if(is_mutable) val else DefaultSnapshot(val,name.Location,name.color);
+      when(!is_mutable)
+        match(val)
+        {
+          | PExpr.Call(PExpr.Ref(marker),[PExpr.Ref(source)]) when marker.Id=="_N_snapshot_copy" =>
+            def (cell,types)=FlowSet(source);
+            when(cell!=null) return SnapshotUnionBinding(name,val,cell,types);
+          | _ => ();
+        }
 
       // An untyped `mutable' is a logical container while typing. Lowering chooses its CLR storage after the scope
       // is complete; a value of several types bound to a name gives the name those types.
@@ -3779,9 +4269,11 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             tv'.ForceProvide (tv);
             (ImplicitCast (val, tv'), tv')
           } else (val, tv);
-        def decl = DefineLocal (name, decl_ty,
+        def qualifiedType=Nemerle.Compiler.effect_types.EffectTypes.DeclaredType(val);
+        def decl = DefineLocal (name, if(Nemerle.Compiler.effect_types.EffectTypes.Contains(qualifiedType)) qualifiedType else decl_ty,
                                 LocalValue.Kind.Plain (),
                                 is_mutable);
+        decl.BindingOwnership=Nemerle.Compiler.ownership.Ownership.Annotation(val);
         AddLocal (name, decl);
         TExpr.DefValIn (name.Location.Combine(val.Location), null, decl, val, null)
         }
@@ -3953,7 +4445,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     static FlowReplace (e : PExpr, child : PExpr, by : PExpr) : PExpr
     {
       def r (x : PExpr) : PExpr { if (x : object == child) by else x }
-      def loc = e.Location;
+      mutable loc = e.Location;
       match (e)
       {
         | PExpr.Call (PExpr.Member (obj, n) as m, args) => PExpr.Call (loc, PExpr.Member (m.Location, r (obj), n), args.Map (r))
@@ -4104,6 +4596,79 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       }
     }
 
+    SnapshotType(source : TypeVar) : TypeVar
+    {
+      def schemas=Nemerle.Compiler.snapshot_schemas.SnapshotSchemas.For(Manager);
+      schemas.Shape(source,(type : TypeVar)=>
+      {
+        ReportError(messenger,"copy needs a known immutable representation for generic parameter " + type);
+        InternalType.Object
+      },text=>ReportError(messenger,text),()=> !messenger.SeenError)
+    }
+
+    TypeSnapshot(value : PExpr, expected : TypeVar) : TExpr
+    {
+      def source=TypeExpr(value);
+      def errors=Message.ErrorCount;
+      def target=if(expected.Hint.IsSome || expected.ImplicitCastHint==null) expected else expected.ImplicitCastHint;
+      match((source.Type.Hint,target.Hint,Manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"])))
+      {
+        | (Some(FixedType.Array(element,1)),Some(FixedType.Class(snapshot,[item])),Some(runtime))
+            when snapshot.Equals(runtime) && element.Hint.IsNone => _=element.Unify(item);
+        | _ => ();
+      }
+      when(!Nemerle.Compiler.ownership.Ownership.ScalarType(source.Type)
+           && Nemerle.Compiler.ownership.Ownership.ImmutableType(source.Type))
+      {
+        unless(Expect(expected,source.Type,"immutable value snapshot")) return TExpr.Error();
+        // Preserve the native immutable value, but make this an rvalue rather
+        // than another address of the mutable source cell. The binding's
+        // policy also guards calls that could mutate a struct receiver.
+        def copied=TExpr.Sequence(value.Location,source.Type,
+          TExpr.Literal(value.Location,InternalType.Void,Literal.Void()),source);
+        copied.IsReadOnlyLogicalCell=true;
+        copied.BindingOwnership=Nemerle.Compiler.ownership.OwnershipBinding("immutable","immutable value snapshot",true,value.Location);
+        copied.BindingOwnership.IsSnapshotValue=true;
+        CurrentMethodBuilder.HasOwnershipBindings=true;
+        return copied;
+      }
+      def result=SnapshotType(source.Type);
+      unless(Expect(expected,result,"immutable snapshot") && errors==Message.ErrorCount && !messenger.SeenError) return TExpr.Error();
+      match(source.Type.Hint)
+      {
+        | Some(FixedType.Array(element,1)) =>
+          match((Manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime"]),result.Hint))
+          {
+            | (Some(runtime),Some(FixedType.Class(_, [item]))) =>
+              match(runtime.LookupMember("CopyArray").Find(member=>member is IMethod))
+              {
+                | Some(method is IMethod) =>
+                  def signature=FixedType.ConstructFunctionType([source.Type],result);
+                  def function=TExpr.StaticRef(signature,runtime.GetMemType() :> FixedType.Class,method,[element,item]);
+                  TExpr.Call(value.Location,result,function,[Parm(ParmKind.Normal,source,"",source.Type)],false)
+                | _ => ReportError(messenger,"the runtime is missing immutable array copying"); TExpr.Error();
+              }
+            | _ => ReportError(messenger,"the runtime is missing immutable array copying"); TExpr.Error();
+          }
+        | Some(FixedType.Class) when !source.Type.Equals(result)
+        | Some(FixedType.Tuple) when !source.Type.Equals(result) =>
+          match(Manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime"]))
+          {
+            | Some(runtime) =>
+              match(runtime.LookupMember("CopyObject").Find(member=>member is IMethod))
+              {
+                | Some(method is IMethod) =>
+                  def signature=FixedType.ConstructFunctionType([source.Type],result);
+                  def function=TExpr.StaticRef(signature,runtime.GetMemType() :> FixedType.Class,method,[source.Type,result]);
+                  TExpr.Call(value.Location,result,function,[Parm(ParmKind.Normal,source,"",source.Type)],false)
+                | _ => ReportError(messenger,"the runtime is missing immutable object copying"); TExpr.Error();
+              }
+            | _ => ReportError(messenger,"the runtime is missing immutable object copying"); TExpr.Error();
+          }
+        | _ => source
+      }
+    }
+
     /// Whether `value' can be assigned to a value of type `target' (speculatively: nothing is reported or kept).
     FlowFits (value : TExpr, target : TypeVar) : bool
     {
@@ -4150,7 +4715,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     /// kept over what the reads in its cases see (each one of its types); a later typing attempt replaces both.
     FlowSeen (location : Location, types : list[TypeVar], check : bool) : void
     {
-      def seen = Manager.FlowTypesSeen;
+      mutable seen = Manager.FlowTypesSeen;
       when (seen != null && WrittenByUser (location))
       {
         def key = $"$(location.FileIndex):$(location.Line):$(location.Column)";
@@ -4169,7 +4734,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         def index = assignments.FindIndex(a => a[1].Flow.Storage && a[2].Fix().IsValueType);
         when (index >= 0)
         {
-          def (location, local, type) = assignments[index];
+          mutable selectedAssignment = assignments[index];
+          def (location, local, type) = (selectedAssignment[0], selectedAssignment[1], selectedAssignment[2]);
           def name = local.Name;
           Message.Warning (10014, location,
             $"`$name' changes type, so it is kept as an object, and this assignment boxes its $type value each time it runs "
@@ -4183,7 +4749,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     {
       when (WrittenByUser (location))
       {
-        def origins = GetTopTyper ().flow_origins;
+        mutable origins = GetTopTyper ().flow_origins;
         def name = match (value.Hint) { | Some (t) => t.ToString () | None => null };
         mutable seen;
         unless (origins.TryGetValue (local.Flow.Key, out seen)) { seen = SCG.List (); origins [local.Flow.Key] = seen }
@@ -4252,7 +4818,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     FlowTopLevel (name : PT.Name) : bool
     {
       def method = current_method_builder;
-      def script = Manager.Options.Script;
+      mutable script = Manager.Options.Script;
       // (the code itself, or an iterator's body, which its yielding function holds: an async top-level code's)
       def own = match (parent_typer) { | None => true | Some (p) => current_fun.Name == "_N_yielding_function" && p.parent_typer.IsNone };
       own && flow_nested == 0 && method != null
@@ -4284,6 +4850,9 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     TypeDefPattern (pattern : PExpr, value : PExpr) : TExpr
     {
+      def color=match(pattern)
+      { | PExpr.Ref(name) | PExpr.TypeEnforcement(PExpr.Ref(name),_) => name.color | _ => 1 };
+      def value=DefaultSnapshot(value,pattern.Location,color);
       match ((pattern, value))
       {
         // the shape is written out on both sides: each part is its own definition, as in a tuple
@@ -4643,6 +5212,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     TypeIndexer(indexerExpr : PExpr, pExpr : PExpr, args : list[PExpr], expected : TypeVar) : TExpr
     {
       def tExpr = TypeExpr(pExpr);
+      when(HasHigherKindReceiver(tExpr))
+        return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,tExpr,"index-get","Item",args.Map(TypeExpr),expected,indexerExpr.Location);
       def func = DelayTypingOfIndexerExpr(tExpr, pExpr, args, expected, _);
 
       DelayAction(indexerExpr, expected, DelayedLambdaAction(desc = "delayed typing of indexer", fn = func))
@@ -5089,7 +5660,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     /// derives from): the member of the extension block in its slot (FileModuleRegistry.LateMembers); null otherwise.
     internal LateExtension (obj : TExpr, name : PT.Name) : PExpr
     {
-      def registry = Manager.FileModuleRegistry;
+      mutable registry = Manager.FileModuleRegistry;
       def find (ti : TypeInfo) : string
       {
         if (ti == null) null
@@ -5113,6 +5684,9 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     {
       def mem_name = name.body;
       def dot = DotOf (expr);
+      when(dot!=MemberDot.Extension && !["Unpack","Invoke","InvokeTyped","InvokeVoid","Dispose"].Contains(mem_name.Id)
+        && HasHigherKindReceiver(obj))
+        return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,obj,"get",mem_name.Id,[],expected,expr.Location);
 
       match (TypeMember (obj, mem_name, expected, dot = dot))
       {
@@ -5203,7 +5777,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           | Some (t) => t
           | None => null
         };
-      def script = Manager.Options.Script;
+      mutable script = Manager.Options.Script;
       when (script != null && current_type.FullName == script.TypeName
             && CurrentFunction != null && script.FunctionScopes.ContainsKey(CurrentFunction.Name))
         match (possible_type)
@@ -5304,7 +5878,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         }
 
         lookup (possible_type);
-        def members = res;
+        mutable members = res;
         res = [];
 
         foreach (meth in Manager.LibrariesManager.GetExtensionMethods(name.Id, name.GetEnv(env)))
@@ -5504,6 +6078,24 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       | _ => false
     }
 
+    // Probing a type name as a value leaves unresolved constructor overloads.
+    HasValueRoot(expression : PExpr) : bool
+    {
+      match(expression)
+      {
+        | PExpr.Ref(name) => local_context.FindLocal(name).IsSome
+        | PExpr.Member(receiver,_) | PExpr.Indexer(receiver,_) => HasValueRoot(receiver)
+        | PExpr.Typed => true
+        | _ => !CanBeTypeName(expression)
+      }
+    }
+
+    HasHigherKindReceiver(receiver : TExpr) : bool
+    {
+      Nemerle.Compiler.higher_kinds.HigherKinds.IsApplication(receiver.Type)
+        && !(current_type!=null && receiver.Type.TypeInfo.Equals(current_type))
+    }
+
     IsBlockReturn (name : PT.Name) : bool
     {
       local_context.FindLocal (name)
@@ -5520,10 +6112,18 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           mutable result = null;
           mutable ty     = null;
 
+          when(local.LogicalPlace!=null)
+          {
+            local.EverUsed=true;
+            mutable place=local.LogicalPlace;
+            return DelayAction(PExpr.Ref(name.Location,name),expected,
+              DelayedLambdaAction(desc="logical cell access",fn=last=>ReadLogicalPlace(place,name.Location,expected,last)));
+          }
+
           match (local.ValKind)
           {
             | LocalValue.Kind.MacroRedirection (PExpr.Ref(redirectedName)) =>
-              def loc = name.Location;
+              mutable loc = name.Location;
               def newName = PT.Name(redirectedName.Id, loc, redirectedName.color, redirectedName.context, name.ParsedId);
               def redirectedExpr = PExpr.Ref(loc, newName);
               result = TypeExpr (redirectedExpr, expected);
@@ -5611,12 +6211,20 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     public TypeNameFull(expr : PExpr, expected : TypeVar, for_completion = false) : list[OverloadPossibility]
     {
-      def script = Manager.Options.Script;
+      mutable script = Manager.Options.Script;
+      def scriptUseName(name : PT.Name) : bool
+      {
+        if(name.color<=1 || name.context==null || script==null
+          || name.context.CurrentNamespace.GetDisplayName()==env.CurrentNamespace.GetDisplayName()) true
+        // A definition-site helper wins over script helpers/receivers. Names
+        // newly generated by a macro still reach members generated beside them.
+        else name.context.LookupSymbolExt([name.Id],null).IsEmpty
+      }
       when (script != null && current_type.FullName == script.TypeName)
       {
         match (Util.QidOfExpr(expr))
         {
-          | Some((parts, original)) =>
+          | Some((parts, original)) when scriptUseName(original) =>
             def first = PT.Name(parts.Head, original.Location, original.color, original.context, parts.Head);
             when (local_context.FindLocal(first).IsNone)
             {
@@ -5728,7 +6336,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         match (expr)
         {
           | PExpr.ToComplete(name) when is_method
-          | PExpr.Ref(name)        when is_method =>
+          | PExpr.Ref(name)        when is_method && (script==null || current_type.FullName!=script.TypeName || scriptUseName(name)) =>
             def res =
               try
               {
@@ -5798,7 +6406,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       when (script != null && current_type.FullName == script.TypeName && is_method)
         match (expr)
         {
-          | PExpr.Ref(name) =>
+          | PExpr.Ref(name) when scriptUseName(name) =>
             for (mutable i = script.ReceiverCount - 1; i >= 0; i--)
             {
               def receiver = TypeExpr(<[ this.$(script.Prefix + "receiver" + i : usesite) ]>);
@@ -6100,6 +6708,22 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       }
 
       mutable parameters = parms.Map(compile_parm);
+
+      unless(is_property)
+        match(pfnc)
+        {
+          | PExpr.Member(receiver,PT.Splicable.Name(name)) when DotOf(pfnc)!=MemberDot.Extension
+              && HasValueRoot(receiver) && !["Unpack","Invoke","InvokeTyped","InvokeVoid","Dispose"].Contains(name.Id) =>
+            def typedReceiver=TypeExpr(receiver);
+            when(!IsError(typedReceiver) && HasHigherKindReceiver(typedReceiver))
+            {
+              when(parameters.Exists(parameter=>parameter.kind!=ParmKind.Normal || parameter.name!=""))
+                ReportError(messenger,"a higher-kind access profile currently requires positional value arguments");
+              return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,typedReceiver,"call",name.Id,
+                parameters.Map(parameter=>parameter.expr),expected,callExpr.Location);
+            }
+          | _ => ();
+        }
       
       def fnc =
         match (pfnc, parameters)
@@ -6276,7 +6900,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     #region Type conversions
     TypeConversion(parsedExpr : PExpr, expr : TExpr, to : FixedType) : TExpr
     {
-      def loc = parsedExpr?.Location;
+      mutable loc = parsedExpr?.Location;
 
       when (expr.Type.HintFast == null)
       {
@@ -6493,7 +7117,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     TypeMatchCases(mtch : PExpr.Match, expected : TypeVar) : TExpr
     {
-      def mtchLoc = mtch.Location;
+      mutable mtchLoc = mtch.Location;
       def matched_value_type = FreshTypeVar();
 
       // check if there is some expression to match,
@@ -6660,8 +7284,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             {
               foreach (case in cases)
               {
-                def body     = case.body;
-                def caseType = body.Type;
+                mutable body     = case.body;
+                mutable caseType = body.Type;
                 when (!(caseType.IsConstrained || expected.IsConstrained) || !caseType.Require(expected))
                   ret(false);
               };
@@ -6716,7 +7340,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                 surroundwith(speculatitveTyping)
                   foreach (case when !IsError(case.body) in cases)
                   {
-                    def caseType = case.body.Type;
+                    mutable caseType = case.body.Type;
                     loc          = case.body.Location;
                     typeName     = caseType.ToString();
 
@@ -6743,7 +7367,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               {
                 foreach (case when !IsError(case.body) in cases)
                 {
-                  def body    = case.body;
+                  mutable body    = case.body;
                   def newBody = 
                     if (GetLastTExpr(body) is TExpr.Goto)
                       body
@@ -6773,7 +7397,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     #region Special macros
     TypeBlock (nameRef : PExpr.Ref, body : PExpr, expected : TypeVar) : TExpr
     {
-      def name : PT.Name = nameRef.name;
+      mutable name : PT.Name = nameRef.name;
       PushLocals ();
       try {
         // the type is bogus here, it is handled specially in TypeLocal
@@ -6977,7 +7601,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             def yes = TExpr.Literal (InternalType.Boolean, Literal.Bool (true));
             Match_case ([(cntpat, yes, [])], TExpr.Goto (m.Type, id, 1), false)
           });
-          s.e1 = TExpr.Match (m.Type, m.expr, cases + m.cases)
+          s.e1 = TExpr.Match (m.Type, m.expr, cases + m.cases);
+          s.e1.IsResumeDispatch = true
         | _ => Nemerle.Compiler.UtilMacros.ice ($ "e = $e")
       }
     }
@@ -7983,6 +8608,31 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       }
 
 
+      public IsWritableReferenceCall : bool
+      {
+        get
+        {
+          def writable(member : IMember) : bool
+          {
+            match(member)
+            {
+              | property is IProperty => Nemerle.Compiler.typer_csharp.ReturnsWritableReference(property.GetGetter())
+              | _ => Nemerle.Compiler.typer_csharp.ReturnsWritableReference(member)
+            }
+          }
+          match(DtKind)
+          {
+            | Kind.OverloadedOperator(candidates,_,_,_,_,_)
+            | Kind.Overloaded(candidates) => !candidates.IsEmpty && candidates.ForAll(candidate=>writable(candidate.Member))
+            | Kind.Resolved(TExpr.MethodRef(_,method,_,_))
+            | Kind.Resolved(TExpr.StaticRef(_,method,_)) => writable(method)
+            | Kind.Resolved(TExpr.PropertyMember(_,property))
+            | Kind.Resolved(TExpr.StaticPropertyRef(_,property)) => writable(property)
+            | _ => false
+          }
+        }
+      }
+
       public IsMutableIndexer : bool
       { 
         get {
@@ -8165,7 +8815,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
       public GetDescriptionForError () : list [Location * string]
       {
-        def loc = this.Location;
+        mutable loc = this.Location;
         def used(o) { o.UsedLastTime }
         def makeOverloads(overloads, msg)
         {
@@ -8306,7 +8956,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       {
         def wrapeOverloadPossibilityToNullable(overload : OverloadPossibility) : OverloadPossibility
         {
-          def nullable = InternalType.Generic_Nullable_tc;
+          mutable nullable = InternalType.Generic_Nullable_tc;
           def wrapParamTypes(types : array[TypeVar]) : TypeVar
           {
             if (types.Length == 1)
@@ -8444,7 +9094,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             }
 
           | Kind.Overloaded (overloads) =>
-            def expr = DtKind.filtering_expression;
+            mutable expr = DtKind.filtering_expression;
             def o1 =
               if (expr == null) 
               {
@@ -8474,8 +9124,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                     fun()
                     {
                       def overloadExpr = o.Compile();
-                      def expr = typer.TryAddCastTo(overloadExpr, type, _speculative);
-                      expr != null
+                      def convertedExpr = typer.TryAddCastTo(overloadExpr, type, _speculative);
+                      convertedExpr != null
                     });
                 }
 
@@ -8523,7 +9173,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                   // [End of overload resoluton process]
                   // Add implicit cast if needed.
                   def expr1 = one.Compile();
-                  def ext = one.ExtensionMethodObject;
+                  mutable ext = one.ExtensionMethodObject;
                   def expr2 = 
                     if (ext == null || expr != null)
                       typer.TryAddCastTo(expr1, expected, _speculative)
@@ -8594,7 +9244,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               }
             unless (added)
             {
-                def expr = DtKind.filtering_expression;
+                mutable expr = DtKind.filtering_expression;
 
                 def (o1, isResolveOverloadCalled) =
                   if (expr == null)
@@ -8686,7 +9336,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           def old_speculative = _speculative;
           _speculative = _speculative || speculative;
           Manager.IsSpeculativeTyping = _speculative;
-          def tmp = typer.local_context;
+          mutable tmp = typer.local_context;
           try 
           {
             typer.local_context = local_context;
@@ -8844,7 +9494,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           Debug.WriteLine("]");
 #endif
 
-          def strType = InternalType.String;
+          mutable strType = InternalType.String;
 
           if (bastOk2.IsEmpty && !overloads.IsEmpty && overloads.Head.Member.Name == "op_Addition" && parms.Exists(p => p.expr.Type.Equals(strType)) && expected.TryUnify(strType))
           {
@@ -8980,8 +9630,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     static PreferLessGenericMethods(m1 : IMethod, m2 : IMethod) : int
     {
-      def params1 = m1.Header.Parameters;
-      def params2 = m2.Header.Parameters;
+      mutable params1 = m1.Header.Parameters;
+      mutable params2 = m2.Header.Parameters;
     
       def cmpTypesArgs(t1 : TypeVar, t2 : TypeVar, acc : int) : int
       {
@@ -9047,7 +9697,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     public static IsMemberLocationCorrect(x : OverloadPossibility) : bool
     {
-      def memLoc  = x.Member.Location;
+      mutable memLoc  = x.Member.Location;
       //TODO: VladD2: Maybe try to resolve reference on dll's in IDE-mode? We can forward it into generated file or into Object Browser
       memLoc.Line != 0 && System.IO.File.Exists(memLoc.File)
     }
@@ -9135,7 +9785,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         else
         {
           def ids = (tc1, tc2);
-          def better_type_cache = Manager.Typer_BetterTypeCache;
+          mutable better_type_cache = Manager.Typer_BetterTypeCache;
           mutable result;
           mutable known;
           lock (better_type_cache) known = better_type_cache.TryGetValue(ids, out result);   // (-parallel's workers too)
@@ -9166,8 +9816,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     
     IsBetterOverload (o1 : OverloadPossibility, o2 : OverloadPossibility) : bool
     {
-      def f1 = o1.FormalTypes;
-      def f2 = o2.FormalTypes;
+      mutable f1 = o1.FormalTypes;
+      mutable f2 = o2.FormalTypes;
       // Message.Debug($"$o1==$(NList.FromArray(f1)) != $o2==$(NList.FromArray(f2))");
 
       System.Diagnostics.Debug.Assert(f1 != null && f2 != null, null, null);
@@ -9243,8 +9893,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         if (o.ExtensionMethodObject == null) argsTypes 
         else o.ExtensionMethodObject.Type :: argsTypes
       }
-      def formalTypes1 = o1.FormalTypes;
-      def formalTypes2 = o2.FormalTypes;
+      mutable formalTypes1 = o1.FormalTypes;
+      mutable formalTypes2 = o2.FormalTypes;
       def matchs1 = formalTypes1.:Map2ToArray(makeArgsTypes(o1), matchType);
       def matchs2 = formalTypes2.:Map2ToArray(makeArgsTypes(o2), matchType);
       assert(matchs1.Length == matchs2.Length);
@@ -9255,7 +9905,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         // If not the best argument, the reason for it may be implicit type conversion. Let's try to
         // drop overload with has arguments that are better in terms of a subtype / supertype.
 
-        def extArg1 = o1.ExtensionMethodObject;
+        mutable extArg1 = o1.ExtensionMethodObject;
         assert(extArg1 == null && o2.ExtensionMethodObject == null
              || extArg1 != null && o2.ExtensionMethodObject != null);
 
@@ -9266,8 +9916,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         foreach (t1 in formalTypes1 with i)
         {
           assert(i < argTypes.Length);
-          def t2      = formalTypes2[i];
-          def argType = argTypes[i];
+          mutable t2      = formalTypes2[i];
+          mutable argType = argTypes[i];
 
           if        (t1.TryRequire(t2) && argType.TryRequire(t1) && !t2.TryRequire(t1))
             overload1Wins |= true;
@@ -9771,7 +10421,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
       TypeRef(matched_value_type : TypeVar, pattern : PT.PExpr.Ref) : Pattern
       {
-        def name = pattern.name;
+        mutable name = pattern.name;
         def id   = name.Id;
 
         def pat =
@@ -9801,7 +10451,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                       is_where : bool, is_warns : bool = false) : Pattern
       {
         //name.ResetTypedObject(); //name.TypedObject = null;
-        def nameloc = name.Location;
+        mutable nameloc = name.Location;
         def free = matched_value_type.IsFree;
         
         def pat = match (Util.QidOfExpr(name))

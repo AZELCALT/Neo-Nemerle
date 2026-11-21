@@ -1,0 +1,271 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.typer;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.subst;
+using Nemerle.Compiler.higher_kinds;
+using Nemerle.Compiler.higher_kind_access;
+using Nemerle.Compiler.higher_kind_metadata;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+internal sealed class HigherKindCall
+{
+  public Target : TFunHeader;
+  public Substitution : Subst;
+  public mutable Location : Location;
+  public this(target : TFunHeader, substitution : Subst, location : Location)
+  {Target=target;Substitution=substitution;Location=location;}
+}
+
+internal sealed class HigherKindMethod
+{
+  public mutable Method : IMethod;
+  public Operations : SCG.Dictionary[string,HigherKindOperation]=SCG.Dictionary();
+  public Calls : SCG.List[HigherKindCall]=SCG.List();
+}
+
+// Stage-two collection gives mutually recursive generic functions a complete
+// demand graph before any adapters are instantiated. Calls forward demands
+// through the same substitutions that instantiate their ordinary CLR signature.
+internal sealed class HigherKindSchemes
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,HigherKindSchemes]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  manager : ManagerClass;
+  methods : SCG.Dictionary[TFunHeader,HigherKindMethod]=SCG.Dictionary();
+  generated : SCG.HashSet[string]=SCG.HashSet();
+  mutable draining : bool;
+  private this(manager : ManagerClass) {this.manager=manager;}
+  static For(manager : ManagerClass) : HigherKindSchemes
+  {instances.GetValue(manager,value=>HigherKindSchemes(value))}
+
+  static Key(operation : HigherKindOperation) : string
+  {operation.Identity+"|"+operation.Receiver.DeepFix().ToString()+"|"
+    +operation.Arguments.Map(type=>type.DeepFix().ToString()).ToString(";")+"|"+operation.Result.DeepFix().ToString()}
+
+  public static Record(typer : Typer, body : TExpr) : void
+  {
+    when(typer.Manager.StateInference!=0) return;
+    def schemes=For(typer.Manager);
+    when(schemes.draining) return;
+    def collect(header : TFunHeader, body : TExpr) : void
+    {
+      def plan=HigherKindMethod();
+      when(header.Equals(typer.CurrentMethodBuilder.Header)) plan.Method=typer.CurrentMethodBuilder;
+      def scan(expression : TExpr) : void
+      {_=expression.Walk(node=>
+      {
+        when(node.HigherKindOperation!=null)
+        {mutable operation=node.HigherKindOperation;plan.Operations[Key(operation)]=operation;}
+        match(node)
+        {
+          | TExpr.DefFunctionsIn(functions,_) =>
+            foreach(function in functions)
+              match(function.body) { | FunBody.Typed(inner) => collect(function,inner) | _ => (); }
+            // Visit the continuation once without attributing nested bodies to
+            // the enclosing declaration.
+            scan((node :> TExpr.DefFunctionsIn).body);
+            return node;
+          | call is TExpr.Call =>
+            mutable target : TFunHeader=null;
+            mutable variables : list[StaticTypeVar]=[];
+            mutable arguments : list[TypeVar]=[];
+            def substitution=Subst();
+            match(call.func)
+            {
+              | TExpr.StaticRef(from,method is IMethod,typeArguments) =>
+                when(method is Nemerle.Compiler.builtin_method.BuiltinMethod) return null;
+                target=method.Header;variables=target.TypeParameters;arguments=typeArguments;
+                schemes.Import(method);
+                when(from.tycon.Typarms.Length==from.args.Length)
+                  NList.Iter2(from.tycon.Typarms,from.args,(parameter,argument)=>substitution.Add(parameter,argument));
+              | TExpr.MethodRef(receiver,method,typeArguments,_) =>
+                when(method is Nemerle.Compiler.builtin_method.BuiltinMethod) return null;
+                target=method.Header;variables=target.TypeParameters;arguments=typeArguments;
+                schemes.Import(method);
+                def from=receiver.Type.Fix().GetInstantiatedSuperType(method.DeclaringType);
+                NList.Iter2(from.tycon.Typarms,from.args,(parameter,argument)=>substitution.Add(parameter,argument));
+              | TExpr.LocalFunRef(local,typeArguments) =>
+                match(local.ValKind)
+                { | LocalValue.Kind.Function(header,_) => target=header;variables=header.TypeParameters;arguments=typeArguments; | _ => (); }
+              | _ => ();
+            }
+            when(target!=null && variables.Length==arguments.Length)
+            {
+              NList.Iter2(variables,arguments,(parameter,argument)=>substitution.Add(parameter,argument));
+              plan.Calls.Add(HigherKindCall(target,substitution,call.Location));
+            }
+          | _ => ();
+        }
+        null
+      });}
+      scan(body);
+      schemes.methods[header]=plan;
+    }
+    collect(typer.CurrentMethodBuilder.Header,body);
+  }
+
+  Instantiate(operation : HigherKindOperation, substitution : Subst) : HigherKindOperation
+  {HigherKindOperation(operation.Identity,operation.Kind,operation.Member,substitution.Apply(operation.Receiver.Fix()),
+    operation.Arguments.Map(type=>substitution.Apply(type.Fix())),substitution.Apply(operation.Result.Fix()),operation.Location)}
+
+  Import(method : IMethod) : void
+  {
+    when(method.DeclaringType is TypeBuilder || methods.ContainsKey(method.Header)) return;
+    def plan=HigherKindMethod();
+    methods.Add(method.Header,plan);
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","GenericAccessRequirementAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        foreach(attribute in method.GetMethodBase().GetCustomAttributesData())
+          when(attribute.AttributeType==marker.SystemType)
+            try
+            {
+              unless(attribute.ConstructorArguments.Count==1 && attribute.ConstructorArguments[0].Value is string)
+                throw System.FormatException("invalid access requirement metadata");
+              def operation=HigherKindMetadata.Decode(method,attribute.ConstructorArguments[0].Value :> string);
+              plan.Operations[Key(operation)]=operation;
+            }
+            catch { | error is System.Exception => Message.Error(method.Location,"invalid higher-kind access requirement: "+error.Message); }
+      | _ => ();
+    }
+  }
+
+  public static Flush(manager : ManagerClass) : void
+  {mutable schemes;when(instances.TryGetValue(manager,out schemes)) schemes.Flush();}
+
+  Flush() : void
+  {
+    when(draining) return;
+    draining=true;
+    try
+    {
+      mutable changed=true;
+      while(changed)
+      {
+        changed=false;
+        foreach(plan in methods.Values)
+          foreach(call in plan.Calls)
+          {
+            mutable callee;
+            when(methods.TryGetValue(call.Target,out callee))
+              foreach(operation in SCG.List(callee.Operations.Values).ToArray())
+              {
+                def instantiated=Instantiate(operation,call.Substitution);
+                def key=Key(instantiated);
+                unless(plan.Operations.ContainsKey(key))
+                {plan.Operations.Add(key,instantiated);changed=true;}
+              }
+          }
+      }
+      foreach(plan in methods.Values)
+      {
+        when(plan.Method!=null && (HigherKinds.ContainsApplication(plan.Method.ReturnType)
+          || plan.Method.Header.Parameters.Exists(parameter=>HigherKinds.ContainsApplication(parameter.Type))))
+          match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+          {
+            | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(plan.Method.GetMethodBase(),
+                manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,"NemerleHigherKinds"));
+            | _ => Message.Error(plan.Method.Location,"the target cannot mark a higher-kind CLR boundary; expose an ordinary library wrapper");
+          }
+        when(plan.Method!=null && plan.Operations.Count>0)
+          match(manager.CoreEnv.LookupType(["Nemerle","Internal","GenericAccessRequirementAttribute"]))
+          {
+            | Some(marker) =>
+              foreach(operation in plan.Operations.Values)
+                manager.Hierarchy.ClrEmitter.SetAttribute(plan.Method.GetMethodBase(),
+                  manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,HigherKindMetadata.Encode(manager,plan.Method,operation)));
+            | _ => Message.Error(plan.Method.Location,"the runtime cannot preserve higher-kind access requirements");
+          }
+        foreach(operation in plan.Operations.Values)
+        {
+          def native=HigherKinds.NativeType(manager,operation.Receiver);
+          when(native!=null && generated.Add(Key(operation))) Emit(operation,native);
+        }
+      }
+    }
+    finally {draining=false;}
+  }
+
+  Emit(operation : HigherKindOperation, native : TypeVar) : void
+  {
+    def variables : SCG.List[StaticTypeVar]=SCG.List();
+    def seen : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+    def collect(type : TypeVar) : void
+    {
+      match(type.Hint)
+      {
+        | Some(FixedType.StaticTypeVarRef(parameter)) =>
+          when(seen.Add(parameter)) {variables.Add(parameter);foreach(constraint in parameter.Constraints) collect(constraint);}
+        | Some(FixedType.Class(_,arguments)) | Some(FixedType.Tuple(arguments)) => foreach(argument in arguments) collect(argument);
+        | Some(FixedType.Fun(from,to)) => collect(from);collect(to);
+        | Some(FixedType.Array(element,_)) => collect(element);
+        | _ => ();
+      }
+    }
+    collect(native);foreach(argument in operation.Arguments) collect(argument);collect(operation.Result);
+    def (substitution,parameters)=StaticTypeVar.CopyList(NList.FromArray(variables.ToArray()));
+    def receiverType=substitution.Apply(native.Fix());
+    def argumentTypes=operation.Arguments.Map(type=>substitution.Apply(type.Fix()));
+    def resultType=substitution.Apply(operation.Result.Fix());
+    def scope=manager.CoreEnv.EnterIntoNamespace(["_N_HigherKinds"]);
+    def name=Name("Access_"+manager.GetNewId().ToString(),0,scope);
+    def scheme=HigherKindMetadata.Scheme(manager,operation,native,NList.FromArray(variables.ToArray()));
+    def declaration= <[ decl:
+      [Nemerle.Internal.GenericAccessRegistration($(operation.Identity : string),$(scheme : string))]
+      public sealed class $(name : name) : Nemerle.generic_access_runtime.GenericAccessAdapter {}
+    ]>;
+    declaration.Location=operation.Location.AsGenerated();
+    def builder=scope.Define(declaration,false);
+    builder.forced_typarms=parameters;
+    builder.FixupDefinedClass();
+    def nativeName=Nemerle.Compiler.macros.Macros.NewSymbol("receiver");
+    mutable argumentIndex=0;
+    def accesses=argumentTypes.Map(type=>
+    {def index=argumentIndex;argumentIndex++;<[ (arguments[$(index : int)] :> $(type : typed)) ]>});
+    def receiver= <[ $(nativeName : name) ]>;
+    def use=match(operation.Kind)
+    {
+      | "get" => <[ $receiver.$(operation.Member : dyn) ]>
+      | "set" => <[ $receiver.$(operation.Member : dyn) = $(accesses.Head) ]>
+      | "index-get" => <[ $receiver[..$accesses] ]>
+      | "index-set" =>
+        def indices=accesses.FirstN(accesses.Length-1);
+        <[ $receiver[..$indices] = $(accesses.Last) ]>
+      | _ => <[ $receiver.$(operation.Member : dyn)(..$accesses) ]>
+    };
+    def result=if(resultType.Hint is Some(FixedType.Void)) <[ {$use;null} ]>
+      else <[ (($use : $(resultType : typed)) : object) ]>;
+    builder.Define(<[ decl:
+      public override InvokeRef(receiver : ref object, arguments : array[object]) : object
+      {
+        mutable $(nativeName : name) : $(receiverType : typed) = receiver :> $(receiverType : typed);
+        try {$result} finally {receiver=($(nativeName : name) : object);}
+      }
+    ]>);
+    builder.Define(<[ decl:
+      public override Invoke(receiver : object, arguments : array[object]) : object
+      {mutable target=receiver;this.InvokeRef(ref target,arguments)}
+    ]>);
+    argumentIndex=0;
+    def profileParameters= <[ parameter: receiver : $(receiverType : typed) ]>
+      ::argumentTypes.Map(type=>
+      {def index=argumentIndex;argumentIndex++;<[ parameter: $("argument"+index.ToString() : dyn) : $(type : typed) ]>});
+    builder.Define(<[ decl:
+      public static _N_Profile(..$profileParameters) : $(resultType : typed)
+      {throw System.NotSupportedException("An access profile is metadata, not an invocation entry.");}
+    ]>);
+    builder.Compile();
+  }
+}

@@ -154,6 +154,16 @@ public class Typer2
     }
   }
 
+  // Normalize generated helper calls without rerunning stage events or walking
+  // an already lowered method for a second time.
+  internal LowerGenerated(expression : TExpr, owner : TFunHeader) : TExpr
+  {
+    mutable previous = current_fun;
+    current_fun = owner;
+    try { Walk(Context.TopLevel, expression) }
+    finally { current_fun = previous; }
+  }
+
   /// Typing has finished for the whole scope, including its nested functions. A logical container that receives
   /// only one type becomes an ordinary CLR local; the others keep object storage. No typing is repeated here.
   PrepareFlowStorage() : void
@@ -320,6 +330,9 @@ public class Typer2
           }
           res
         };
+
+      when(expr.SourceEffectOperation!=null) res.SourceEffectOperation=expr.SourceEffectOperation;
+      when(expr.HigherKindOperation!=null) res.HigherKindOperation=expr.HigherKindOperation;
 
       when (ctx %&& Context.IsTail)
         match (res)
@@ -723,7 +736,7 @@ public class Typer2
         | _ => assert(false)
       };
     def polyHeader = (expr.decl.ValueKind :> LocalValue.Kind.Function).header;
-    def polyParams = polyHeader.Parameters;
+    mutable polyParams = polyHeader.Parameters;
     def parms =
         if (parms_types.Length == polyParams.Length) // use real perametr names if has no parametrs transformation
           NList.Map2(parms_types, polyParams, (ty, pp) => TParameter(pp.Name, 0, ty, AttributesAndModifiers(), ParmKind.Normal))
@@ -885,7 +898,7 @@ public class Typer2
         TExpr.Call(expr.Location, target, sr, [Parm(expr)], false)
 
       | ConversionKind.DownCast =>
-        def exprType = expr.Type;
+        mutable exprType = expr.Type;
 
         if (exprType.TryRequire(target))
         {
@@ -928,8 +941,15 @@ public class Typer2
 
       | [parm] =>
         parm.expr.Type.ForceRequire(result_decl.Type);
+        def go = Walk(ctx, TExpr.Goto(ty, label, 1));
+        when (decl.Name == "_N_MoveNext_exit" && current_fun.Name == "_N_yielding_function")
+          match (parm.expr)
+          {
+            | TExpr.Literal(Literal.Bool(true)) => go.IsSuspensionExit = true;
+            | _ => ();
+          }
         TExpr.Sequence(ty, TExpr.Assign(InternalType.Void, TExpr.LocalRef(result_decl), parm.expr),
-                       Walk(ctx, TExpr.Goto(ty, label, 1)))
+                       go)
       | _ =>
         result_decl.Type.ForceUnify(FixedType.Tuple(parms.Map(_.required_type)));
         TExpr.Sequence(ty,
@@ -970,7 +990,7 @@ public class Typer2
       expr.body
     else
     {
-      def expected = expr.Type;
+      mutable expected = expr.Type;
       def result =
         LocalValue(current_fun, expr.jump_out.Name,
                    expected, LocalValue.Kind.Plain(),
@@ -1136,13 +1156,18 @@ public class Typer2
           CheckTypeArguments(expr.Location, mem, f.args);
           null
 
+        | TExpr.HandleEffect(body,clauses) =>
+          def lowered=Walk(ctx,body);
+          foreach(clause in clauses) clause.Function=Walk(clause.Function);
+          TExpr.HandleEffect(expr.Type,lowered,clauses)
+
         | TExpr.DefFunctionsIn(funs, body) =>
           foreach (fn in funs)
             fn.decl.Register();
 
           foreach (fn in funs)
           {
-            def last_fun = current_fun;
+            mutable last_fun = current_fun;
             current_fun = fn;
 
             foreach (parm in fn.Parameters)
@@ -1207,7 +1232,7 @@ public class Typer2
             ReportError(messenger, $ "the get accessor is unavailable for property $(prop.Name)");
           }
 
-          def objType = obj2.Type;
+          mutable objType = obj2.Type;
 
           def (memberTypeInfo, isFromThis) = match(obj)
           {
@@ -1303,7 +1328,7 @@ public class Typer2
             ReportError(messenger, $"cannot call an abstract base $meth");
 
           def isFromThis = obj is TExpr.This || obj is TExpr.Base;
-          def objType = obj.Type;
+          mutable objType = obj.Type;
           def fixedTy = objType.Fix();
 
           def memberTypeInfo =
@@ -1371,7 +1396,7 @@ public class Typer2
                     | TExpr.StaticRef(_, meth is IMethod, _)
                         when meth.GetParameters().Length != invokeArgsCount =>
                         //to handle tuple/detuple force creation of wrapper
-                      def e = parm.expr;
+                      mutable e = parm.expr;
                       parm.expr = Walk(TExpr.TypeConversion(e.Location, e.ty, e, e.ty, ConversionKind.UpCast()));
 
                     | TExpr.DefFunctionsIn([func], TExpr.LocalFunRef(decl, _))
@@ -1502,7 +1527,8 @@ public class Typer2
 
             | TExpr.OpCode(opCode) as f when Typer.IsNullableBinaryOperator(f.Type) => TransformNullableOperators(ctx, f.Location, expr.Type, opCode, parms)
             | _ =>
-              if ((ctx %&& Context.IsTail) && IsSelfCall(func) && parms.ForAll(p => p.kind == ParmKind.Normal))
+              if ((ctx %&& Context.IsTail) && IsSelfCall(func) && parms.ForAll(p => p.kind == ParmKind.Normal)
+                  && (top_fun.CompareTo(current_fun)!=0 || !Nemerle.Compiler.ownership_contracts.OwnershipContracts.For(Manager).HasSourceContract(top_level_fun)))
                 TExpr.SelfTailCall(func, parms)
               else
               {
@@ -1584,7 +1610,7 @@ public class Typer2
 
                   //unpack tuple
                   | FixedType.Fun(FixedType.Tuple(_a1 :: _a2 :: _more :: _ as lst), FixedType.Void) when t.parms.Length == 1 =>
-                    def tupled = NList.Hd(t.parms).expr;
+                    mutable tupled = NList.Hd(t.parms).expr;
                     def cache =
                       LocalValue(current_fun, Util.tmpname("tupl_cache"),
                                   tupled.Type, LocalValue.Kind.Plain(),
@@ -1668,7 +1694,9 @@ public class Typer2
           // We allow try here because matched value is pushed on the
           // stack first so it is clean (if it was).
           def matched = Walk(ctx & Context.AllowTry, matched_value);
-          TExpr.Match(expr.Location, null, matched, cases)
+          def result = TExpr.Match(expr.Location, null, matched, cases);
+          result.IsResumeDispatch = expr.IsResumeDispatch;
+          result
 
 
         | TExpr.Throw(exn) =>
@@ -1898,7 +1926,7 @@ public class Typer2
   {
     assert(target.IsNullable);
 
-    def exprType      = expr.Type;
+    mutable exprType      = expr.Type;
     def wrappedType   = target.Fix() :> FixedType.Class;
     def unwrappedType = wrappedType.args.Head;
 

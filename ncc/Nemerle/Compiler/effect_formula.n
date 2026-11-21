@@ -1,0 +1,223 @@
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+// Set formulas retain their symbolic parameters. In particular, complement is
+// relative to an open universe, not to the effects seen so far in this assembly.
+public variant EffectFormula
+{
+  | Pure
+  | Any
+  | Named { Symbol : string; }
+  | Parameter { Symbol : string; }
+  | Union { Left : EffectFormula; Right : EffectFormula; }
+  | Intersection { Left : EffectFormula; Right : EffectFormula; }
+  | Complement { Inner : EffectFormula; }
+
+  public static Difference(left : EffectFormula, right : EffectFormula) : EffectFormula
+  { Intersection(left, Complement(right)) }
+
+  public Format() : string
+  {
+    match(this)
+    {
+      | Pure => "Pure"
+      | Any => "Any"
+      | Named(name) | Parameter(name) => name
+      | Union(left,right) => "(" + left.Format() + " + " + right.Format() + ")"
+      | Intersection(left,right) => "(" + left.Format() + " & " + right.Format() + ")"
+      | Complement(inner) => "~(" + inner.Format() + ")"
+    }
+  }
+}
+
+internal sealed class EffectDecision
+{
+  public Id : int;
+  public Variable : string;
+  public Low : EffectDecision;
+  public High : EffectDecision;
+  public this(id : int, variable : string, low : EffectDecision, high : EffectDecision)
+  { Id = id; Variable = variable; Low = low; High = high; }
+}
+
+// A reduced ordered decision diagram keeps symbolic inclusion checks from
+// enumerating all assignments to higher-order effect parameters.
+internal sealed class EffectDecisions
+{
+  public False : EffectDecision = EffectDecision(0, null, null, null);
+  public True : EffectDecision = EffectDecision(1, null, null, null);
+  nodes : SCG.Dictionary[string, EffectDecision] = SCG.Dictionary();
+  products : SCG.Dictionary[string, EffectDecision] = SCG.Dictionary();
+  negations : SCG.Dictionary[int, EffectDecision] = SCG.Dictionary();
+
+  public Node(variable : string, low : EffectDecision, high : EffectDecision) : EffectDecision
+  {
+    when (System.String.IsNullOrEmpty(variable)) throw System.ArgumentException("An effect parameter needs a name.", "variable");
+    if (low.Id == high.Id) low
+    else
+    {
+      def key = variable + "\u0000" + low.Id.ToString() + ":" + high.Id.ToString();
+      mutable node;
+      unless (nodes.TryGetValue(key, out node))
+      { node = EffectDecision(nodes.Count + 2, variable, low, high); nodes.Add(key, node); }
+      node
+    }
+  }
+
+  public Not(value : EffectDecision) : EffectDecision
+  {
+    if (value.Id == 0) True
+    else if (value.Id == 1) False
+    else
+    {
+      mutable found;
+      unless (negations.TryGetValue(value.Id, out found))
+      { found = Node(value.Variable, Not(value.Low), Not(value.High)); negations[value.Id] = found; }
+      found
+    }
+  }
+
+  public And(left : EffectDecision, right : EffectDecision) : EffectDecision
+  {
+    if (left.Id == 0 || right.Id == 0) False
+    else if (left.Id == 1) right
+    else if (right.Id == 1 || left.Id == right.Id) left
+    else
+    {
+      def key = System.Math.Min(left.Id, right.Id).ToString() + ":" + System.Math.Max(left.Id, right.Id).ToString();
+      mutable found;
+      unless (products.TryGetValue(key, out found))
+      {
+        def order = System.String.CompareOrdinal(left.Variable, right.Variable);
+        found = if (order == 0) Node(left.Variable, And(left.Low, right.Low), And(left.High, right.High))
+          else if (order < 0) Node(left.Variable, And(left.Low, right), And(left.High, right))
+          else Node(right.Variable, And(left, right.Low), And(left, right.High));
+        products[key] = found;
+      }
+      found
+    }
+  }
+
+  public Or(left : EffectDecision, right : EffectDecision) : EffectDecision
+  { Not(And(Not(left), Not(right))) }
+}
+
+public sealed class EffectUniverse
+{
+  symbols : SCG.HashSet[string] = SCG.HashSet(System.StringComparer.Ordinal);
+  masks : SCG.Dictionary[string, EffectFormula] = SCG.Dictionary(System.StringComparer.Ordinal);
+
+  public Add(symbol : string) : void
+  {
+    when (System.String.IsNullOrEmpty(symbol)) throw System.ArgumentException("An effect needs an identity.", "symbol");
+    when (masks.ContainsKey(symbol) || !symbols.Add(symbol)) throw System.ArgumentException("Duplicate effect: " + symbol, "symbol");
+  }
+
+  // A hierarchy mask is a formula, not a new nominal operation. Definitions
+  // refer only to existing names, so hierarchy cycles cannot hide in metadata.
+  public Define(symbol : string, formula : EffectFormula) : void
+  {
+    when (System.String.IsNullOrEmpty(symbol)) throw System.ArgumentException("An effect mask needs a name.", "symbol");
+    when (symbols.Contains(symbol) || masks.ContainsKey(symbol)) throw System.ArgumentException("Duplicate effect: " + symbol, "symbol");
+    Validate(formula);
+    masks.Add(symbol, formula);
+  }
+
+  Validate(formula : EffectFormula) : void
+  {
+    match (formula)
+    {
+      | EffectFormula.Named(symbol) =>
+        unless (symbols.Contains(symbol) || masks.ContainsKey(symbol)) throw System.ArgumentException("Unknown effect: " + symbol);
+      | EffectFormula.Parameter(symbol) =>
+        when (System.String.IsNullOrEmpty(symbol)) throw System.ArgumentException("An effect parameter needs a name.");
+      | EffectFormula.Union(left, right) | EffectFormula.Intersection(left, right) => Validate(left); Validate(right);
+      | EffectFormula.Complement(inner) => Validate(inner);
+      | _ => ();
+    }
+  }
+
+  Membership(formula : EffectFormula, point : string, decisions : EffectDecisions) : EffectDecision
+  {
+    match (formula)
+    {
+      | EffectFormula.Pure => decisions.False
+      | EffectFormula.Any => decisions.True
+      | EffectFormula.Named(symbol) =>
+        mutable expansion;
+        if (masks.TryGetValue(symbol, out expansion)) Membership(expansion, point, decisions)
+        else if (point == symbol) decisions.True else decisions.False
+      | EffectFormula.Parameter(symbol) => decisions.Node(symbol, decisions.False, decisions.True)
+      | EffectFormula.Union(left, right) => decisions.Or(Membership(left, point, decisions), Membership(right, point, decisions))
+      | EffectFormula.Intersection(left, right) => decisions.And(Membership(left, point, decisions), Membership(right, point, decisions))
+      | EffectFormula.Complement(inner) => decisions.Not(Membership(inner, point, decisions))
+    }
+  }
+
+  public Subset(actual : EffectFormula, allowed : EffectFormula) : bool
+  {
+    Validate(actual); Validate(allowed);
+    def decisions = EffectDecisions();
+    def fits(point) { decisions.And(Membership(actual, point, decisions), decisions.Not(Membership(allowed, point, decisions))).Id == 0 }
+    foreach (point in symbols) unless (fits(point)) return false;
+    // Unknown future effects must also satisfy the formula. Dropping this point
+    // would incorrectly turn complements into finite closed-world sets.
+    fits(null)
+  }
+
+  public Equivalent(left : EffectFormula, right : EffectFormula) : bool
+  { Subset(left, right) && Subset(right, left) }
+
+  public Normalize(formula : EffectFormula) : EffectFormula
+  {
+    Validate(formula);
+    def decisions=EffectDecisions();
+    def memo : SCG.Dictionary[int,EffectFormula]=SCG.Dictionary();
+    def reify(node : EffectDecision) : EffectFormula
+    {
+      mutable found;
+      if(memo.TryGetValue(node.Id,out found)) found
+      else
+      {
+        found=if(node.Id==0) EffectFormula.Pure()
+          else if(node.Id==1) EffectFormula.Any()
+          else
+          {
+            def parameter=EffectFormula.Parameter(node.Variable);
+            if(node.Low.Id==0 && node.High.Id==1) parameter
+            else if(node.Low.Id==1 && node.High.Id==0) EffectFormula.Complement(parameter)
+            else if(node.Low.Id==0) EffectFormula.Intersection(parameter,reify(node.High))
+            else if(node.High.Id==0) EffectFormula.Intersection(EffectFormula.Complement(parameter),reify(node.Low))
+            else if(node.High.Id==1) EffectFormula.Union(parameter,reify(node.Low))
+            else if(node.Low.Id==1) EffectFormula.Union(EffectFormula.Complement(parameter),reify(node.High))
+            else EffectFormula.Union(EffectFormula.Intersection(parameter,reify(node.High)),
+              EffectFormula.Intersection(EffectFormula.Complement(parameter),reify(node.Low)))
+          };
+        memo[node.Id]=found;
+        found
+      }
+    }
+    def residual=Membership(formula,null,decisions);
+    mutable result=reify(residual);
+    def ordered : SCG.List[string]=SCG.List(symbols);
+    ordered.Sort(System.StringComparer.Ordinal);
+    foreach(name in ordered)
+    {
+      def point=Membership(formula,name,decisions);
+      when(point.Id!=residual.Id)
+      {
+        def nominal=EffectFormula.Named(name);
+        if(point.Id==0) result=EffectFormula.Difference(result,nominal);
+        else if(point.Id==1)
+          result=if(result is EffectFormula.Pure) nominal else EffectFormula.Union(result,nominal);
+        else
+        {
+          def included=EffectFormula.Intersection(nominal,reify(point));
+          result=if(result is EffectFormula.Pure) included
+            else EffectFormula.Union(EffectFormula.Difference(result,nominal),included);
+        }
+      }
+    }
+    result
+  }
+}

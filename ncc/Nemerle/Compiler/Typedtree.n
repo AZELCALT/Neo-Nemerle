@@ -344,6 +344,7 @@ using Nemerle.Compiler.Utility;
 
     /// local values defined in this function, which are closurised (used by children)
     public mutable closure_vars : list [LocalValue] = [];
+    [RecordIgnore] internal mutable OwnershipCaptures : list[Nemerle.Compiler.ownership_closures.OwnershipCapturePlan]=[];
     /// local value, which is declaring this function (valid for local funs)
     public mutable decl : LocalValue;
     public mutable all_locals : list [LocalValue] = [];
@@ -390,6 +391,7 @@ using Nemerle.Compiler.Utility;
       cannot_inline             = false;
       ConvertToLoopWithClosure  = false;
       closure_vars              = [];
+      OwnershipCaptures         = [];
       decl                      = null;
       all_locals                = [];
       children_funs             = [];
@@ -625,6 +627,10 @@ using Nemerle.Compiler.Utility;
     | NotNull
     | DownCast { InCheckedContext : bool; }
     | Implicit
+    // Representation conversions remain transparent to ownership analysis;
+    // their native storage changes only during emission.
+    | HigherKindPack
+    | HigherKindUnpack
     | IgnoreValue // generates a warning in Typer2
     | Unspecified // like DownCast, but avoid warnings
 
@@ -819,6 +825,7 @@ using Nemerle.Compiler.Utility;
     | Throw                 { exn : TExpr; }
     | TryFinally            { body : TExpr; handler : TExpr; }
     | Try                   { body : TExpr; mutable cases : list [Try_case]; }
+    | HandleEffect          { body : TExpr; clauses : list[Nemerle.Compiler.effect_handlers.EffectHandlerClause]; }
     | Literal               { val : Nemerle.Compiler.AST.Literal; }
     | This
     | Base                  { base_ctor : IMethod; }
@@ -953,6 +960,23 @@ using Nemerle.Compiler.Utility;
     | Def                   { mutable expr : TExpr; mutable into : TExpr; }
     | Use                   { mutable expr : TExpr; mutable def_of : TExpr.Def; }
 
+    /// Ownership marker on a declaration initializer, consumed before lowering.
+    [RecordIgnore] public mutable BindingOwnership : Nemerle.Compiler.ownership.OwnershipBinding;
+    [RecordIgnore] internal mutable IsOwnershipBookkeeping : bool;
+    [RecordIgnore] internal mutable OwnershipMove : Nemerle.Compiler.ownership_places.OwnershipPlace;
+    [RecordIgnore] internal mutable OwnershipRestore : Nemerle.Compiler.ownership_places.OwnershipPlace;
+    [RecordIgnore] internal mutable IsOwnedAggregate : bool;
+    [RecordIgnore] internal mutable SourceEffectOperation : Nemerle.Compiler.effect_operations.EffectOperation;
+    [RecordIgnore] internal mutable SourceAffineBindings : list[LocalValue]=[];
+    [RecordIgnore] internal mutable HigherKindOperation : Nemerle.Compiler.higher_kind_access.HigherKindOperation;
+    // Proven by the ownership flow checker for this exact storage access.
+    [RecordIgnore] internal mutable IsExclusiveStorageAccess : bool;
+    [RecordIgnore] internal mutable IsReadOnlyLogicalCell : bool;
+    [RecordIgnore] internal mutable IsReadOnlyAddressProbe : bool;
+    // Semantic flow checks follow the logical coroutine body, rather than
+    // treating suspension/resumption as a new entry into the source scope.
+    [RecordIgnore] internal mutable IsResumeDispatch : bool;
+    [RecordIgnore] internal mutable IsSuspensionExit : bool;
     mutable _ty : TypeVar;
     public   ty : TypeVar
     {
@@ -1017,6 +1041,7 @@ using Nemerle.Compiler.Utility;
           | CacheRef
           | Error       => Nemerle.Compiler.UtilMacros.ice ($"invalid TExpr after T3(T2): $e");
           | DefFunctionsIn
+          | HandleEffect
           | Match
           | SelfTailCall
           | LocalFunRef => Nemerle.Compiler.UtilMacros.ice ($"invalid TExpr after T3: $e");
@@ -1084,7 +1109,8 @@ using Nemerle.Compiler.Utility;
     {
       get
       {
-        if (this is TExpr.DebugInfo(expr=expr))
+        if(IsReadOnlyLogicalCell) false
+        else if (this is TExpr.DebugInfo(expr=expr))
           expr.IsAddressable
         else
         {
@@ -1092,6 +1118,9 @@ using Nemerle.Compiler.Utility;
             match (this)
             {
               | StaticRef | LocalRef | ArrayIndexer | PointerIndexer | This => IsAddressable = true;
+              | Call(MethodRef(_,method,_,_),_,_)
+              | Call(StaticRef(_,method,_),_,_) =>
+                  IsAddressable = Nemerle.Compiler.typer_csharp.ReturnsWritableReference(method);
               | FieldMember (obj, fld) =>
                 if (fld.DeclaringType.IsValueType)
                   IsAddressable = obj.IsAddressable;
@@ -1144,8 +1173,13 @@ using Nemerle.Compiler.Utility;
           flags |= TExprFlags.NeedAddress;
           true
 
-        | FieldMember (This as obj, fld) with is_mutable = from_ctor || fld.IsMutable
-        | FieldMember (obj, fld) with is_mutable = fld.IsMutable || fld.Attributes %&& NemerleModifiers.CompilerMutable =>
+        | Call(MethodRef(_,method,_,_),_,_) when Nemerle.Compiler.typer_csharp.ReturnsWritableReference(method)
+        | Call(StaticRef(_,method,_),_,_) when Nemerle.Compiler.typer_csharp.ReturnsWritableReference(method) =>
+          flags |= TExprFlags.NeedAddress;
+          true
+
+        | FieldMember (This as obj, fld) with is_mutable = from_ctor || fld.IsMutable || IsReadOnlyAddressProbe
+        | FieldMember (obj, fld) with is_mutable = fld.IsMutable || fld.Attributes %&& NemerleModifiers.CompilerMutable || IsReadOnlyAddressProbe =>
           if (is_mutable) {
           //Message.Debug ($"am being assigned $this");
             flags |= TExprFlags.NeedAddress;
@@ -1191,7 +1225,7 @@ using Nemerle.Compiler.Utility;
         | _ =>
           when (ty == null)
           {
-            def InternalType = manager.InternalType;
+            mutable InternalType = manager.InternalType;
             match (this)
             {
               | Throw | Goto | Error       => ty = manager.Solver.FreshTypeVar ()
@@ -1293,6 +1327,17 @@ using Nemerle.Compiler.Utility;
       });
       when (res.ty == null)
         res.ty = expr.ty;
+      when(expr.IsReadOnlyLogicalCell) res.IsReadOnlyLogicalCell=true;
+      when(expr.IsReadOnlyAddressProbe) res.IsReadOnlyAddressProbe=true;
+      when(expr.OwnershipMove!=null) res.OwnershipMove=expr.OwnershipMove;
+      when(expr.OwnershipRestore!=null) res.OwnershipRestore=expr.OwnershipRestore;
+      when(expr.IsOwnershipBookkeeping) res.IsOwnershipBookkeeping=true;
+      when(expr.IsOwnedAggregate) res.IsOwnedAggregate=true;
+      when(expr.SourceEffectOperation!=null) res.SourceEffectOperation=expr.SourceEffectOperation;
+      res.SourceAffineBindings=expr.SourceAffineBindings;
+      res.HigherKindOperation=expr.HigherKindOperation;
+      when(res is TExpr.ArrayIndexer && expr is TExpr.ArrayIndexer)
+        res.IsExclusiveStorageAccess=expr.IsExclusiveStorageAccess;
       //Message.Debug ($"walk: $expr -> $res");
       res
     }
@@ -1305,6 +1350,17 @@ using Nemerle.Compiler.Utility;
       });
       when (res != null && res.ty == null)
         res.ty = expr.ty;
+      when(res!=null && expr.IsReadOnlyLogicalCell) res.IsReadOnlyLogicalCell=true;
+      when(res!=null && expr.IsReadOnlyAddressProbe) res.IsReadOnlyAddressProbe=true;
+      when(res!=null && expr.OwnershipMove!=null) res.OwnershipMove=expr.OwnershipMove;
+      when(res!=null && expr.OwnershipRestore!=null) res.OwnershipRestore=expr.OwnershipRestore;
+      when(res!=null && expr.IsOwnershipBookkeeping) res.IsOwnershipBookkeeping=true;
+      when(res!=null && expr.IsOwnedAggregate) res.IsOwnedAggregate=true;
+      when(res!=null && expr.SourceEffectOperation!=null) res.SourceEffectOperation=expr.SourceEffectOperation;
+      when(res!=null) res.SourceAffineBindings=expr.SourceAffineBindings;
+      when(res!=null) res.HigherKindOperation=expr.HigherKindOperation;
+      when(res is TExpr.ArrayIndexer && expr is TExpr.ArrayIndexer)
+        res.IsExclusiveStorageAccess=expr.IsExclusiveStorageAccess;
       //Message.Debug ($"null_walk: $expr -> $res");
       res
     }
@@ -1375,6 +1431,10 @@ using Nemerle.Compiler.Utility;
         | DefaultValue
         | ConstantObjectRef => null
 
+
+        | HandleEffect(body,clauses) =>
+          foreach(clause in clauses) clause.Function=walk(f,clause.Function);
+          HandleEffect(walk(f,body),clauses)
 
         | DefFunctionsIn (funs, body) =>
           foreach (fn in funs)

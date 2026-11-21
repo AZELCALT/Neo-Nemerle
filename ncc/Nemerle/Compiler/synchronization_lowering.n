@@ -1,0 +1,537 @@
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+// Runs after closure/state-machine storage has been selected. Protection is
+// attached to actual receivers, arrays, and static owners rather than names.
+internal sealed class SynchronizationLowering
+{
+  manager : ManagerClass;
+  owner : TFunHeader;
+  runtime : TypeInfo;
+  declaringType : TypeInfo;
+  tailEntry : int;
+  emittedMethod : IMethod;
+  mutable guard : LocalValue;
+  localArrays : SCG.HashSet[LocalValue]=SCG.HashSet();
+
+  public this(manager : ManagerClass, owner : TFunHeader, declaringType : TypeInfo, tailEntry : int, emittedMethod : IMethod)
+  {
+    this.manager=manager; this.owner=owner; this.declaringType=declaringType; this.tailEntry=tailEntry;
+    this.emittedMethod=emittedMethod;
+    runtime=match(manager.CoreEnv.LookupType(["Nemerle","synchronization_runtime","SynchronizationSegment"]))
+    { | Some(type) => type | _ => null };
+  }
+
+  Void() : TExpr { TExpr.Literal(manager.InternalType.Void,Literal.Void()) }
+  Ref(local : LocalValue) : TExpr { TExpr.LocalRef(local.Type,local) }
+  NewLocal(type : TypeVar, name : string, mutableValue : bool=false) : LocalValue
+  {
+    def local=LocalValue(owner,Util.tmpname(name),Location.Default,type,LocalValue.Kind.Plain(),mutableValue);
+    local.Register(); local.UseFrom(owner); local.NeverClosurise=true;
+    local
+  }
+
+  Method(name : string, arity : int) : IMethod
+  {
+    match(runtime.LookupMember(name).Find(member=>member is IMethod && (member :> IMethod).GetParameters().Length==arity))
+    { | Some(method is IMethod) => method | _ => Message.Error(owner.Location,"the runtime is missing synchronization support: " + name); null }
+  }
+
+  RuntimeCall(name : string, arguments : list[TExpr]=null) : TExpr
+  {
+    def args=arguments ?? [];
+    def method=Method(name,args.Length);
+    def result=if(method.IsConstructor) runtime.GetMemType() : TypeVar else method.ReturnType;
+    def signature=FixedType.ConstructFunctionType(args.Map(value=>value.Type),result);
+    def function=if(method.IsConstructor || method.IsStatic)
+      TExpr.StaticRef(signature,runtime.GetMemType(),method,[]) : TExpr
+      else TExpr.MethodRef(signature,Ref(guard),method,[],false);
+    TExpr.Call(result,function,args.Map(value=>Parm(ParmKind.Normal,value,"",value.Type)),false)
+  }
+
+  Wrap(steps : SCG.List[LocalValue*TExpr], body : TExpr) : TExpr
+  {
+    mutable result=body;
+    for(mutable index=steps.Count-1;index>=0;index--)
+    {
+      mutable selectedStep=steps[index];
+      def (local,value)=(selectedStep[0],selectedStep[1]);
+      result=if(local==null) TExpr.Sequence(result.Type,value,result)
+        else TExpr.DefValIn(result.Type,local,value,result);
+    }
+    result
+  }
+
+  Capture(value : TExpr, steps : SCG.List[LocalValue*TExpr]) : TExpr
+  {
+    def local=NewLocal(value.Type,"protected_operand");
+    steps.Add((local,Rewrite(value)));
+    Ref(local)
+  }
+
+  Touch(storage : TExpr, steps : SCG.List[LocalValue*TExpr], roots : SCG.List[TExpr]=null) : void
+  {
+    def boxed=if(storage.Type.IsValueType) TExpr.TypeConversion(manager.InternalType.Object,storage,manager.InternalType.Object,ConversionKind.Boxing()) : TExpr
+      else TExpr.TypeConversion(manager.InternalType.Object,storage,manager.InternalType.Object,ConversionKind.UpCast());
+    steps.Add((null,RuntimeCall("Touch",[boxed])));
+    when(roots!=null) roots.Add(boxed);
+  }
+
+  Indirect(local : LocalValue) : bool
+  {
+    local.IsManagedPtr || local.ValKind is LocalValue.Kind.FunParm(ParmKind.Ref)
+      || local.ValKind is LocalValue.Kind.FunParm(ParmKind.Out)
+  }
+
+  IncomingAddress(value : TExpr) : bool
+  {
+    match(value)
+    {
+      | TExpr.LocalRef(local) =>
+        mutable alias;
+        if(addressAliases.TryGetValue(local,out alias)) alias[1] else Indirect(local)
+      | TExpr.This => declaringType.IsValueType
+      | TExpr.DebugInfo(inner,_) => IncomingAddress(inner)
+      | TExpr.FieldMember(receiver,_) when ValueReceiver(receiver) => IncomingAddress(receiver)
+      | _ => false
+    }
+  }
+
+  MethodToken(from : TypeVar, method : IMethod, arguments : list[TypeVar]) : TExpr
+  {
+    if(method.IsConstructor || method.Name==".cctor") TExpr.CtorOf(manager.InternalType.ConstructorInfo,from,method)
+    else TExpr.MethodOf(manager.InternalType.MethodInfo,from,method,arguments)
+  }
+
+  Box(value : TExpr) : TExpr
+  {
+    if(ValueReceiver(value)) TExpr.TypeConversion(manager.InternalType.Object,value,manager.InternalType.Object,ConversionKind.Boxing())
+    else TExpr.TypeConversion(manager.InternalType.Object,value,manager.InternalType.Object,ConversionKind.UpCast())
+  }
+
+  MutableField(field : IField) : bool
+  {
+    field.IsMutable && !field.IsCustomAttributeDefined("System.ThreadStaticAttribute")
+  }
+
+  NeedsArrayGuard(access : TExpr) : bool
+  {
+    when(access.IsExclusiveStorageAccess) return false;
+    match(access)
+    {
+      | TExpr.ArrayIndexer(storage,_) => NeedsArrayStorageGuard(storage)
+      | _ => true
+    }
+  }
+
+  NeedsArrayStorageGuard(storage : TExpr) : bool
+  {
+    def local=Nemerle.Compiler.ownership.Ownership.IdentitySource(storage);
+    when(local!=null && localArrays.Contains(local)) return false;
+    match(storage)
+    {
+      | TExpr.FieldMember(_,field)
+          when field.Name=="values" && field.IsPrivate && !field.IsMutable =>
+        // This exact runtime type keeps its backing vector private and only
+        // publishes recursively immutable elements. An arbitrary readonly
+        // array field, including one on a user class, has no such guarantee.
+        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
+        {
+          | Some(type) => !field.DeclaringType.Equals(type)
+          | _ => true
+        }
+      | _ => true
+    }
+  }
+
+  FreshArray(value : TExpr) : bool
+  {
+    match(value)
+    {
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => FreshArray(inner)
+      | TExpr.TypeConversion(inner,_,ConversionKind.UpCast,_) => FreshArray(inner)
+      | TExpr.Array => true
+      | _ => false
+    }
+  }
+
+  CheckLocalArrayUses(body : TExpr) : void
+  {
+    when(localArrays.Count==0) return;
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.ArrayIndexer(storage,indices) =>
+          def local=Nemerle.Compiler.ownership.Ownership.IdentitySource(storage);
+          when(local!=null && localArrays.Contains(local))
+          {
+            // Do not visit the permitted receiver. Visit each remaining
+            // subtree with its own walker: a shared IR node may also occur
+            // in an escaping position and must not be hidden by deduplication.
+            info.Skip(); foreach(index in indices) CheckLocalArrayUses(index);
+          }
+        | TExpr.Call(TExpr.MethodRef(storage,method,_,_),arguments,_) when ArrayInstruction(method) =>
+          def local=Nemerle.Compiler.ownership.Ownership.IdentitySource(storage);
+          when(local!=null && localArrays.Contains(local))
+          { info.Skip(); foreach(argument in arguments) CheckLocalArrayUses(argument.expr); }
+        | TExpr.LocalRef(local) => _=localArrays.Remove(local);
+        | _ => ();
+      });
+  }
+
+  ProveLocalArrays(body : TExpr) : void
+  {
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.DefValIn(local,value,_) when !local.IsMutable && FreshArray(value) => _=localArrays.Add(local);
+        | _ => ();
+      });
+    CheckLocalArrayUses(body);
+  }
+
+  ValueReceiver(value : TExpr) : bool
+  {
+    match(value.Type.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef) | None => true
+      | Some(type) => type.IsValueType
+    }
+  }
+
+  ReturnsReference(method : IMethod) : bool
+  {
+    if(method==null || method.DeclaringType is TypeBuilder) false
+    else try { method.GetMethodInfo().ReturnType.IsByRef } catch { | _ => false }
+  }
+
+  // Compiler-generated managed-address locals preserve both their selected
+  // location and its heap roots across evaluation of subsequent operands.
+  addressAliases : SCG.Dictionary[LocalValue,SCG.List[TExpr]*bool]=SCG.Dictionary();
+
+  // Return an addressable target, keeping evaluation order and value-type
+  // receivers intact. Prefixes evaluate reference receivers and indices once.
+  Address(value : TExpr, steps : SCG.List[LocalValue*TExpr], roots : SCG.List[TExpr]=null) : TExpr
+  {
+    def selected=match(value)
+    {
+      | TExpr.LocalRef(local) when addressAliases.ContainsKey(local) =>
+        mutable alias=addressAliases[local];
+        foreach(root in alias[0]) Touch(root,steps,roots);
+        when(alias[1]) steps.Add((null,RuntimeCall("TouchIndirect")));
+        value
+      | TExpr.LocalRef(local) when Indirect(local)
+      | TExpr.This when declaringType.IsValueType =>
+        steps.Add((null,RuntimeCall("TouchIndirect"))); value
+      | TExpr.DebugInfo(inner,location) =>
+        TExpr.DebugInfo(value.Type,Address(inner,steps,roots),location)
+      | TExpr.Call as call when ReturnsReference(CalledMethod(call.func)) =>
+        if(Nemerle.Compiler.typer_csharp.ReturnsWritableReference(CalledMethod(call.func)))
+        {
+          // Preserve the returned location, not a copy of its contents. This
+          // also evaluates ref-returning receivers/arguments before later args.
+          def invoke=Call(call,false,steps);
+          def address=NewLocal(value.Type,"protected_address");
+          address.IsManagedPtr=true;
+          steps.Add((address,invoke));
+          Ref(address)
+        }
+        else Capture(value,steps)
+      | TExpr.FieldMember(receiver,field) =>
+        if(ValueReceiver(receiver))
+          TExpr.FieldMember(value.Location,value.Type,Address(receiver,steps,roots),field)
+        else
+        {
+          def target=if(receiver is TExpr.This) receiver else Capture(receiver,steps);
+          when(MutableField(field)) Touch(target,steps,roots);
+          TExpr.FieldMember(value.Location,value.Type,target,field)
+        }
+      | TExpr.StaticRef(from,field is IField,arguments) =>
+        when(MutableField(field)) Touch(TExpr.TypeOf(manager.InternalType.Type,from),steps,roots);
+        TExpr.StaticRef(value.Location,value.Type,from,field,arguments)
+      | TExpr.ArrayIndexer(arrayValue,indices) =>
+        def target=Capture(arrayValue,steps);
+        def arguments=indices.Map(index=>Capture(index,steps));
+        when(NeedsArrayGuard(value)) Touch(target,steps,roots);
+        TExpr.ArrayIndexer(value.Location,value.Type,target,arguments)
+      | _ => Rewrite(value)
+    };
+    when(value.IsReadOnlyAddressProbe) selected.IsReadOnlyAddressProbe=true;
+    selected
+  }
+
+  CalledMethod(function : TExpr) : IMethod
+  {
+    match(function)
+    {
+      | TExpr.StaticRef(_,method is IMethod,_) | TExpr.MethodRef(_,method,_,_) => method
+      | _ => null
+    }
+  }
+
+  PureOwnershipBookkeeping(method : IMethod) : bool
+  {
+    method!=null && method.DeclaringType.FullName.StartsWith("Nemerle.ownership_runtime")
+      && ((method.Name=="Begin" && method.GetParameters().Length==1)
+          || ["Accept","get_Accepted","Claim"].Contains(method.Name)
+          || method.Name=="Dispose" && method.DeclaringType.FullName.EndsWith(".OwnershipTransfer"))
+  }
+
+  ArrayInstruction(method : IMethod) : bool
+  {
+    method!=null && method.DeclaringType.FullName=="System.Array"
+      && ["GetValue","SetValue","GetLength","GetLongLength","GetLowerBound","GetUpperBound",
+          "get_Length","get_LongLength","get_Rank"].Contains(method.Name)
+  }
+
+  ArrayDataInstruction(method : IMethod) : bool
+  {
+    ArrayInstruction(method) && (method.Name=="GetValue" || method.Name=="SetValue")
+  }
+
+  Intrinsic(name : string, result : TypeVar, values : list[TExpr]) : TExpr
+  {
+    def signature=FixedType.ConstructFunctionType(values.Map(value=>value.Type),result);
+    TExpr.Call(result,TExpr.OpCode(signature,name),values.Map(value=>Parm(ParmKind.Normal,value,"",value.Type)),false)
+  }
+
+  DelegateCall(call : TExpr.Call, function : TExpr.MethodRef, arguments : list[Parm],
+               storage : TExpr, steps : SCG.List[LocalValue*TExpr]) : TExpr
+  {
+    // Preserve CLR multicast semantics without boxing ref/out operands into
+    // reflection argument arrays. Each actual target gets its own handoff;
+    // all source operands and lvalue receivers/indices were evaluated once.
+    def getTargets=RuntimeCall("Delegates",[Box(storage)]);
+    def targets=NewLocal(getTargets.Type,"delegate_targets");
+    steps.Add((targets,getTargets));
+    def index=NewLocal(manager.InternalType.Int32,"delegate_index",true);
+    def zero=TExpr.Literal(manager.InternalType.Int32,Literal.FromInt(0));
+    steps.Add((index,zero));
+    def next=RuntimeCall("DelegateAt",[Ref(targets),Ref(index)]);
+    def target=NewLocal(next.Type,"delegate_target");
+    def typedTarget=TExpr.TypeConversion(storage.Type,Ref(target),storage.Type,ConversionKind.DownCast(false));
+    def invoke=TExpr.Call(call.Type,
+      TExpr.MethodRef(function.Type,typedTarget,function.meth,function.type_parms,function.notvirtual),arguments,false);
+    mutable iteration=Call(invoke,true);
+    def result=if(call.Type.Equals(manager.InternalType.Void)) null else NewLocal(call.Type,"delegate_result",true);
+    when(result!=null)
+    {
+      steps.Add((result,TExpr.DefaultValue(call.Type)));
+      iteration=TExpr.Assign(manager.InternalType.Void,Ref(result),iteration);
+    }
+    def label=manager.GetNewId();
+    def increment=TExpr.Assign(manager.InternalType.Void,Ref(index),
+      Intrinsic("+.s",manager.InternalType.Int32,[Ref(index),TExpr.Literal(manager.InternalType.Int32,Literal.FromInt(1))]));
+    def again=TExpr.Sequence(manager.InternalType.Void,increment,TExpr.Goto(manager.InternalType.Void,label,1));
+    def body=TExpr.Sequence(manager.InternalType.Void,iteration,again);
+    def condition=Intrinsic("!=",manager.InternalType.Boolean,
+      [Ref(target),TExpr.Literal(target.Type,Literal.Null())]);
+    def loop=TExpr.Label(manager.InternalType.Void,label,
+      TExpr.DefValIn(manager.InternalType.Void,target,next,
+        TExpr.If(manager.InternalType.Void,condition,body,Void(),Location.Default,Location.Default)));
+    Wrap(steps,if(result==null) loop else TExpr.Sequence(call.Type,loop,Ref(result)))
+  }
+
+  PreparedCall(steps : SCG.List[LocalValue*TExpr], invoke : TExpr, addressSteps : SCG.List[LocalValue*TExpr]) : TExpr
+  {
+    if(addressSteps==null) Wrap(steps,invoke)
+    else { foreach(step in steps) addressSteps.Add(step); invoke }
+  }
+
+  Call(call : TExpr.Call, singleDelegate : bool=false, addressSteps : SCG.List[LocalValue*TExpr]=null) : TExpr
+  {
+    def method=CalledMethod(call.func);
+    def steps : SCG.List[LocalValue*TExpr]=SCG.List();
+    mutable storage : TExpr=null;
+    mutable indirectReceiver=false;
+    mutable forward=false;
+    def locations : SCG.List[TExpr]=SCG.List();
+    def function=match(call.func)
+    {
+      | TExpr.MethodRef(receiver,method,arguments,notVirtual) =>
+        indirectReceiver=ValueReceiver(receiver) && receiver.IsAddressable;
+        forward=indirectReceiver && IncomingAddress(receiver);
+        def target=if(indirectReceiver) Address(receiver,steps,locations)
+          else if(receiver is TExpr.This) receiver else Capture(receiver,steps);
+        storage=target;
+        TExpr.MethodRef(call.func.Type,target,method,arguments,notVirtual) : TExpr
+      | TExpr.StaticRef | TExpr.OpCode | TExpr.Base | TExpr.ImplicitValueTypeCtor => call.func
+      | other => Capture(other,steps)
+    };
+    def arguments=call.parms.Map(parameter=>
+    {
+      when(parameter.kind!=ParmKind.Normal) forward=forward || IncomingAddress(parameter.expr);
+      def value=if(parameter.expr is TExpr.MethodAddress) parameter.expr
+        else if(parameter.kind==ParmKind.Normal) Capture(parameter.expr,steps) else Address(parameter.expr,steps,locations);
+      Parm(parameter.kind,value,parameter.name,parameter.required_type)
+    });
+    def invoke=TExpr.Call(call.Location,call.Type,function,arguments,false);
+    if(call.func is TExpr.OpCode || PureOwnershipBookkeeping(method))
+    {
+      foreach(location in locations) steps.Add((null,RuntimeCall("Touch",[location])));
+      PreparedCall(steps,invoke,addressSteps)
+    }
+    else if(ArrayInstruction(method))
+    {
+      def needed=match(call.func)
+      { | TExpr.MethodRef(original,_,_,_) => NeedsArrayStorageGuard(original) | _ => true };
+      when(storage!=null && ArrayDataInstruction(method) && needed) Touch(storage,steps);
+      PreparedCall(steps,invoke,addressSteps)
+    }
+    else
+    {
+      steps.Add((null,RuntimeCall("EndSegment")));
+      // EndSegment forgets all old identities. Reactivate the empty guard
+      // before the call: no monitor is held while the callee runs, and a
+      // throwing call leaves the caller ready for its catch/finally accesses.
+      // In particular this must not introduce EH regions inside CLR filters.
+      steps.Add((null,RuntimeCall("Resume")));
+      when(addressSteps==null && !singleDelegate && method!=null && method.Name=="Invoke" && method.DeclaringType.IsDelegate
+           && call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal))
+        return DelegateCall(call,function :> TExpr.MethodRef,arguments,storage,steps);
+      if(method!=null && (indirectReceiver || call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal)))
+      {
+        def token=match(call.func)
+        {
+          | TExpr.MethodRef(receiver,_,typeArguments,_) => MethodToken(receiver.Type,method,typeArguments)
+          | TExpr.StaticRef(from,_,typeArguments) => MethodToken(from,method,typeArguments)
+          | TExpr.Base => MethodToken(method.DeclaringType.GetMemType(),method,[])
+          | _ => null
+        };
+        if(token==null) PreparedCall(steps,invoke,addressSteps)
+        else
+        {
+          def rootArray=TExpr.Array(FixedType.Array(manager.InternalType.Object,1),
+            NList.FromArray(locations.ToArray()),[TExpr.Literal(manager.InternalType.Int32,Literal.FromInt(locations.Count))]);
+          // Ref-like receivers cannot be boxed. Their exact method token is
+          // sufficient for direct dispatch; opaque CLR views do not expose an
+          // owning heap object through the receiver value.
+          def receiver=if(storage==null || Nemerle.Compiler.ownership.Ownership.RefLike(storage.Type))
+            TExpr.Literal(manager.InternalType.Object,Literal.Null())
+            else Box(storage);
+          def virtualDispatch=match(call.func)
+          { | TExpr.MethodRef(_,_,_,notVirtual) => !notVirtual | _ => false };
+          steps.Add((null,RuntimeCall("BeginCall",[token,receiver,rootArray,
+            TExpr.Literal(manager.InternalType.Boolean,Literal.Bool(forward)),
+            TExpr.Literal(manager.InternalType.Boolean,Literal.Bool(virtualDispatch))])));
+          if(addressSteps!=null) PreparedCall(steps,invoke,addressSteps)
+          else if(call.Type.Equals(manager.InternalType.Void))
+            Wrap(steps,TExpr.Sequence(call.Type,invoke,RuntimeCall("EndCall")))
+          else
+          {
+            def result=NewLocal(call.Type,"indirect_call_result");
+            Wrap(steps,TExpr.DefValIn(call.Type,result,invoke,
+              TExpr.Sequence(call.Type,RuntimeCall("EndCall"),Ref(result))))
+          }
+        }
+      }
+      else PreparedCall(steps,invoke,addressSteps)
+    }
+  }
+
+  Rewrite(value : TExpr) : TExpr
+  {
+    value.Walk(node=>
+      match(node)
+      {
+        | TExpr.DefValIn(local,initializer,rest) when local.IsManagedPtr =>
+          def steps : SCG.List[LocalValue*TExpr]=SCG.List();
+          def roots : SCG.List[TExpr]=SCG.List();
+          def incoming=IncomingAddress(initializer);
+          def selected=Address(initializer,steps,roots);
+          mutable previous : SCG.List[TExpr]*bool;
+          def hadPrevious=addressAliases.TryGetValue(local,out previous);
+          addressAliases[local]=(roots,incoming);
+          def lowered=try { Rewrite(rest) }
+            finally { if(hadPrevious) addressAliases[local]=previous; else _=addressAliases.Remove(local); };
+          Wrap(steps,TExpr.DefValIn(node.Location,node.Type,local,selected,lowered))
+        | TExpr.Assign(target,expression) =>
+          def steps : SCG.List[LocalValue*TExpr]=SCG.List();
+          def roots : SCG.List[TExpr]=SCG.List();
+          def destination=Address(target,steps,roots);
+          // Keep the value under Assign so a ref-returning target is invoked
+          // before its RHS. Reacquire destination roots after any RHS calls.
+          def valueSteps : SCG.List[LocalValue*TExpr]=SCG.List();
+          def assigned=Capture(expression,valueSteps);
+          when(IncomingAddress(target)) valueSteps.Add((null,RuntimeCall("TouchIndirect")));
+          foreach(root in roots) valueSteps.Add((null,RuntimeCall("Touch",[root])));
+          Wrap(steps,TExpr.Assign(node.Location,node.Type,destination,Wrap(valueSteps,assigned)))
+        | TExpr.Call as call => Call(call)
+        | TExpr.Goto(id,_) when id==tailEntry =>
+          TExpr.Sequence(node.Type,RuntimeCall("EndSegment"),
+            TExpr.Sequence(node.Type,RuntimeCall("Resume"),node))
+        | TExpr.LocalRef(local) when Indirect(local)
+        | TExpr.This when declaringType.IsValueType
+        | TExpr.ArrayIndexer | TExpr.FieldMember | TExpr.StaticRef(_, _ is IField, _) =>
+          def steps : SCG.List[LocalValue*TExpr]=SCG.List();
+          def location=Address(node,steps);
+          Wrap(steps,location)
+        | _ => null
+      })
+  }
+
+  public Run(body : TExpr) : TExpr
+  {
+    def type=declaringType;
+    when(type!=null && (type.FullName.StartsWith("Nemerle.synchronization_runtime")
+                       || type.FullName.StartsWith("Nemerle.ownership_runtime")
+                       || type.FullName.StartsWith("lib.Nemerle.synchronization_runtime")
+                       || type.FullName.StartsWith("lib.Nemerle.ownership_runtime"))) return body;
+    ProveLocalArrays(body);
+    mutable needed=false;
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.ArrayIndexer as access when NeedsArrayGuard(access) => needed=true;
+        | TExpr.Call(TExpr.MethodRef(storage,method,_,_),_,_)
+            when ArrayDataInstruction(method) && NeedsArrayStorageGuard(storage) => needed=true;
+        | TExpr.LocalRef(local) when Indirect(local) => needed=true;
+        | TExpr.FieldMember(_,field) when MutableField(field)
+        | TExpr.StaticRef(_,field is IField,_) when MutableField(field) => needed=true;
+        | _ => ();
+      });
+    unless(needed) return body;
+    when(runtime==null)
+    {
+      Message.Error(owner.Location,"this runtime has no scope synchronization support; rebuild the paired toolchain");
+      return body;
+    }
+    when(runtime is TypeBuilder)
+    {
+      manager.CheckShared("synchronization runtime declarations");
+      def builder=runtime :> TypeBuilder;
+      builder.CreateEmitBuilder();
+      builder.UpdateEmittedInheritance();
+      builder.CreateEmitDeclarations();
+    }
+    guard=NewLocal(runtime.GetMemType(),"scope_segment");
+    def result=Rewrite(body);
+    owner.uses_try_block=true;
+    def attach=if(emittedMethod.GetParameters().Exists(parameter=>parameter.kind!=ParmKind.Normal)
+      || declaringType.IsValueType && !emittedMethod.IsConstructor && emittedMethod.Name!=".cctor")
+    {
+      def identity=MethodToken(declaringType.GetMemType(),emittedMethod,
+        owner.TypeParameters.Map(parameter=>FixedType.StaticTypeVarRef(parameter) : TypeVar));
+      RuntimeCall("Attach",[identity])
+    }
+    else Void();
+    TExpr.DefValIn(body.Type,guard,RuntimeCall(".ctor"),
+      TExpr.TryFinally(body.Type,
+        TExpr.Sequence(body.Type,attach,result),RuntimeCall("Dispose")))
+  }
+}

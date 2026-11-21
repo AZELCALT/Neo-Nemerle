@@ -15,5 +15,6 @@
 - [Scripts](11-scripts.md)
 - [Working with .NET](12-dotnet.md)
 - [Projects](13-projects.md)
+- [Language facilities: intended behavior and implementation status](14-language-facilities.md)
 
 [Appendix: syntax at a glance](appendix-syntax.md)

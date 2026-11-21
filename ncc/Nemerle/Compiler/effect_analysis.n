@@ -1,0 +1,2506 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.effect_formula;
+using Nemerle.Compiler.effect_formula_parser;
+using Nemerle.Compiler.effect_graph;
+using Nemerle.Compiler.effect_unification;
+using Nemerle.Compiler.effect_types;
+using Nemerle.Compiler.effect_generic_metadata;
+using Nemerle.Compiler.effect_type_metadata;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Compiler.subst;
+using Nemerle.Compiler.incremental;
+using Nemerle.Compiler.Utility;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+internal variant EffectTerm
+{
+  | Empty
+  | Null
+  | Atom { Name : string; }
+  | Unknown
+  | Invoke { Method : IMethod; }
+  | Local { Header : TFunHeader; }
+  | CachedLocal { Key : string; }
+  | Constant { Value : EffectSet; }
+  | FrozenCall { Formula : string; Bindings : list[int * string]; IncludeArguments : bool; }
+  | Callback { Symbol : string; }
+  | Apply { Function : EffectTerm; Arguments : list[EffectTerm]; }
+  | Returned { Factory : EffectTerm; Arguments : list[EffectTerm]; }
+  | Require { Actual : EffectTerm; ActualType : TypeVar; ExpectedType : TypeVar; }
+  | GenericCreation { Type : TypeVar; }
+  | Join { Terms : list[EffectTerm]; }
+  | Remove { Body : EffectTerm; Name : string; }
+  [RecordIgnore] public mutable At : Location;
+  [RecordIgnore] public mutable HasLocation : bool;
+}
+
+internal sealed class EffectSet
+{
+  public Names : SCG.HashSet[string] = SCG.HashSet(System.StringComparer.Ordinal);
+  public Origins : SCG.Dictionary[string, Location] = SCG.Dictionary(System.StringComparer.Ordinal);
+  public mutable Other : bool;
+  mutable symbolic : EffectFormula;
+  pending : SCG.List[EffectFormula]=SCG.List();
+  public Symbolic : EffectFormula
+  {
+    get
+    {
+      when(pending.Count>0)
+      {
+        def balanced(start : int,count : int) : EffectFormula
+        {
+          if(count==1) pending[start]
+          else
+          {
+            def half=count/2;
+            EffectFormula.Union(balanced(start,half),balanced(start+half,count-half))
+          }
+        }
+        symbolic=balanced(0,pending.Count); pending.Clear();
+      }
+      symbolic
+    }
+    set { symbolic=value; pending.Clear(); }
+  }
+  public Formula() : EffectFormula
+  {
+    if(Symbolic!=null) Symbolic
+    else
+    {
+      mutable included=EffectFormula.Pure() : EffectFormula;
+      foreach(name in Names) included=EffectFormula.Union(included,EffectFormula.Named(name));
+      if(!Other) included
+      else
+      {
+        mutable excluded=EffectFormula.Pure() : EffectFormula;
+        foreach(name in ["IO","State","Throw"])
+          unless(Names.Contains(name)) excluded=EffectFormula.Union(excluded,EffectFormula.Named(name));
+        EffectFormula.Complement(excluded)
+      }
+    }
+  }
+  public Copy() : EffectSet
+  {
+    def result=EffectSet(); result.Names.UnionWith(Names); result.Other=Other; result.Symbolic=Symbolic;
+    foreach(entry in Origins) result.Origins[entry.Key]=entry.Value;
+    result
+  }
+  public Include(other : EffectSet) : void
+  {
+    when(symbolic!=null || pending.Count>0 || other.Symbolic!=null)
+    {
+      when(pending.Count==0) pending.Add(Formula());
+      pending.Add(other.Formula());
+    }
+    Names.UnionWith(other.Names); Other = Other || other.Other;
+    foreach(entry in other.Origins) unless(Origins.ContainsKey(entry.Key)) Origins[entry.Key]=entry.Value;
+  }
+  public Same(other : EffectSet) : bool { Other==other.Other && Names.SetEquals(other.Names) }
+}
+
+internal sealed class EffectMethod
+{
+  public Method : MethodBuilder;
+  public Body : EffectTerm;
+  public mutable Inferred : EffectSet = EffectSet();
+  public mutable Persisted : string;
+  public mutable LocalRoots : list[TFunHeader]=[];
+  public mutable Safety : GenericEffectSafety;
+  public this(method : MethodBuilder, body : EffectTerm) { Method=method; Body=body; }
+}
+
+internal sealed class GenericEffectCall
+{
+  public Method : IMethod;
+  public Header : TFunHeader;
+  public Receiver : TypeVar;
+  public Arguments : list[TypeVar];
+  public mutable Location : Location;
+  public this(method : IMethod, header : TFunHeader, receiver : TypeVar, arguments : list[TypeVar], location : Location)
+  { Method=method; Header=header; Receiver=receiver; Arguments=arguments; Location=location; }
+}
+
+internal sealed class GenericEffectSafety
+{
+  public Forged : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+  public Erased : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+  public StorageErased : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+  public Calls : SCG.List[GenericEffectCall]=SCG.List();
+  public TypeUses : SCG.List[GenericEffectTypeUse]=SCG.List();
+  public mutable ResultParameter : int = -1;
+}
+
+internal sealed class GenericEffectTypeUse
+{
+  public Type : FixedType.Class;
+  public mutable Location : Location;
+  public this(type : FixedType.Class, location : Location) {Type=type; Location=location;}
+}
+
+internal sealed class EffectAnalysis
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, EffectAnalysis] =
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  manager : ManagerClass;
+  methods : SCG.Dictionary[TFunHeader, EffectMethod] = SCG.Dictionary();
+  locals : SCG.Dictionary[TFunHeader, EffectTerm] = SCG.Dictionary();
+  localEffects : SCG.Dictionary[TFunHeader, EffectSet] = SCG.Dictionary();
+  cachedLocals : SCG.Dictionary[string, EffectTerm] = SCG.Dictionary(System.StringComparer.Ordinal);
+  cachedEffects : SCG.Dictionary[string, EffectSet] = SCG.Dictionary(System.StringComparer.Ordinal);
+  rows : SCG.Dictionary[TFunHeader,list[int * string]] = SCG.Dictionary();
+  cachedRows : SCG.Dictionary[string,list[int * string]] = SCG.Dictionary(System.StringComparer.Ordinal);
+  parameterRows : SCG.Dictionary[LocalValue,string] = SCG.Dictionary();
+  parameterBounds : SCG.Dictionary[LocalValue,EffectTypeConstraint] = SCG.Dictionary();
+  typeBounds : SCG.Dictionary[EffectTypeConstraint,EffectFormula] = SCG.Dictionary();
+  checkedTypePairs : SCG.Dictionary[TypeVar,SCG.HashSet[TypeVar]] = SCG.Dictionary.[TypeVar,SCG.HashSet[TypeVar]](SCG.ReferenceEqualityComparer.Instance);
+  unsafeClassParameters : SCG.Dictionary[TypeInfo,SCG.HashSet[int]]=SCG.Dictionary();
+  erasedClassParameters : SCG.Dictionary[TypeInfo,SCG.HashSet[int]]=SCG.Dictionary();
+  storageErasedClassParameters : SCG.Dictionary[TypeInfo,SCG.HashSet[int]]=SCG.Dictionary();
+  foreignGenericSafety : SCG.Dictionary[IMethod,GenericEffectSafety]=SCG.Dictionary();
+  genericClassSafety : SCG.Dictionary[TypeInfo,GenericEffectSafety]=SCG.Dictionary();
+  callableAliases : SCG.Dictionary[LocalValue,EffectTerm] = SCG.Dictionary();
+  callableResults : SCG.Dictionary[TFunHeader,EffectTerm] = SCG.Dictionary();
+  resolvingResults : SCG.HashSet[TFunHeader] = SCG.HashSet();
+  foreignRows : SCG.Dictionary[IMethod,list[int * string]] = SCG.Dictionary();
+  finalizers : SCG.Dictionary[TypeInfo,bool] = SCG.Dictionary();
+  mutable ownerScope : string;
+  mutable collectingLocals : SCG.HashSet[TFunHeader];
+  contracts : SCG.Dictionary[IMethod, string] = SCG.Dictionary();
+  sourceContracts : SCG.Dictionary[MethodBuilder,string] = SCG.Dictionary();
+  masks : SCG.Dictionary[TypeInfo,EffectFormula] = SCG.Dictionary();
+  expandingMasks : SCG.HashSet[TypeInfo] = SCG.HashSet();
+  expandedContracts : SCG.Dictionary[IMethod,string] = SCG.Dictionary();
+  mutable cacheMembers : SCG.Dictionary[string, IMember];
+  universe : EffectUniverse = EffectUniverse();
+  mutable names : list[string] = ["IO", "State", "Throw"];
+  private this(manager : ManagerClass)
+  { this.manager=manager; foreach(name in names) universe.Add(name); }
+
+  RegisterOperationEffect(type : TypeInfo) : string
+  {
+    def name=type.FullName;
+    unless(names.Contains(name))
+    {manager.CheckShared("registering an algebraic effect");universe.Add(name);names ::= name;}
+    name
+  }
+
+  static Get(manager : ManagerClass) : EffectAnalysis
+  { instances.GetValue(manager, value=>EffectAnalysis(value)) }
+
+  public static Enable(manager : ManagerClass) : void { _=Get(manager); }
+  public static Prepare(manager : ManagerClass) : void
+  {
+    // The foundational runtime can bootstrap against an older runtime that has
+    // no contract attribute. Ordinary compilations with the current runtime
+    // infer summaries even when the author writes no annotations.
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectContractAttribute"]))
+    {
+      | Some(marker) when !(marker is Nemerle.Compiler.type_builder.TypeBuilder) => Enable(manager);
+      | _ => ();
+    }
+  }
+  public static IsEnabled(manager : ManagerClass) : bool
+  { mutable analysis; instances.TryGetValue(manager,out analysis) }
+
+  public static CacheMembers(manager : ManagerClass, members : SCG.Dictionary[string,IMember]) : void
+  { mutable analysis; when(instances.TryGetValue(manager,out analysis)) analysis.cacheMembers=members; }
+
+  public static Restore(manager : ManagerClass, records : list[MethodBuilder * string], members : SCG.Dictionary[string,IMember]) : bool
+  {
+    mutable analysis;
+    unless(instances.TryGetValue(manager,out analysis)) return true;
+    // Decode the batch before publishing any graph; corrupt/stale cache data
+    // falls back to typing the sources, without leaving partially restored facts.
+    def decoded : SCG.List[EffectMethod * DecodedEffectGraph] = SCG.List();
+    try
+    {
+      foreach((method,text) in records)
+      {
+        def graph=EffectGraph.Decode(text,Incremental.Key(method),members);
+        def summary=EffectMethod(method,graph.Root); summary.Persisted=text;
+        decoded.Add((summary,graph));
+      }
+    }
+    catch
+    {
+      | error is System.Exception =>
+        when(System.Environment.GetEnvironmentVariable("NEMERLE_INCREMENTAL_DEBUG")!=null)
+          System.Console.Error.WriteLine("incremental: effect graph decoding: " + error.GetType().Name + ": " + error.Message);
+        return false;
+    }
+    foreach((summary,graph) in decoded)
+    {
+      analysis.methods[summary.Method.Header]=summary;
+      analysis.RegisterRows(summary.Method.Header,Incremental.Key(summary.Method));
+      foreach(entry in graph.Locals)
+      { analysis.cachedLocals[entry.Key]=entry.Value; analysis.cachedEffects[entry.Key]=EffectSet(); }
+      foreach(entry in graph.Rows) analysis.cachedRows[entry.Key]=entry.Value;
+    }
+    true
+  }
+
+  public static Collect(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    mutable analysis;
+    unless(instances.TryGetValue(manager,out analysis)) return;
+    // Worker attempts replace their summary when committed/retyped. No mutable
+    // typed tree is retained: T3 is free to rewrite it after this snapshot.
+    lock(analysis.methods)
+    {
+      def previous=analysis.ownerScope;
+      mutable previousLocals=analysis.collectingLocals;
+      try
+      {
+        analysis.collectingLocals=SCG.HashSet();
+        analysis.ownerScope=Incremental.Key(method) ?? method.Name;
+        def operation=Nemerle.Compiler.effect_operations.EffectOperations.Get(manager,method);
+        when(operation!=null) _=analysis.RegisterOperationEffect(operation.Effect);
+        def annotation=analysis.SourceContract(method);
+        when(annotation!=null)
+          try
+          {
+            when(analysis.HasMask(EffectFormulaParser.Parse(annotation))) manager.Incremental?.OnUserMacro();
+          }
+          catch { | _ is System.FormatException => (); }
+        analysis.RegisterRows(method.Header,analysis.ownerScope);
+        analysis.methods[method.Header]=EffectMethod(method,if(operation!=null)
+          analysis.At(EffectTerm.Atom(operation.Effect.FullName),method.Location)
+          else analysis.Summarize(body,method.MemberKind==MemberKinds.Constructor && !method.IsStatic));
+        when(analysis.IsCallable(method.ReturnType))
+        {
+          analysis.callableResults[method.Header]=analysis.ResultCallable(body);
+          // Return-value schemes are not persisted yet. Do not reuse a
+          // factory's IL without reconstructing its source result scheme.
+          manager.Incremental?.OnUserMacro();
+        }
+        when(EffectTypes.Contains(method.ReturnType))
+        {
+          mutable previousSummary=analysis.methods[method.Header];
+          def returned=if(analysis.IsCallable(method.ReturnType))
+            EffectTerm.Returned(EffectTerm.Local(method.Header),analysis.HeaderArguments(method.Header))
+            else analysis.DescribeCallable(body);
+          def requirement=analysis.At(EffectTerm.Require(returned,analysis.ExpressionType(body),method.ReturnType),body.Location);
+          analysis.methods[method.Header]=EffectMethod(method,EffectTerm.Join([previousSummary.Body,requirement]));
+        }
+        analysis.methods[method.Header].LocalRoots=NList.FromArray(SCG.List(analysis.collectingLocals).ToArray());
+        analysis.methods[method.Header].Safety=analysis.AnalyzeGenericSafety(method,body);
+      }
+      finally { analysis.ownerScope=previous; analysis.collectingLocals=previousLocals; }
+    }
+  }
+
+  IsCallable(type : TypeVar) : bool
+  {
+    when(type==null) return false;
+    match(type.Hint)
+    {
+      | Some(FixedType.Fun) => true
+      | Some(FixedType.Class(info,_)) => info.IsDelegate
+      | _ => false
+    }
+  }
+
+  LogicalValueType(type : TypeVar) : TypeVar
+  {
+    when(type==null) return null;
+    match(type.Hint)
+    {
+      | Some(FixedType.Ref(element)) | Some(FixedType.Out(element)) => element
+      | _ => type
+    }
+  }
+
+  RegisterRows(header : TFunHeader, scope : string) : void
+  {
+    mutable bindings=[];
+    mutable index=0;
+    foreach(parameter in header.Parameters)
+    {
+      when(parameter.Kind==ParmKind.Normal && IsCallable(parameter.Type))
+      {
+        def symbol=scope + "::effect" + index.ToString();
+        bindings ::= (index,symbol);
+        when(parameter.Declaration!=null) parameterRows[parameter.Declaration]=symbol;
+        def bound=EffectTypes.Bound(parameter.Type);
+        when(parameter.Declaration!=null && bound!=null) parameterBounds[parameter.Declaration]=bound;
+      }
+      index++;
+    }
+    rows[header]=bindings.Rev();
+  }
+
+  Rows(header : TFunHeader) : list[int * string]
+  { mutable bindings; if(rows.TryGetValue(header,out bindings)) bindings else [] }
+
+  RegisterLocal(header : TFunHeader) : void
+  {
+    when(collectingLocals!=null) _=collectingLocals.Add(header);
+    unless(locals.ContainsKey(header))
+      match(header.body)
+      {
+        | FunBody.Typed(child) =>
+          RegisterRows(header,ownerScope + "::local" + header.id.ToString());
+          locals[header]=EffectTerm.Empty(); localEffects[header]=EffectSet();
+          locals[header]=Summarize(child);
+          when(IsCallable(header.ReturnType)) callableResults[header]=ResultCallable(child);
+          when(EffectTypes.Contains(header.ReturnType))
+          {
+            def returned=if(IsCallable(header.ReturnType)) EffectTerm.Returned(EffectTerm.Local(header),HeaderArguments(header))
+              else DescribeCallable(child);
+            locals[header]=EffectTerm.Join([locals[header],At(EffectTerm.Require(returned,ExpressionType(child),header.ReturnType),child.Location)]);
+          }
+        | _ => ();
+      }
+  }
+
+  DescribeCallable(expression : TExpr) : EffectTerm
+  {
+    when(NullLiteral(expression)) return EffectTerm.Null();
+    match(expression)
+    {
+      | TExpr.TypeConversion(inner,_,_,_) => if(IsCallable(ExpressionType(inner))) DescribeCallable(inner) else EffectTerm.Unknown()
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => DescribeCallable(inner)
+      | TExpr.LocalFunRef(local,_) | TExpr.LocalRef(local) =>
+        match(local.ValueKind)
+        {
+          | LocalValue.Kind.Function(header,_) => EffectTerm.Local(header)
+          | _ =>
+            mutable symbol; mutable alias;
+            mutable bound;
+            if(parameterBounds.TryGetValue(local,out bound)) EffectTerm.Constant(Value(TypeBound(bound)))
+            else if(parameterRows.TryGetValue(local,out symbol)) EffectTerm.Callback(symbol)
+            else if(!local.IsMutable && callableAliases.TryGetValue(local,out alias)) alias
+            else if(EffectTypes.Bound(LogicalValueType(local.Type))!=null)
+              EffectTerm.Constant(Value(TypeBound(EffectTypes.Bound(LogicalValueType(local.Type)))))
+            else if(IsCallable(expression.Type)) EffectTerm.Unknown() else EffectTerm.Empty()
+        }
+      | TExpr.StaticRef(_,method is IMethod,_) => EffectTerm.Invoke(method)
+      | TExpr.Call(TExpr.StaticRef(_,constructor,_),[argument],_)
+          when constructor.IsConstructor && constructor.DeclaringType.IsDelegate => DescribeCallable(argument.expr)
+      | TExpr.Call(function,arguments,_) when IsCallable(ExpressionType(expression)) =>
+        def bound=CallableReadBound(function,ExpressionType(expression));
+        if(bound!=null) EffectTerm.Constant(Value(TypeBound(bound)))
+        else EffectTerm.Returned(DescribeCallable(function),arguments.Map(argument=>DescribeCallable(argument.expr)))
+      | TExpr.FieldMember | TExpr.StaticRef(_, _ is IField, _) | TExpr.ArrayIndexer | TExpr.TupleIndexer =>
+        def bound=EffectTypes.Bound(ExpressionType(expression));
+        if(bound!=null) EffectTerm.Constant(Value(TypeBound(bound)))
+        else if(IsCallable(ExpressionType(expression))) EffectTerm.Unknown() else EffectTerm.Empty()
+      | TExpr.MethodRef(receiver,method,_,_) =>
+        if((method.Name=="Invoke" || method.Name=="Apply") && IsCallable(receiver.Type)) DescribeCallable(receiver)
+        else EffectTerm.Invoke(method)
+      | TExpr.DefFunctionsIn(functions,rest) => foreach(function in functions) RegisterLocal(function); DescribeCallable(rest)
+      | TExpr.DefValIn(local,value,rest) =>
+        when(!local.IsMutable && IsCallable(local.Type)) callableAliases[local]=DescribeCallable(value);
+        DescribeCallable(rest)
+      | TExpr.Sequence(_,last) => DescribeCallable(last)
+      | TExpr.If(_,yes,no,_,_) => EffectTerm.Join([DescribeCallable(yes),DescribeCallable(no)])
+      | TExpr.Match(_,cases) => EffectTerm.Join(cases.Map(item=>DescribeCallable(item.body)))
+      | _ =>
+        def type=ExpressionType(expression);
+        if(type==null || IsCallable(type)) EffectTerm.Unknown() else EffectTerm.Empty()
+    }
+  }
+
+  ResultCallable(body : TExpr) : EffectTerm
+  {
+    match(body)
+    {
+      | TExpr.DefValIn(local,_,rest) when local.ExpandedBlockReturn =>
+        def returned : SCG.List[EffectTerm]=SCG.List();
+        ExprWalker().Walk(rest,info=>
+          match(info.Node)
+          {
+            | _ is PExpr | _ is TFunHeader => info.Skip();
+            | TExpr.Assign(target,value) =>
+              match(target)
+              {
+                | TExpr.LocalRef(destination) when destination.Id==local.Id => returned.Add(DescribeCallable(value));
+                | _ => ();
+              }
+            | _ => ();
+          });
+        EffectTerm.Join(NList.FromArray(returned.ToArray()))
+      | TExpr.DefFunctionsIn(functions,rest) => foreach(function in functions) RegisterLocal(function); ResultCallable(rest)
+      | TExpr.DefValIn(local,value,rest) =>
+        when(!local.IsMutable && IsCallable(local.Type)) callableAliases[local]=DescribeCallable(value);
+        ResultCallable(rest)
+      | TExpr.Sequence(_,rest) | TExpr.DebugInfo(rest,_) | TExpr.MacroEnvelope(_,_,rest,_) => ResultCallable(rest)
+      | TExpr.TryFinally(protectedBody,_) => ResultCallable(protectedBody)
+      | TExpr.Try(protectedBody,handlers) =>
+        EffectTerm.Join(ResultCallable(protectedBody) :: handlers.Map(fun(handler)
+        { | Try_case.Catch(_,code) | Try_case.Filter(_,_,code) => ResultCallable(code) | _ => EffectTerm.Empty() }))
+      | TExpr.If(_,yes,no,_,_) => EffectTerm.Join([ResultCallable(yes),ResultCallable(no)])
+      | TExpr.Match(_,cases) => EffectTerm.Join(cases.Map(branch=>ResultCallable(branch.body)))
+      | TExpr.Throw | TExpr.Goto => EffectTerm.Empty()
+      | _ => DescribeCallable(body)
+    }
+  }
+
+  Summarize(body : TExpr, freshThis : bool = false) : EffectTerm
+  {
+    mutable terms : list[EffectTerm] = [];
+    def comparisons : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    _=body.Walk(node=>
+    {
+      match(node)
+      {
+        | TExpr.HandleEffect(protectedBody,clauses) =>
+          when(clauses.IsEmpty || clauses.Exists(clause=>clause.Header==null))
+          {terms ::= EffectTerm.Unknown();return node;}
+          def first=clauses.Head.Header;
+          def header=TFunHeader(node.Location,Util.tmpname("handler_effects"),node.Type,Location.Default,[],[],first.tenv);
+          RegisterRows(header,ownerScope+"::handler"+header.id.ToString());
+          when(collectingLocals!=null) _=collectingLocals.Add(header);
+          locals[header]=EffectTerm.Empty(); localEffects[header]=EffectSet();
+          mutable protectedEffects=Summarize(protectedBody,freshThis);
+          foreach(clause in clauses)
+            protectedEffects=EffectTerm.Remove(protectedEffects,clause.Operation.Effect.FullName);
+          mutable handled=[protectedEffects];
+          foreach(clause in clauses)
+          {
+            def function=clause.Header;
+            RegisterLocal(function);
+            def arguments=function.Parameters.Map(parameter=>
+              if(parameter.Declaration.Equals(function.Parameters.Last.Declaration)) EffectTerm.Local(header) : EffectTerm
+              else EffectTerm.Unknown() : EffectTerm);
+            handled ::= EffectTerm.Apply(EffectTerm.Local(function),arguments);
+          }
+          locals[header]=EffectTerm.Join(handled);
+          terms ::= At(EffectTerm.Local(header),node.Location);
+          node
+
+        | TExpr.DefFunctionsIn(functions, rest) =>
+          foreach(function in functions) RegisterLocal(function);
+          terms ::= Summarize(rest,freshThis);
+          node
+        | TExpr.DefValIn(local,value,_) =>
+          when(EffectTypes.Contains(local.Type) || EffectTypes.Contains(ExpressionType(value)))
+            terms ::= At(EffectTerm.Require(DescribeCallable(value),ExpressionType(value),local.Type),value.Location);
+          when(!local.IsMutable && IsCallable(local.Type)) callableAliases[local]=DescribeCallable(value);
+          null
+        | TExpr.Call when node.IsOwnershipBookkeeping => null
+        | TExpr.Call(func, arguments, _) | TExpr.SelfTailCall(func, arguments) =>
+          def nullComparison=NullComparison(func,arguments,comparisons);
+          // T2 introduces calls such as property setters after overload typing.
+          // Their new arguments need not carry Parm.required_type, but the
+          // instantiated callee signature still contains the checked contract.
+          def signature=ExpressionType(func);
+          def formalTypes=if(signature==null) null else CallableArguments(signature);
+          mutable argumentIndex=0;
+          foreach(argument in arguments)
+          {
+            def required=argument.required_type ??
+              (if(formalTypes!=null && formalTypes.Length==arguments.Length) formalTypes.Nth(argumentIndex) else null);
+            when(required!=null && !nullComparison)
+            {
+              def actual=ExpressionType(argument.expr);
+              def byReference=argument.kind!=ParmKind.Normal || match(required.Hint)
+                { | Some(FixedType.Ref) | Some(FixedType.Out) => true | _ => false };
+              def outOnly=match(required.Hint)
+                { | Some(FixedType.Out) => true | Some(FixedType.Ref) => false | _ => argument.kind==ParmKind.Out };
+              def provided=if(byReference) LogicalValueType(actual) else actual;
+              def expected=if(byReference) LogicalValueType(required) else required;
+              when(EffectTypes.Contains(expected) || EffectTypes.Contains(provided))
+              {
+                unless(outOnly)
+                  terms ::= At(EffectTerm.Require(DescribeCallable(argument.expr),provided,expected),argument.expr.Location);
+                when(byReference)
+                  terms ::= At(EffectTerm.Require(EffectTerm.Empty(),expected,provided),argument.expr.Location);
+              }
+            }
+            argumentIndex++;
+          }
+          match(func)
+          {
+            | TExpr.StaticRef(_,constructor,_) when constructor.IsConstructor && constructor.DeclaringType.IsDelegate
+                && arguments.Length==1 => ();
+            | TExpr.OpCode(name) =>
+              when((name=="==.ref" || name=="!=.ref") && !arguments.Exists(argument=>NullLiteral(argument.expr)))
+                terms ::= At(EffectTerm.Atom("State"),node.Location);
+            | _ => terms ::= At(EffectTerm.Apply(DescribeCallable(func),arguments.Map(argument=>DescribeCallable(argument.expr))),node.Location);
+          }
+          match(func,node.Type.Hint)
+          {
+            | (TExpr.StaticRef(_,method is IMethod,_),Some(FixedType.Class(type,_)))
+                when method.IsConstructor && HasFinalizer(type) => terms ::= At(EffectTerm.Atom("IO"),node.Location);
+            | _ => ();
+          }
+          match(func)
+          {
+            | TExpr.StaticRef(from,method is IMethod,_) when method.IsConstructor =>
+              mutable created=ExpressionType(node);
+              unless(EffectTypes.Contains(created)) created=from;
+              when(EffectTypes.Contains(created)) terms ::= At(EffectTerm.GenericCreation(created),node.Location);
+            | _ => ();
+          }
+          null
+        | TExpr.Throw => terms ::= At(EffectTerm.Atom("Throw"),node.Location); null
+        | TExpr.Array(values,_) =>
+          match(ExpressionHint(node))
+          {
+            | Some(FixedType.Array(element,_)) when EffectTypes.Contains(element) =>
+              foreach(value in values) terms ::= At(EffectTerm.Require(DescribeCallable(value),ExpressionType(value),element),value.Location);
+            | _ => ();
+          }
+          null
+        | TExpr.Tuple(values) =>
+          match(ExpressionHint(node))
+          {
+            | Some(FixedType.Tuple(elements)) when values.Length==elements.Length =>
+              NList.Iter2(values,elements,(value,element)=>
+                when(EffectTypes.Contains(element))
+                  terms ::= At(EffectTerm.Require(DescribeCallable(value),ExpressionType(value),element),value.Location));
+            | _ => ();
+          }
+          null
+        | TExpr.Assign(TExpr.FieldMember(receiver,field),value) when freshThis && !field.IsMutable && ThisReceiver(receiver) =>
+          // Initializing a fresh immutable value does not mutate existing
+          // storage. Local-function bodies do not inherit this exemption.
+          def targetType=ExpressionType((node :> TExpr.Assign).target);
+          when(EffectTypes.Contains(targetType))
+            terms ::= At(EffectTerm.Require(DescribeCallable(value),ExpressionType(value),targetType),value.Location);
+          terms ::= Summarize(value,freshThis); node
+        | TExpr.TypeConversion(inner,target,_,_) when EffectTypes.Contains(target) || EffectTypes.Contains(ExpressionType(inner)) =>
+          unless(comparisons.Contains(node))
+            terms ::= At(EffectTerm.Require(DescribeCallable(inner),ExpressionType(inner),target),node.Location);
+          null
+        | TExpr.Assign(target, value) =>
+          def storedType=LogicalValueType(ExpressionType(target));
+          def valueType=LogicalValueType(ExpressionType(value));
+          when(EffectTypes.Contains(storedType) || EffectTypes.Contains(valueType))
+            terms ::= At(EffectTerm.Require(DescribeCallable(value),valueType,storedType),value.Location);
+          match(target)
+          {
+            | TExpr.LocalRef(local) when !local.InClosure && !ByReference(local) => ();
+            | _ => terms ::= At(EffectTerm.Atom("State"),node.Location);
+          }
+          null
+        | TExpr.LocalRef(local) when local.IsMutable && local.InClosure
+            && (local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable") || ByReference(local) =>
+          terms ::= At(EffectTerm.Atom("State"),node.Location); null
+        | TExpr.ArrayIndexer | TExpr.PointerIndexer => terms ::= At(EffectTerm.Atom("State"),node.Location); null
+        | TExpr.StaticRef(_, field is IField, _) | TExpr.FieldMember(_, field) when field.IsMutable =>
+          terms ::= At(EffectTerm.Atom("State"),node.Location); null
+        | TExpr.Try(protectedBody, handlers) =>
+          mutable catchesAll=false;
+          foreach(handler in handlers)
+            match(handler)
+            {
+              | Try_case.Catch(local, code) =>
+                when(local.Type.TypeInfo.FullName=="System.Exception" || local.Type.TypeInfo.FullName=="System.Object") catchesAll=true;
+                terms ::= Summarize(code,freshThis);
+              | Try_case.Filter(_, filter, code) => terms ::= Summarize(filter,freshThis); terms ::= Summarize(code,freshThis);
+              | Try_case.Fault(code) => terms ::= Summarize(code,freshThis);
+            }
+          def protectedTerm=Summarize(protectedBody,freshThis);
+          terms ::= if(catchesAll) EffectTerm.Remove(protectedTerm,"Throw") else protectedTerm;
+          node
+        | _ => null;
+      }
+    });
+    EffectTerm.Join(terms)
+  }
+
+  At(term : EffectTerm, location : Location) : EffectTerm { term.At=location; term.HasLocation=true; term }
+
+  ExpressionType(expression : TExpr) : TypeVar
+  {
+    when(expression==null) return null;
+    // Reconstruct member substitutions after inference has finished. A static
+    // slot selected through an inferred class argument still has the CLR's
+    // effect-erased storage type, even if its early cached type acquired a
+    // qualification from a later use.
+    match(expression)
+    {
+      | TExpr.StaticRef(from,field is IField,_) =>
+        match(from.Hint) { | Some(owner) => return owner.TypeOfMember(field); | _ => () }
+      | TExpr.StaticRef(_,method is IMethod,_) | TExpr.MethodRef(_,method,_,_) =>
+        def call=GenericCall(expression,null,expression.Location);
+        def substitution=Subst();
+        foreach(binding in GenericBindings(call)) substitution.Add(binding.Key,binding.Value);
+        return substitution.Apply(call.Method.GetMemType().DeepFix());
+      | TExpr.Call(function,_,_) =>
+        match(function)
+        {
+          // Constructor signatures return void, while the expression produces
+          // the allocated instance. Preserve its inferred class type.
+          | TExpr.StaticRef(_,method is IMethod,_) when method.IsConstructor => ();
+          | _ =>
+            def signature=ExpressionType(function);
+            when(signature!=null && IsCallable(signature)) return CallableReturn(signature);
+        }
+      | TExpr.FieldMember(receiver,field) =>
+        match(ExpressionHint(receiver)) { | Some(from) => return from.TypeOfMember(field); | _ => () }
+      | TExpr.ArrayIndexer(storage,_) =>
+        match(ExpressionHint(storage)) { | Some(FixedType.Array(element,_)) => return element; | _ => () }
+      | TExpr.TupleIndexer(tuple,index,_) =>
+        match(ExpressionHint(tuple))
+        { | Some(FixedType.Tuple(elements)) when index>=0 && index<elements.Length => return elements.Nth(index); | _ => () }
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => return ExpressionType(inner);
+      | _ => ();
+    }
+    when(expression.ty!=null) return expression.ty;
+    match(expression)
+    {
+      | TExpr.LocalRef(local) | TExpr.LocalFunRef(local,_) => local.Type
+      | TExpr.TypeConversion(_,target,_,_) => target
+      | TExpr.FieldMember(receiver,field) =>
+        match(ExpressionHint(receiver)) { | Some(from) => from.TypeOfMember(field) | _ => null }
+      | TExpr.StaticRef(from,field is IField,_) =>
+        match(from.Hint) { | Some(owner) => owner.TypeOfMember(field) | _ => null }
+      | TExpr.ArrayIndexer(storage,_) =>
+        match(ExpressionHint(storage)) { | Some(FixedType.Array(element,_)) => element | _ => null }
+      | TExpr.TupleIndexer(tuple,index,_) =>
+        match(ExpressionHint(tuple))
+        { | Some(FixedType.Tuple(elements)) when index>=0 && index<elements.Length => elements.Nth(index) | _ => null }
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => ExpressionType(inner)
+      | _ => null
+    }
+  }
+
+  ExpressionHint(expression : TExpr) : option[FixedType]
+  { def type=ExpressionType(expression); if(type==null) None() else type.Hint }
+
+  CallableReadBound(function : TExpr, selected : TypeVar) : EffectTypeConstraint
+  {
+    match(function)
+    {
+      | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => CallableReadBound(inner,selected)
+      | TExpr.MethodRef(_,method,_,_) | TExpr.StaticRef(_,method is IMethod,_) =>
+        def declared=EffectTypes.Bound(method.ReturnType);
+        when(declared!=null) return declared;
+        // Framework list reads preserve the already checked element contract.
+        // A generic return from arbitrary CLR code has no such proof.
+        unless(method.DeclaringType is TypeBuilder)
+          when((method.Name=="get_Item" || method.Name=="get_Current")
+            && method.DeclaringType.FullName.StartsWith("System.Collections.Generic.List",System.StringComparison.Ordinal))
+          {
+            def assembly=method.DeclaringType.SystemType.Assembly.GetName().Name;
+            when(["System.Private.CoreLib","System.Collections","mscorlib"].Contains(assembly)) return EffectTypes.Bound(selected);
+          }
+        null
+      | _ => null
+    }
+  }
+
+  TypeBound(bound : EffectTypeConstraint) : EffectFormula
+  {
+    mutable cached;
+    when(typeBounds.TryGetValue(bound,out cached)) return cached;
+    mutable result=EffectFormula.Any();
+    try { result=universe.Normalize(ExpandFormula(EffectFormulaParser.Parse(bound.Text),bound.Owner,bound.Environment)); }
+    catch
+    {
+      | error is System.ArgumentException => Message.Error(bound.Location,error.Message);
+      | error is System.FormatException => Message.Error(bound.Location,error.Message);
+    }
+    typeBounds[bound]=result;
+    result
+  }
+
+  TypeParameters(type : TypeVar, result : SCG.HashSet[StaticTypeVar]) : void
+  {
+    def pending : SCG.Stack[TypeVar]=SCG.Stack();
+    def seen : SCG.HashSet[TypeVar]=SCG.HashSet.[TypeVar](SCG.ReferenceEqualityComparer.Instance);
+    when(type!=null) pending.Push(type);
+    while(pending.Count>0)
+    {
+      def node=pending.Pop();
+      when(node!=null && seen.Add(node))
+      {
+        match(node.Hint) { | Some(FixedType.StaticTypeVarRef(parameter)) => _=result.Add(parameter); | _ => (); }
+        foreach(child in EffectTypes.Children(node)) pending.Push(child);
+      }
+    }
+  }
+
+  CanonicalMethod(method : IMethod) : IMethod
+  {
+    match(method)
+    {
+      | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod => CanonicalMethod(wrapped.OriginalMethod)
+      | _ => method
+    }
+  }
+
+  ParameterResult(body : TExpr, header : TFunHeader) : int
+  {
+    match(body)
+    {
+      | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => ParameterResult(inner,header)
+      | TExpr.DefValIn(_,_,rest) | TExpr.DefFunctionsIn(_,rest) | TExpr.Sequence(_,rest) => ParameterResult(rest,header)
+      | TExpr.LocalRef(local) =>
+        mutable index=0;
+        foreach(parameter in header.Parameters)
+        {
+          when(parameter.Declaration!=null && parameter.Declaration.Id==local.Id) return index;
+          index++;
+        }
+        -1
+      | _ => -1
+    }
+  }
+
+  GenericCall(function : TExpr, owner : MethodBuilder, location : Location) : GenericEffectCall
+  {
+    match(function)
+    {
+      | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => GenericCall(inner,owner,location)
+      | TExpr.StaticRef(from,method is IMethod,arguments) =>
+        def original=CanonicalMethod(method);
+        GenericEffectCall(original,original.Header,from,arguments,location)
+      | TExpr.MethodRef(receiver,method,arguments,_) =>
+        def original=CanonicalMethod(method);
+        GenericEffectCall(original,original.Header,ExpressionType(receiver),arguments,location)
+      | TExpr.LocalFunRef(local,arguments) =>
+        match(local.ValueKind)
+        { | LocalValue.Kind.Function(header,_) => GenericEffectCall(null,header,owner.DeclaringType.GetMemType(),arguments,location) | _ => null }
+      | _ => null
+    }
+  }
+
+  GenericOriginType(expression : TExpr) : TypeVar
+  {
+    match(expression)
+    {
+      | TExpr.TypeConversion(inner,_,ConversionKind.UpCast,_) | TExpr.TypeConversion(inner,_,ConversionKind.Boxing,_) => GenericOriginType(inner)
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => GenericOriginType(inner)
+      | _ => ExpressionType(expression)
+    }
+  }
+
+  AnalyzeGenericSafety(method : MethodBuilder, body : TExpr) : GenericEffectSafety
+  {
+    def result=GenericEffectSafety();
+    result.ResultParameter=ParameterResult(body,method.Header);
+    when(!method.DeclaringType.Typarms.IsEmpty || !method.Header.TypeParameters.IsEmpty)
+      manager.Incremental?.OnUserMacro(); // safety summaries are not persisted yet
+    def recordOwner(receiver : TypeVar, owner : TypeInfo, location : Location) : void
+    {
+      unless(owner.Typarms.IsEmpty)
+        foreach(instance in InstantiatedOwners(receiver,owner))
+        {
+          def parameters : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+          TypeParameters(instance,parameters);
+          when(parameters.Count>0 || EffectTypes.Contains(instance) || HasQualifiedBounds(owner.Typarms))
+            result.TypeUses.Add(GenericEffectTypeUse(instance,location));
+        }
+    }
+    def staticAccess(from : TypeVar, field : IField, writing : bool) : void
+    {
+      def declared : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+      TypeParameters(field.GetMemType(),declared);
+      def rootParameter=field.GetMemType() is FixedType.StaticTypeVarRef;
+      foreach(instance in InstantiatedOwners(from,field.DeclaringType))
+      {
+        mutable index=0;
+        foreach(parameter in field.DeclaringType.Typarms)
+        {
+          when(declared.Contains(parameter))
+          {
+            def referenced : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+            TypeParameters(instance.args.Nth(index),referenced);
+            if(writing)
+            {
+              result.Erased.UnionWith(referenced);
+              unless(rootParameter) result.StorageErased.UnionWith(referenced);
+            }
+            else result.Forged.UnionWith(referenced);
+          }
+          index++;
+        }
+      }
+    }
+    def storeTarget(target : TExpr) : TExpr
+    {
+      match(target)
+      {
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) | TExpr.TypeConversion(inner,_,_,_) => storeTarget(inner)
+        | _ => target
+      }
+    }
+    def seenCalls : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    def recordCall(function : TExpr, location : Location) : void
+    {
+      def reference=Nemerle.Compiler.ownership.Ownership.Strip(function);
+      unless(seenCalls.Add(reference)) return;
+      def call=GenericCall(reference,method,location);
+      when(call!=null)
+      {
+        when(call.Method!=null && !call.Method.IsStatic) recordOwner(call.Receiver,call.Method.DeclaringType,call.Location);
+        def parameters : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+        TypeParameters(call.Receiver,parameters);
+        foreach(argument in call.Arguments ?? []) TypeParameters(argument,parameters);
+        when(parameters.Count>0 || EffectTypes.Contains(call.Receiver)
+          || call.Header!=null && HasQualifiedBounds(call.Header.TypeParameters)
+          || call.Method!=null && HasQualifiedBounds(call.Method.DeclaringType.Typarms)
+          || (call.Arguments ?? []).Exists(argument=>EffectTypes.Contains(argument))) result.Calls.Add(call);
+      }
+    }
+    def comparisons : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    def scan(tree : TExpr) : void
+    {
+      ExprWalker().Walk(tree,info=>
+      {
+      match(info.Node)
+      {
+        | expression is TExpr =>
+          match(expression)
+          {
+            | TExpr.Call(function,arguments,_) => _=NullComparison(function,arguments,comparisons);
+            | _ => ();
+          }
+          def record(type) { result.TypeUses.Add(GenericEffectTypeUse(type,expression.Location)); }
+          VisitBoundApplications(ExpressionType(expression),record);
+          match(expression)
+          {
+            | TExpr.DefValIn(local,_,_) => VisitBoundApplications(local.Type,record);
+            | _ => ();
+          }
+        | _ => ();
+      }
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.Assign(target,value) =>
+          match(storeTarget(target))
+          {
+            | TExpr.StaticRef(from,field is IField,_) =>
+              staticAccess(from,field,true); info.Skip(); scan(value);
+            | _ => ();
+          }
+        | TExpr.TypeConversion(inner,target,kind,_) when !comparisons.Contains(info.Node :> TExpr) =>
+          def sourceParameters : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+          def targetParameters : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+          def source=GenericOriginType(inner);
+          TypeParameters(source,sourceParameters); TypeParameters(target,targetParameters);
+          when(kind is ConversionKind.DownCast)
+            foreach(parameter in targetParameters) unless(sourceParameters.Contains(parameter)) _=result.Forged.Add(parameter);
+          def storage=match(source?.Hint) { | Some(FixedType.StaticTypeVarRef) => false | _ => true };
+          foreach(parameter in sourceParameters) unless(targetParameters.Contains(parameter))
+          {
+            _=result.Erased.Add(parameter);
+            when(storage) _=result.StorageErased.Add(parameter);
+          }
+        | TExpr.Call(function,_,_) | TExpr.SelfTailCall(function,_) =>
+          recordCall(function,(info.Node :> TExpr).Location);
+        | TExpr.StaticRef(_, _ is IMethod, _) | TExpr.MethodRef | TExpr.LocalFunRef =>
+          def reference=info.Node :> TExpr;
+          recordCall(reference,reference.Location);
+        | TExpr.StaticRef(from,field is IField,_) => staticAccess(from,field,false);
+        | TExpr.FieldMember(receiver,field) => recordOwner(ExpressionType(receiver),field.DeclaringType,(info.Node :> TExpr).Location);
+        | _ => ();
+      }
+      });
+    }
+    scan(body);
+    when(result.TypeUses.Count>0) manager.Incremental?.OnUserMacro();
+    result
+  }
+
+  InstantiatedOwners(receiver : TypeVar, owner : TypeInfo) : list[FixedType.Class]
+  {
+    when(receiver==null) return [];
+    match(receiver.Hint)
+    {
+      | Some(FixedType.Class(info,arguments) as instance) =>
+        if(info.Equals(owner)) [instance]
+        else info.LookupParentInstantiations(owner).Map(parent=>info.MakeSubst(arguments).MonoApply(parent) :> FixedType.Class)
+      | _ => []
+    }
+  }
+
+  GenericBindings(call : GenericEffectCall) : SCG.Dictionary[StaticTypeVar,TypeVar]
+  {
+    def result : SCG.Dictionary[StaticTypeVar,TypeVar]=SCG.Dictionary();
+    when(call.Header!=null && call.Header.TypeParameters.Length==(call.Arguments ?? []).Length)
+      NList.Iter2(call.Header.TypeParameters,call.Arguments ?? [],(parameter,argument)=>result[parameter]=argument);
+    when(call.Method!=null && call.Receiver!=null)
+      foreach(instance in InstantiatedOwners(call.Receiver,call.Method.DeclaringType))
+        NList.Iter2(call.Method.DeclaringType.Typarms,instance.args,(parameter,argument)=>
+          result[parameter]=if(EffectTypes.UsesStaticStorage(call.Method)) EffectTypes.WithoutBounds(argument) else argument);
+    result
+  }
+
+  TrustedGenericType(type : TypeInfo) : bool
+  {
+    when(type is TypeBuilder) return false;
+    def name=type.FullName;
+    def assembly=type.SystemType.Assembly.GetName().Name;
+    ((name.StartsWith("System.Collections.Generic.List",System.StringComparison.Ordinal)
+      || name.StartsWith("System.Func",System.StringComparison.Ordinal) || name.StartsWith("System.Action",System.StringComparison.Ordinal))
+      && ["System.Private.CoreLib","System.Collections","System.Runtime","mscorlib"].Contains(assembly))
+      || name.StartsWith("Nemerle.Builtins.Function",System.StringComparison.Ordinal) && assembly=="Nemerle"
+  }
+
+  GenericSafetyOf(call : GenericEffectCall, context : GenericEffectSafety) : GenericEffectSafety
+  {
+    when(call.Method!=null && OpenDispatch(call.Method)) return UnknownGenericSafety(call.Method);
+    mutable source;
+    if(call.Header!=null && methods.TryGetValue(call.Header,out source) && source.Safety!=null) source.Safety
+    else if(call.Method==null) context
+    else
+    {
+      ForeignGenericSafety(call.Method)
+    }
+  }
+
+  UnknownGenericSafety(method : IMethod) : GenericEffectSafety
+  {
+    def result=GenericEffectSafety();
+    result.Forged.UnionWith(method.DeclaringType.Typarms);
+    result.Forged.UnionWith(method.Header.TypeParameters);
+    result
+  }
+
+  ReadGenericContract(handle : System.Reflection.MemberInfo, classCount : int, methodCount : int, parameterCount : int) : GenericSafetyContract
+  {
+    when(handle==null) return null;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectGenericSafetyAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        mutable text : string=null;
+        foreach(attribute in handle.GetCustomAttributesData())
+          when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+          {
+            when(text!=null) throw System.FormatException("duplicate generic effect safety contracts");
+            match(attribute.ConstructorArguments[0].Value) { | value is string => text=value; | _ => (); }
+          }
+        if(text==null) null else GenericSafetyContract.Decode(text,classCount,methodCount,parameterCount)
+      | _ => null
+    }
+  }
+
+  ForeignGenericSafety(method : IMethod) : GenericEffectSafety
+  {
+    // A body summary describes this implementation, not arbitrary overrides.
+    // Until override contracts are checked, neither generic safety nor a result
+    // projection can be inherited through an open dispatch slot.
+    when(OpenDispatch(method)) return UnknownGenericSafety(method);
+    mutable cached;
+    when(foreignGenericSafety.TryGetValue(method,out cached)) return cached;
+    def result=GenericEffectSafety();
+    mutable contract : GenericSafetyContract=null;
+    try
+    {
+      contract=ReadGenericContract(method.GetMethodBase(),method.DeclaringType.Typarms.Length,
+        method.Header.TypeParameters.Length,method.GetParameters().Length);
+    }
+    catch
+    {
+      | error is System.FormatException => Message.Error(method.Location,error.Message);
+      | _ is System.NotSupportedException => ();
+    }
+    if(contract!=null)
+    {
+      foreach(index in contract.ClassForged) _=result.Forged.Add(method.DeclaringType.Typarms.Nth(index));
+      foreach(index in contract.ClassErased) _=result.Erased.Add(method.DeclaringType.Typarms.Nth(index));
+      foreach(index in contract.ClassStorageErased) _=result.StorageErased.Add(method.DeclaringType.Typarms.Nth(index));
+      foreach(index in contract.MethodForged) _=result.Forged.Add(method.Header.TypeParameters.Nth(index));
+      foreach(index in contract.MethodErased) _=result.Erased.Add(method.Header.TypeParameters.Nth(index));
+      foreach(index in contract.MethodStorageErased) _=result.StorageErased.Add(method.Header.TypeParameters.Nth(index));
+      result.ResultParameter=contract.ResultParameter;
+    }
+    else
+      unless(TrustedGenericType(method.DeclaringType))
+      {
+        result.Forged.UnionWith(method.DeclaringType.Typarms);
+        result.Forged.UnionWith(method.Header.TypeParameters);
+      }
+    foreignGenericSafety[method]=result;
+    result
+  }
+
+  ClassGenericSafety(info : TypeInfo) : GenericEffectSafety
+  {
+    mutable result;
+    when(genericClassSafety.TryGetValue(info,out result)) return result;
+    result=GenericEffectSafety();
+    genericClassSafety[info]=result;
+    unless(info is TypeBuilder || TrustedGenericType(info))
+    {
+      mutable contract : GenericSafetyContract=null;
+      try { contract=ReadGenericContract(info.SystemType,info.Typarms.Length,0,0); }
+      catch { | error is System.FormatException => Message.Error(info.Location,error.Message); }
+      if(contract==null) result.Forged.UnionWith(info.Typarms);
+      else
+      {
+        foreach(index in contract.ClassForged) _=result.Forged.Add(info.Typarms.Nth(index));
+        foreach(index in contract.ClassErased) _=result.Erased.Add(info.Typarms.Nth(index));
+        foreach(index in contract.ClassStorageErased) _=result.StorageErased.Add(info.Typarms.Nth(index));
+      }
+    }
+    result
+  }
+
+  SolveGenericSafety() : void
+  {
+    genericClassSafety.Clear();
+    mutable changed=true;
+    def propagate(target : GenericEffectSafety, bindings : SCG.Dictionary[StaticTypeVar,TypeVar], destination : GenericEffectSafety) : void
+    {
+      def copy(parameters : SCG.HashSet[StaticTypeVar], destinationSet : SCG.HashSet[StaticTypeVar]) : void
+      {
+        // Recursive calls and self type uses can update their own summary.
+        foreach(parameter in SCG.List(parameters))
+        {
+          mutable argument;
+          when(bindings.TryGetValue(parameter,out argument))
+          {
+            def referenced : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+            TypeParameters(argument,referenced);
+            foreach(item in referenced) when(destinationSet.Add(item)) changed=true;
+          }
+        }
+      }
+      copy(target.Forged,destination.Forged); copy(target.Erased,destination.Erased);
+      copy(target.StorageErased,destination.StorageErased);
+      foreach(parameter in SCG.List(target.Erased))
+      {
+        mutable argument;
+        when(bindings.TryGetValue(parameter,out argument))
+          match(argument.Hint)
+          {
+            | Some(FixedType.StaticTypeVarRef) => ();
+            | _ =>
+              def referenced : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+              TypeParameters(argument,referenced);
+              foreach(item in referenced) when(destination.StorageErased.Add(item)) changed=true;
+          }
+      }
+    }
+    while(changed)
+    {
+      changed=false;
+      foreach(summary in methods.Values)
+        when(summary.Safety!=null && !summary.Method.IsStatic)
+        {
+          def owner=summary.Method.DeclaringType;
+          def aggregate=ClassGenericSafety(owner);
+          foreach(parameter in owner.Typarms)
+          {
+            when(summary.Safety.Forged.Contains(parameter) && aggregate.Forged.Add(parameter)) changed=true;
+            when(summary.Safety.Erased.Contains(parameter) && aggregate.Erased.Add(parameter)) changed=true;
+            when(summary.Safety.StorageErased.Contains(parameter) && aggregate.StorageErased.Add(parameter)) changed=true;
+          }
+        }
+      foreach(summary in methods.Values)
+        when(summary.Safety!=null)
+        {
+          foreach(call in summary.Safety.Calls)
+            propagate(GenericSafetyOf(call,summary.Safety),GenericBindings(call),summary.Safety);
+          foreach(typeUse in summary.Safety.TypeUses)
+          {
+            def bindings : SCG.Dictionary[StaticTypeVar,TypeVar]=SCG.Dictionary();
+            NList.Iter2(typeUse.Type.tycon.Typarms,typeUse.Type.args,(parameter,argument)=>bindings[parameter]=argument);
+            propagate(ClassGenericSafety(typeUse.Type.tycon),bindings,summary.Safety);
+          }
+        }
+    }
+    unsafeClassParameters.Clear(); erasedClassParameters.Clear(); storageErasedClassParameters.Clear();
+    foreach(entry in genericClassSafety)
+      {
+        def owner=entry.Key; def safety=entry.Value;
+        def forged : SCG.HashSet[int]=SCG.HashSet(); def erased : SCG.HashSet[int]=SCG.HashSet(); def storage : SCG.HashSet[int]=SCG.HashSet();
+        unsafeClassParameters[owner]=forged; erasedClassParameters[owner]=erased; storageErasedClassParameters[owner]=storage;
+        mutable index=0;
+        foreach(parameter in owner.Typarms)
+        {
+          when(safety.Forged.Contains(parameter)) _=forged.Add(index);
+          when(safety.Erased.Contains(parameter)) _=erased.Add(index);
+          when(safety.StorageErased.Contains(parameter)) _=storage.Add(index);
+          index++;
+        }
+      }
+  }
+
+  CheckGenericCalls(summary : EffectMethod) : void
+  {
+    when(summary.Safety==null) return;
+    foreach(typeUse in summary.Safety.TypeUses)
+      CheckGenericCreation(typeUse.Type,typeUse.Location);
+    foreach(call in summary.Safety.Calls)
+    {
+      def target=GenericSafetyOf(call,summary.Safety);
+      def bindings=GenericBindings(call);
+      CheckGenericBounds(bindings,call.Location);
+      foreach(parameter in target.Forged)
+      {
+        mutable argument;
+        when(bindings.TryGetValue(parameter,out argument) && EffectTypes.Contains(argument))
+          Message.Error(call.Location,"callable effect-qualified arguments require a generic callee that preserves the parameter's value contract");
+      }
+      foreach(parameter in target.Erased)
+      {
+        mutable argument;
+        when(bindings.TryGetValue(parameter,out argument) && EffectTypes.Contains(argument))
+          if(IsCallable(argument)) CheckTypeValue(argument,EffectTypes.WithoutBounds(argument),null,call.Location)
+          else Message.Error(call.Location,"callable effect-qualified storage cannot pass through a generic erasure");
+      }
+      foreach(parameter in target.StorageErased)
+      {
+        mutable argument;
+        when(bindings.TryGetValue(parameter,out argument) && EffectTypes.Contains(argument))
+          Message.Error(call.Location,"callable effect-qualified storage cannot pass through a generic aggregate erasure");
+      }
+    }
+  }
+
+  CheckGenericBounds(bindings : SCG.Dictionary[StaticTypeVar,TypeVar], location : Location) : void
+  {
+    def substitution=Subst();
+    foreach(binding in bindings) substitution.Add(binding.Key,binding.Value);
+    foreach(binding in bindings)
+      foreach(constraint in binding.Key.Constraints)
+      {
+        def expected=substitution.Apply(constraint);
+        when(EffectTypes.Contains(expected)) CheckTypeValue(binding.Value,expected,null,location);
+      }
+  }
+
+  HasQualifiedBounds(parameters : list[StaticTypeVar]) : bool
+  { parameters.Exists(parameter=>parameter.Constraints.Exists(EffectTypes.Contains)) }
+
+  VisitBoundApplications(root : TypeVar, action : FixedType.Class->void) : void
+  {
+    def pending : SCG.Stack[TypeVar]=SCG.Stack();
+    def seen : SCG.HashSet[TypeVar]=SCG.HashSet.[TypeVar](SCG.ReferenceEqualityComparer.Instance);
+    when(root!=null) pending.Push(root);
+    while(pending.Count>0)
+    {
+      def type=pending.Pop();
+      when(type!=null && seen.Add(type))
+      {
+        match(type.Hint)
+        {
+          | Some(FixedType.Class(info,_) as instance)
+              when info.Typarms.Exists(parameter => !parameter.Constraints.IsEmpty) => action(instance);
+          | _ => ();
+        }
+        foreach(child in EffectTypes.Children(type)) pending.Push(child);
+      }
+    }
+  }
+
+  CheckBoundsIn(type : TypeVar, location : Location) : void
+  {
+    VisitBoundApplications(type,instance=>
+    {
+      def bindings : SCG.Dictionary[StaticTypeVar,TypeVar]=SCG.Dictionary();
+      NList.Iter2(instance.tycon.Typarms,instance.args,(parameter,argument)=>bindings[parameter]=argument);
+      CheckGenericBounds(bindings,location);
+    });
+  }
+
+  CheckGenericCreation(type : TypeVar, location : Location) : void
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.Class(info,arguments)) =>
+        def bindings : SCG.Dictionary[StaticTypeVar,TypeVar]=SCG.Dictionary();
+        NList.Iter2(info.Typarms,arguments,(parameter,argument)=>bindings[parameter]=argument);
+        CheckGenericBounds(bindings,location);
+        unless(info is TypeBuilder || TrustedGenericType(info) || unsafeClassParameters.ContainsKey(info))
+        {
+          mutable contract : GenericSafetyContract=null;
+          try { contract=ReadGenericContract(info.SystemType,info.Typarms.Length,0,0); }
+          catch { | error is System.FormatException => Message.Error(location,error.Message); }
+          if(contract==null)
+          {
+            when(arguments.Exists(argument=>EffectTypes.Contains(argument)))
+              Message.Error(location,"callable effect-qualified creation requires a checked generic type contract");
+          }
+          else
+          {
+            unsafeClassParameters[info]=SCG.HashSet(contract.ClassForged);
+            erasedClassParameters[info]=SCG.HashSet(contract.ClassErased);
+            storageErasedClassParameters[info]=SCG.HashSet(contract.ClassStorageErased);
+          }
+        }
+        mutable unsafeIndices;
+        when(unsafeClassParameters.TryGetValue(info,out unsafeIndices))
+          foreach(index in unsafeIndices)
+            when(index>=0 && index<arguments.Length && EffectTypes.Contains(arguments.Nth(index)))
+              Message.Error(location,"callable effect-qualified type arguments cannot instantiate a generic class that casts unchecked values into that parameter");
+        when(erasedClassParameters.TryGetValue(info,out unsafeIndices))
+          foreach(index in unsafeIndices)
+            when(index>=0 && index<arguments.Length && EffectTypes.Contains(arguments.Nth(index)))
+              if(IsCallable(arguments.Nth(index))) CheckTypeValue(arguments.Nth(index),EffectTypes.WithoutBounds(arguments.Nth(index)),null,location)
+              else Message.Error(location,"callable effect-qualified storage cannot instantiate a generic class that erases that parameter");
+        when(storageErasedClassParameters.TryGetValue(info,out unsafeIndices))
+          foreach(index in unsafeIndices)
+            when(index>=0 && index<arguments.Length && EffectTypes.Contains(arguments.Nth(index)))
+              Message.Error(location,"callable effect-qualified storage cannot instantiate a generic class that exposes aggregate storage");
+      | _ => ();
+    }
+  }
+
+  SafetyIndices(parameters : list[StaticTypeVar], risks : SCG.HashSet[StaticTypeVar]) : list[int]
+  {
+    mutable result=[]; mutable index=0;
+    foreach(parameter in parameters) { when(risks.Contains(parameter)) result ::= index; index++; }
+    result.Rev()
+  }
+
+  EmitGenericSafety(summary : EffectMethod) : void
+  {
+    when(summary.Safety==null) return;
+    def method=summary.Method;
+    when(method.DeclaringType.Typarms.IsEmpty && method.Header.TypeParameters.IsEmpty && summary.Safety.ResultParameter<0) return;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectGenericSafetyAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        unless(method.GetModifiers().FindAttributesWithArgs(marker,manager.CoreEnv).IsEmpty)
+        { Message.Error(method.Location,"generic effect safety metadata is generated by the compiler"); return; }
+        def contract=GenericSafetyContract(
+          SafetyIndices(method.DeclaringType.Typarms,summary.Safety.Forged),SafetyIndices(method.DeclaringType.Typarms,summary.Safety.Erased),
+          SafetyIndices(method.DeclaringType.Typarms,summary.Safety.StorageErased),
+          SafetyIndices(method.Header.TypeParameters,summary.Safety.Forged),SafetyIndices(method.Header.TypeParameters,summary.Safety.Erased),
+          SafetyIndices(method.Header.TypeParameters,summary.Safety.StorageErased),summary.Safety.ResultParameter);
+        manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,contract.Encode()));
+      | _ => ();
+    }
+  }
+
+  EmitGenericTypes() : void
+  {
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectGenericSafetyAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        manager.Hierarchy.Iter(type=>
+          when(!type.Typarms.IsEmpty && !type.IsInterface && type.SystemType is System.Reflection.Emit.TypeBuilder)
+          {
+            unless(type.GetModifiers().FindAttributesWithArgs(marker,type.GlobalEnv).IsEmpty)
+              Message.Error(type.Location,"generic effect safety metadata is generated by the compiler");
+            mutable forged; mutable erased; mutable storage;
+            def forge=if(unsafeClassParameters.TryGetValue(type,out forged)) NList.FromArray(SCG.List(forged).ToArray()) else [];
+            def erase=if(erasedClassParameters.TryGetValue(type,out erased)) NList.FromArray(SCG.List(erased).ToArray()) else [];
+            def exposed=if(storageErasedClassParameters.TryGetValue(type,out storage)) NList.FromArray(SCG.List(storage).ToArray()) else [];
+            def contract=GenericSafetyContract(NList.Sort(forge,(a,b)=>a.CompareTo(b)),
+              NList.Sort(erase,(a,b)=>a.CompareTo(b)),NList.Sort(exposed,(a,b)=>a.CompareTo(b)),[],[],[],-1);
+            manager.Hierarchy.ClrEmitter.SetAttribute(type.SystemType,manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,contract.Encode()));
+          });
+      | _ => ();
+    }
+  }
+
+  EmitQualifiedContract(handle : object, roots : list[string * TypeVar], modifiers : AttributesAndModifiers,
+    env : GlobalEnv, location : Location, inheritedFeature : bool = false,
+    attributeName : string = "EffectTypeContractAttribute", emitFeature : bool = true) : void
+  {
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal",attributeName]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        unless(modifiers.FindAttributesWithArgs(marker,env).IsEmpty)
+        { Message.Error(location,"callable effect type metadata is generated by the compiler"); return; }
+        try
+        {
+          def schema=EffectTypeMetadata.Encode(roots,bound=>TypeBound(bound).Format());
+          when(schema!=null)
+          {
+            when(schema.Length>65536) throw System.FormatException("callable effect type contract is too large");
+            manager.Hierarchy.ClrEmitter.SetAttribute(handle,manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,schema));
+          }
+          when(emitFeature && (schema!=null || inheritedFeature))
+          {
+            match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+            {
+              | Some(feature) => manager.Hierarchy.ClrEmitter.SetAttribute(handle,
+                  manager.AttributeCompiler.MakeEmittedAttribute(feature.SystemType,"NemerleEffectTypes"));
+              | _ => Message.Error(location,"this target cannot expose qualified callable types; use an ordinary CLR mask signature");
+            }
+          }
+        }
+        catch { | error is System.FormatException => Message.Error(location,error.Message); }
+      | _ => ();
+    }
+  }
+
+  EmitGenericConstraints(handle : System.Reflection.MemberInfo, parameters : list[StaticTypeVar],
+    modifiers : AttributesAndModifiers, env : GlobalEnv, location : Location) : void
+  {
+    def roots=if(HasQualifiedBounds(parameters)) EffectTypeMetadata.ConstraintRoots(parameters,handle.Module.Assembly) else [];
+    EmitQualifiedContract(handle,roots,modifiers,env,location,false,"EffectGenericConstraintAttribute",false);
+  }
+
+  EmitQualifiedMethod(method : MethodBuilder) : void
+  {
+    unless(method.HasMethodBase) return;
+    CheckBoundsIn(method.ReturnType,method.Location);
+    foreach(parameter in method.GetParameters()) CheckBoundsIn(parameter.Type,method.Location);
+    foreach(parameter in method.Header.TypeParameters)
+      foreach(constraint in parameter.Constraints) CheckBoundsIn(constraint,method.Location);
+    Nemerle.Compiler.immutability_constraints.ImmutabilityConstraints.CheckOverride(method);
+    Nemerle.Compiler.immutability_constraints.ImmutabilityConstraints.Emit(manager,method.GetMethodBase(),method.Header.TypeParameters,
+      method.GetModifiers(),method.GlobalEnv,method.Location);
+    EmitGenericConstraints(method.GetMethodBase(),method.Header.TypeParameters,method.GetModifiers(),method.GlobalEnv,method.Location);
+    mutable roots=[("r",method.ReturnType)];
+    mutable index=0;
+    foreach(parameter in method.GetParameters())
+    {
+      roots ::= ("p"+index.ToString(System.Globalization.CultureInfo.InvariantCulture),parameter.Type);
+      index++;
+    }
+    def inheritedFeature=HasQualifiedBounds(method.Header.TypeParameters) || InheritedContracts(method).Exists(parent=>EffectTypes.Contains(parent.ReturnType)
+      || parent.GetParameters().Exists(parameter=>EffectTypes.Contains(parameter.Type))
+      || InheritedTypeInstances(method,parent).Exists(instance=>EffectTypes.Contains(instance.TypeOfMember(parent))));
+    EmitQualifiedContract(method.GetMethodBase(),roots.Rev(),method.GetModifiers(),method.GlobalEnv,method.Location,inheritedFeature);
+  }
+
+  InheritedTypeInstances(method : MethodBuilder, inherited : IMethod) : list[FixedType.Class]
+  {
+    mutable instances=method.ImplementedMethods.Filter(pair=>CanonicalMethod(pair[1]).Equals(CanonicalMethod(inherited))).Map(pair=>pair[0]);
+    when(instances.IsEmpty)
+      instances=if(method.DeclaringType.Equals(inherited.DeclaringType)) [method.DeclaringType.GetMemType()]
+        else method.DeclaringType.LookupParentInstantiations(inherited.DeclaringType);
+    instances
+  }
+
+  CheckInheritedTypes(summary : EffectMethod, inherited : IMethod) : void
+  {
+    def method=summary.Method;
+    def ownParameters=method.GetParameters();
+    def inheritedParameters=inherited.GetParameters();
+    def instances=InheritedTypeInstances(method,inherited);
+    unless(EffectTypes.Contains(inherited.ReturnType) || EffectTypes.Contains(method.ReturnType)
+      || inheritedParameters.Exists(parameter=>EffectTypes.Contains(parameter.Type))
+      || ownParameters.Exists(parameter=>EffectTypes.Contains(parameter.Type))
+      || instances.Exists(instance=>EffectTypes.Contains(instance.TypeOfMember(inherited)))) return;
+    when(instances.IsEmpty) Message.Error(method.Location,"cannot resolve the inherited callable effect signature");
+    foreach(instance in instances)
+    {
+      def substitution=Subst();
+      substitution.AddList(inherited.DeclaringType.Typarms,instance.args);
+      when(inherited.Header.TypeParameters.Length==method.Header.TypeParameters.Length)
+        NList.Iter2(inherited.Header.TypeParameters,method.Header.TypeParameters,
+          (original,replacement)=>substitution.Add(original,FixedType.StaticTypeVarRef(replacement)));
+      when(ownParameters.Length==inheritedParameters.Length)
+        NList.Iter2(inheritedParameters,ownParameters,(required,provided)=>
+        {
+          def inheritedType=substitution.Apply(required.Type.DeepFix());
+          if(required.Kind==ParmKind.Out && provided.Kind==ParmKind.Out)
+            CheckTypeValue(LogicalValueType(provided.Type),LogicalValueType(inheritedType),null,method.Location)
+          else
+            // A replacement must accept every callback allowed by the base slot.
+            CheckTypeValue(inheritedType,provided.Type,null,method.Location);
+        });
+      def expected=substitution.Apply(inherited.ReturnType.DeepFix());
+      def returned=if(IsCallable(method.ReturnType))
+        EffectTerm.Returned(EffectTerm.Local(method.Header),HeaderArguments(method.Header)) else null;
+      CheckTypeValue(method.ReturnType,expected,returned,method.Location);
+    }
+  }
+
+  InheritedContracts(method : MethodBuilder) : list[IMethod]
+  {
+    def pending : SCG.Stack[IMethod]=SCG.Stack();
+    def seen : SCG.HashSet[IMethod]=SCG.HashSet();
+    mutable result=[];
+    foreach(parent in method.InheritedContractMethods) pending.Push(parent);
+    while(pending.Count>0)
+    {
+      def parent=CanonicalMethod(pending.Pop());
+      when(seen.Add(parent))
+      {
+        result ::= parent;
+        match(parent)
+        {
+          | source is MethodBuilder => foreach(ancestor in source.InheritedContractMethods) pending.Push(ancestor);
+          | _ =>
+            match(parent.GetMethodBase())
+            {
+              | reflected is System.Reflection.MethodInfo when reflected.IsVirtual =>
+                def root=reflected.GetBaseDefinition();
+                mutable owner=parent.DeclaringType.BaseType;
+                while(owner!=null)
+                {
+                  foreach(candidate is IMethod in owner.GetMembers(System.Reflection.BindingFlags.DeclaredOnly
+                    %| System.Reflection.BindingFlags.Public %| System.Reflection.BindingFlags.NonPublic
+                    %| System.Reflection.BindingFlags.Instance))
+                    match(candidate.GetMethodBase())
+                    {
+                      | handle is System.Reflection.MethodInfo when handle.IsVirtual =>
+                        def declaration=handle.GetBaseDefinition();
+                        when(declaration.Module==root.Module && declaration.MetadataToken==root.MetadataToken) pending.Push(candidate);
+                      | _ => ();
+                    }
+                  owner=owner.BaseType;
+                }
+              | _ => ();
+            }
+        }
+      }
+    }
+    result.Rev()
+  }
+
+  EmitQualifiedMembers() : void
+  {
+    manager.Hierarchy.Iter(type=>
+      when(type.SystemType is System.Reflection.Emit.TypeBuilder)
+      {
+      foreach(parent in type.GetSuperTypes()) CheckBoundsIn(parent,type.Location);
+      foreach(parameter in type.Typarms)
+        foreach(constraint in parameter.Constraints) CheckBoundsIn(constraint,type.Location);
+      Nemerle.Compiler.immutability_constraints.ImmutabilityConstraints.Emit(manager,type.SystemType,type.Typarms,
+        type.GetModifiers(),type.GlobalEnv,type.Location);
+      EmitGenericConstraints(type.SystemType,type.Typarms,type.GetModifiers(),type.GlobalEnv,type.Location);
+      try
+      {
+        EmitQualifiedContract(type.SystemType,EffectTypeMetadata.SupertypeRoots(type.GetSuperTypes().Filter(EffectTypes.Contains),type.SystemType.Assembly),
+          type.GetModifiers(),type.GlobalEnv,type.Location,HasQualifiedBounds(type.Typarms));
+      }
+      catch { | error is System.FormatException => Message.Error(type.Location,error.Message); }
+      foreach(member in type.GetMembers())
+        when(member.DeclaringType==type)
+          match(member)
+          {
+            | field is FieldBuilder =>
+              CheckBoundsIn(field.GetMemType(),field.Location);
+              EmitQualifiedContract(field.GetFieldInfo(),[("v",field.GetMemType() : TypeVar)],field.GetModifiers(),type.GlobalEnv,field.Location);
+            | property is PropertyBuilder when property.property_builder!=null =>
+              CheckBoundsIn(property.GetMemType(),property.Location);
+              EmitQualifiedContract(property.GetPropertyInfo(),[("v",property.GetMemType() : TypeVar)],property.GetModifiers(),type.GlobalEnv,property.Location);
+            | method is MethodBuilder => EmitQualifiedMethod(method);
+            | _ => ();
+          }
+      });
+  }
+
+  public static SameTypeContracts(left : TypeVar, right : TypeVar) : bool
+  {
+    unless(EffectTypes.Contains(left) || EffectTypes.Contains(right)) return true;
+    Get(ManagerClass.Instance).SameTypeContractsCore(left,right,0)
+  }
+
+  SameTypeContractsCore(left : TypeVar, right : TypeVar, depth : int) : bool
+  {
+    when(left==null || right==null || depth>64) return false;
+    def leftBound=EffectTypes.Bound(left);
+    def rightBound=EffectTypes.Bound(right);
+    unless(universe.Equivalent(if(leftBound==null) EffectFormula.Any() else TypeBound(leftBound),
+      if(rightBound==null) EffectFormula.Any() else TypeBound(rightBound))) return false;
+    match(left.Hint,right.Hint)
+    {
+      | (Some(FixedType.Fun(leftFrom,leftTo)),Some(FixedType.Fun(rightFrom,rightTo))) =>
+        SameTypeContractsCore(leftFrom,rightFrom,depth+1) && SameTypeContractsCore(leftTo,rightTo,depth+1)
+      | (Some(FixedType.Class(leftInfo,leftArgs)),Some(FixedType.Class(rightInfo,rightArgs))) =>
+        leftInfo.Equals(rightInfo) && leftArgs.Length==rightArgs.Length
+          && leftArgs.ForAll2(rightArgs,(a,b)=>SameTypeContractsCore(a,b,depth+1))
+      | (Some(FixedType.Tuple(leftElements)),Some(FixedType.Tuple(rightElements))) =>
+        leftElements.Length==rightElements.Length && leftElements.ForAll2(rightElements,(a,b)=>SameTypeContractsCore(a,b,depth+1))
+      | (Some(FixedType.Array(leftElement,leftRank)),Some(FixedType.Array(rightElement,rightRank))) =>
+        leftRank==rightRank && SameTypeContractsCore(leftElement,rightElement,depth+1)
+      | (Some(FixedType.Ref(leftElement)),Some(FixedType.Ref(rightElement)))
+      | (Some(FixedType.Out(leftElement)),Some(FixedType.Out(rightElement))) => SameTypeContractsCore(leftElement,rightElement,depth+1)
+      | _ => !(EffectTypes.Contains(left) || EffectTypes.Contains(right))
+    }
+  }
+
+  CallableReturn(type : TypeVar) : TypeVar
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.Fun(_,result)) => result
+      | hint => def (_,_,_,result)=Nemerle.Compiler.typer.Typer.TryExtractFunType(hint); result
+    }
+  }
+
+  InvocationArguments(type : TypeVar) : list[EffectTerm]
+  {
+    (CallableArguments(type) ?? []).Map(argument=>
+    {
+      if(!IsCallable(argument)) EffectTerm.Empty()
+      else
+      {
+        def bound=EffectTypes.Bound(argument);
+        if(bound==null) EffectTerm.Unknown() else EffectTerm.Constant(Value(TypeBound(bound)))
+      }
+    })
+  }
+
+  HeaderArguments(header : TFunHeader) : list[EffectTerm]
+  {
+    mutable result=[];
+    mutable index=0;
+    foreach(parameter in header.Parameters)
+    {
+      mutable term=if(IsCallable(parameter.Type)) EffectTerm.Unknown() else EffectTerm.Empty();
+      foreach((position,name) in Rows(header)) when(position==index) term=EffectTerm.Callback(name);
+      result ::= term; index++;
+    }
+    result.Rev()
+  }
+
+  CheckTypeValue(actual : TypeVar, expected : TypeVar, origin : EffectTerm, location : Location, depth : int = 0) : void
+  {
+    when(depth==0) checkedTypePairs.Clear();
+    when(actual==null || expected==null)
+    {
+      when(EffectTypes.Contains(actual) || EffectTypes.Contains(expected))
+        Message.Error(location,"callable effect constraint cannot be verified for an unresolved expression type");
+      return;
+    }
+    // Null was accepted by ordinary type checking and contains no callback or
+    // mutable generic storage whose contract could be strengthened by a cast.
+    when(origin is EffectTerm.Null) return;
+    when(depth>64) { Message.Error(location,"callable effect type exceeds the checking depth limit"); return; }
+    def required=EffectTypes.Bound(expected);
+    when(required!=null)
+    {
+      def provided=EffectTypes.Bound(actual);
+      def effects=if(origin!=null && !(origin is EffectTerm.Empty)) ToFormula(EvaluateCallable(origin,InvocationArguments(expected)))
+        else if(provided!=null) TypeBound(provided) else EffectFormula.Any();
+      unless(universe.Subset(effects,TypeBound(required)))
+      {
+        Message.Error(location,"callable effect " + universe.Normalize(effects).Format()
+          + " does not satisfy the required effect " + required.Text);
+        Message.Hint(required.Location,"the callable effect constraint is declared here");
+      }
+    }
+    // Invariant generic arguments are checked in both directions. Without a
+    // pair cache, N nested invariant arguments duplicate the work 2^N times.
+    // Track compiler roots by identity: CLR structural equality omits the
+    // qualification, so it cannot identify interchangeable proof obligations.
+    when(origin==null)
+    {
+      mutable compared;
+      unless(checkedTypePairs.TryGetValue(actual,out compared))
+      {
+        compared=SCG.HashSet.[TypeVar](SCG.ReferenceEqualityComparer.Instance);
+        checkedTypePairs[actual]=compared;
+      }
+      unless(compared.Add(expected)) return;
+    }
+    def actualArguments=CallableArguments(actual);
+    def expectedArguments=CallableArguments(expected);
+    when(actualArguments!=null && expectedArguments!=null)
+    {
+      when(actualArguments.Length==expectedArguments.Length)
+        NList.Iter2(actualArguments,expectedArguments,(provided,required)=>
+          CheckTypeValue(required,provided,null,location,depth+1));
+      CheckTypeValue(CallableReturn(actual),CallableReturn(expected),null,location,depth+1);
+      return;
+    }
+    // A nominal conversion must compare the instantiated base/interface view,
+    // not discard its source qualifications because the class names differ.
+    match(actual.Hint,expected.Hint)
+    {
+      | (Some(FixedType.Class(actualInfo,_)),Some(FixedType.Class(expectedInfo,_)))
+          when EffectTypes.Contains(expected) && !actualInfo.Equals(expectedInfo) && actualInfo.IsDerivedFrom(expectedInfo) =>
+        foreach(view in InstantiatedOwners(actual,expectedInfo))
+          CheckTypeValue(view,expected,null,location,depth+1);
+        return;
+      | (Some(FixedType.StaticTypeVarRef(parameter)),Some(FixedType.Class(expectedInfo,_))) when EffectTypes.Contains(expected) =>
+        def pending : SCG.Stack[StaticTypeVar]=SCG.Stack();
+        def seen : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
+        mutable found=false;
+        pending.Push(parameter);
+        while(pending.Count>0)
+        {
+          def current=pending.Pop();
+          when(seen.Add(current))
+            foreach(constraint in current.Constraints)
+              match(constraint)
+              {
+                | FixedType.StaticTypeVarRef(parent) => pending.Push(parent);
+                | FixedType.Class(info,_) when info.IsDerivedFrom(expectedInfo) =>
+                  foreach(view in InstantiatedOwners(constraint,expectedInfo))
+                  {
+                    found=true;
+                    CheckTypeValue(view,expected,null,location,depth+1);
+                  }
+                | _ => ();
+              }
+        }
+        when(found) return;
+      | _ => ();
+    }
+    match(actual.Hint,expected.Hint)
+    {
+      | (Some(FixedType.Class(actualInfo,actualArgs)),Some(FixedType.Class(expectedInfo,expectedArgs)))
+          when actualInfo.Equals(expectedInfo) && actualArgs.Length==expectedArgs.Length =>
+        mutable index=0;
+        NList.Iter2(actualArgs,expectedArgs,(provided,required)=>
+        {
+          def parameter=actualInfo.Typarms.Nth(index); index++;
+          unless(parameter.IsContravariant) CheckTypeValue(provided,required,null,location,depth+1);
+          unless(parameter.IsCovariant) CheckTypeValue(required,provided,null,location,depth+1);
+        });
+      | (Some(FixedType.Tuple(actualElements)),Some(FixedType.Tuple(expectedElements)))
+          when actualElements.Length==expectedElements.Length =>
+        NList.Iter2(actualElements,expectedElements,(provided,required)=>CheckTypeValue(provided,required,null,location,depth+1));
+      | (Some(FixedType.Array(actualElement,_)),Some(FixedType.Array(expectedElement,_)))
+      | (Some(FixedType.Ref(actualElement)),Some(FixedType.Ref(expectedElement)))
+      | (Some(FixedType.Out(actualElement)),Some(FixedType.Out(expectedElement))) =>
+        CheckTypeValue(actualElement,expectedElement,null,location,depth+1);
+        CheckTypeValue(expectedElement,actualElement,null,location,depth+1);
+      | _ =>
+        when(EffectTypes.Contains(actual) || EffectTypes.Contains(expected))
+          if(IsCallable(actual) && !EffectTypes.Contains(expected))
+            CheckTypeValue(actual,EffectTypes.WithoutBounds(actual),null,location,depth+1)
+          else Message.Error(location,"callable effect-qualified storage cannot cross an unchecked type-erasing conversion");
+    }
+  }
+
+  CheckTypeTerms(root : EffectTerm) : void
+  {
+    match(root)
+    {
+      | EffectTerm.GenericCreation(type) => CheckGenericCreation(type,root.At)
+      | EffectTerm.Require(actual,actualType,expectedType) => CheckTypeValue(actualType,expectedType,actual,root.At)
+      | EffectTerm.Join(children) => foreach(child in children) CheckTypeTerms(child);
+      | EffectTerm.Remove(body,_) => CheckTypeTerms(body)
+      | _ => ();
+    }
+  }
+
+  NullLiteral(expression : TExpr) : bool
+  {
+    match(expression)
+    {
+      | TExpr.Literal(Literal.Null) => true
+      | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => NullLiteral(inner)
+      | _ => false
+    }
+  }
+
+  NullComparison(function : TExpr, arguments : list[Parm], conversions : SCG.HashSet[TExpr]) : bool
+  {
+    match(function)
+    {
+      | TExpr.OpCode(name) when (name=="==.ref" || name=="!=.ref")
+          && arguments.Exists(argument=>NullLiteral(argument.expr)) =>
+        // These implicit object views are consumed only by the identity test;
+        // no erased reference reaches a callee, a variable or another frame.
+        def mark(expression : TExpr) : void
+        {
+          match(expression)
+          {
+            | TExpr.TypeConversion(inner,_,ConversionKind.UpCast,_) | TExpr.TypeConversion(inner,_,ConversionKind.Boxing,_) =>
+              _=conversions.Add(expression); mark(inner);
+            | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => mark(inner);
+            | _ => ();
+          }
+        }
+        foreach(argument in arguments) mark(argument.expr);
+        true
+      | _ => false
+    }
+  }
+
+  ThisReceiver(expression : TExpr) : bool
+  {
+    match(expression)
+    {
+      | TExpr.This => true
+      | TExpr.LocalRef(local) => local.ValueKind is LocalValue.Kind.ClosurisedThisPointer
+      | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => ThisReceiver(inner)
+      | _ => false
+    }
+  }
+
+  HasFinalizer(type : TypeInfo) : bool
+  {
+    mutable found;
+    if(finalizers.TryGetValue(type,out found)) found
+    else
+    {
+      found=type.LookupMember("Finalize").Exists(member=>
+        match(member)
+        {
+          | method is IMethod => !method.IsStatic && method.DeclaringType.FullName!="System.Object" && method.GetParameters().IsEmpty
+          | _ => false
+        });
+      finalizers[type]=found;
+      found
+    }
+  }
+
+  ByReference(local : Nemerle.Compiler.local_value.LocalValue) : bool
+  {
+    local.IsManagedPtr || match(local.ValueKind)
+    {
+      | Nemerle.Compiler.local_value.LocalValue.Kind.FunParm(kind) => kind!=ParmKind.Normal
+      | _ => false;
+    }
+  }
+
+  MaskText(type : TypeInfo) : string
+  {
+    match(type)
+    {
+      | source is TypeBuilder =>
+        match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectMaskAttribute"]))
+        {
+          | Some(marker) =>
+            foreach((_,arguments) in source.GetModifiers().FindAttributesWithArgs(marker,source.GlobalEnv))
+              match(arguments) { | [Nemerle.Compiler.Parsetree.PExpr.Literal(Literal.String(text))] => return text; | _ => (); }
+          | _ => ();
+        }
+      | _ =>
+        when(type.SystemType!=null)
+          foreach(attribute in type.SystemType.GetCustomAttributesData())
+            when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.EffectMaskExpansionAttribute"
+                 && attribute.ConstructorArguments.Count==1)
+              match(attribute.ConstructorArguments[0].Value) { | text is string => return text; | _ => (); }
+    }
+    null
+  }
+
+  ExpandMask(type : TypeInfo, text : string) : EffectFormula
+  {
+    mutable found;
+    when(masks.TryGetValue(type,out found)) return found;
+    unless(expandingMasks.Add(type))
+      throw System.ArgumentException("Cyclic effect mask: " + type.FullName);
+    try
+    {
+      def parsed=EffectFormulaParser.Parse(text);
+      def expanded=match(type)
+      {
+        | source is TypeBuilder => ExpandFormula(parsed,source,source.GlobalEnv)
+        | _ => parsed
+      };
+      def canonical=universe.Normalize(expanded);
+      masks[type]=canonical;
+      canonical
+    }
+    finally { _=expandingMasks.Remove(type); }
+  }
+
+  ExpandFormula(formula : EffectFormula, owner : TypeBuilder, env : GlobalEnv) : EffectFormula
+  {
+    match(formula)
+    {
+      | EffectFormula.Named(name) when !names.Contains(name) =>
+        def parts=NList.FromArray(name.Split('.'));
+        match(env.LookupType(parts,owner,0))
+        {
+          | Some(type) =>
+            when(type.IsCustomAttributeDefined("Nemerle.Internal.EffectDefinitionAttribute"))
+              return EffectFormula.Named(RegisterOperationEffect(type));
+            def text=MaskText(type);
+            when(text==null) throw System.ArgumentException("Unknown effect: " + name);
+            ExpandMask(type,text)
+          | _ => throw System.ArgumentException("Unknown effect: " + name);
+        }
+      | EffectFormula.Union(left,right) => EffectFormula.Union(ExpandFormula(left,owner,env),ExpandFormula(right,owner,env))
+      | EffectFormula.Intersection(left,right) => EffectFormula.Intersection(ExpandFormula(left,owner,env),ExpandFormula(right,owner,env))
+      | EffectFormula.Complement(inner) => EffectFormula.Complement(ExpandFormula(inner,owner,env))
+      | _ => formula
+    }
+  }
+
+  HasMask(formula : EffectFormula) : bool
+  {
+    match(formula)
+    {
+      | EffectFormula.Named(name) => !names.Contains(name)
+      | EffectFormula.Union(left,right) | EffectFormula.Intersection(left,right) => HasMask(left) || HasMask(right)
+      | EffectFormula.Complement(inner) => HasMask(inner)
+      | _ => false
+    }
+  }
+
+  SourceContract(method : MethodBuilder) : string
+  {
+    mutable text : string=null;
+    when(sourceContracts.TryGetValue(method,out text)) return text;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectContractAttribute"]))
+    {
+      | Some(marker) =>
+        foreach((_,arguments) in method.GetModifiers().FindAttributesWithArgs(marker,manager.CoreEnv))
+          match(arguments) { | [Nemerle.Compiler.Parsetree.PExpr.Literal(Literal.String(found))] => text=found; | _ => (); }
+      | _ => ();
+    }
+    sourceContracts[method]=text;
+    text
+  }
+
+  Contract(method : IMethod) : string
+  {
+    mutable text : string=null;
+    when(contracts.TryGetValue(method,out text)) return text;
+    def operation=Nemerle.Compiler.effect_operations.EffectOperations.Get(manager,method);
+    when(operation!=null)
+    {
+      text="{"+RegisterOperationEffect(operation.Effect)+"}";
+      contracts[method]=text;
+      return text;
+    }
+    if(!(method is MethodBuilder))
+    {
+      // Reflection-side filtering avoids converting unrelated attribute payloads
+      // (including Type arrays and open generic types) into language expressions.
+      def handle=method.GetMethodBase();
+      mutable bindings : list[int * string]=[];
+      mutable expanded : string=null;
+      when(handle!=null)
+        foreach(attribute in handle.GetCustomAttributesData())
+        {
+          def attributeName=(attribute.AttributeType.FullName ?? "").Replace('+','.');
+          if(attributeName=="Nemerle.Internal.EffectContractAttribute" && attribute.ConstructorArguments.Count==1)
+            match(attribute.ConstructorArguments[0].Value) { | found is string => text=found; | _ => (); }
+          else if(attributeName=="Nemerle.Internal.EffectExpandedContractAttribute" && attribute.ConstructorArguments.Count==1)
+            match(attribute.ConstructorArguments[0].Value) { | found is string => expanded=found; | _ => (); }
+          else when(attributeName=="Nemerle.Internal.EffectParameterAttribute" && attribute.ConstructorArguments.Count==2)
+            match((attribute.ConstructorArguments[0].Value,attribute.ConstructorArguments[1].Value))
+            {
+              | (index is int,symbol is string) => bindings ::= (index,symbol);
+              | _ => ();
+            }
+        }
+      foreignRows[method]=bindings.Rev();
+      when(expanded!=null) text=expanded;
+    }
+    else
+    {
+      def source=method :> MethodBuilder;
+      text=SourceContract(source);
+      when(text!=null)
+        try
+        {
+          def formula=EffectFormulaParser.Parse(text);
+          when(HasMask(formula))
+          {
+            text=universe.Normalize(ExpandFormula(formula,source.DeclaringType :> TypeBuilder,source.GlobalEnv)).Format();
+            expandedContracts[method]=text;
+          }
+        }
+        catch
+        {
+          | error is System.ArgumentException => Message.Error(method.Location,error.Message); text=null;
+          | error is System.FormatException => Message.Error(method.Location,error.Message); text=null;
+        }
+    }
+    contracts[method]=text;
+    text
+  }
+
+  FromFormula(formula : EffectFormula) : EffectSet
+  {
+    def result=EffectSet();
+    foreach(name in names)
+      unless(universe.Subset(EffectFormula.Intersection(formula,EffectFormula.Named(name)),EffectFormula.Pure())) _=result.Names.Add(name);
+    mutable known=EffectFormula.Pure() : EffectFormula;
+    foreach(name in names) known=EffectFormula.Union(known,EffectFormula.Named(name));
+    result.Other = !universe.Subset(formula,known);
+    result
+  }
+
+  ToFormula(effects : EffectSet) : EffectFormula
+  {
+    when(effects.Symbolic!=null) return effects.Symbolic;
+    mutable result=EffectFormula.Pure() : EffectFormula;
+    foreach(name in names)
+      when(effects.Names.Contains(name)) result=EffectFormula.Union(result,EffectFormula.Named(name));
+    if(effects.Other)
+    {
+      mutable excluded=EffectFormula.Pure() : EffectFormula;
+      foreach(name in names)
+        unless(effects.Names.Contains(name)) excluded=EffectFormula.Union(excluded,EffectFormula.Named(name));
+      EffectFormula.Complement(excluded)
+    }
+    else result
+  }
+
+  Value(formula : EffectFormula) : EffectSet
+  {
+    def normalized=universe.Normalize(formula);
+    def result=FromFormula(normalized);
+    when(HasParameters(normalized)) result.Symbolic=normalized;
+    result
+  }
+
+  ContainsParameter(formula : EffectFormula, symbol : string) : bool
+  {
+    match(formula)
+    {
+      | EffectFormula.Parameter(name) => name==symbol
+      | EffectFormula.Union(left,right) | EffectFormula.Intersection(left,right) => ContainsParameter(left,symbol) || ContainsParameter(right,symbol)
+      | EffectFormula.Complement(inner) => ContainsParameter(inner,symbol)
+      | _ => false
+    }
+  }
+
+  Specialize(value : EffectSet, bindings : list[int * string], arguments : list[EffectTerm]) : EffectSet
+  {
+    when(bindings.IsEmpty || value.Symbolic==null) return value.Copy();
+    def formula=ToFormula(value);
+    def substitutions : SCG.Dictionary[string,EffectFormula]=SCG.Dictionary(System.StringComparer.Ordinal);
+    def contributing : SCG.List[EffectSet]=SCG.List();
+    foreach((index,symbol) in bindings)
+      when(ContainsParameter(formula,symbol))
+      {
+        def argument=if(index>=0 && index<arguments.Length) Evaluate(arguments.Nth(index)) else Evaluate(EffectTerm.Unknown());
+        substitutions[symbol]=ToFormula(argument);
+        contributing.Add(argument);
+      }
+    def result=Value(EffectSubstitution.Replace(formula,substitutions));
+    foreach(origin in value.Origins) when(result.Names.Contains(origin.Key)) result.Origins[origin.Key]=origin.Value;
+    foreach(argument in contributing)
+      foreach(origin in argument.Origins)
+        when(result.Names.Contains(origin.Key) && !result.Origins.ContainsKey(origin.Key)) result.Origins[origin.Key]=origin.Value;
+    result
+  }
+
+  EvaluateCallable(function : EffectTerm, arguments : list[EffectTerm]) : EffectSet
+  {
+    match(function)
+    {
+      | EffectTerm.Invoke(method) => MethodEffect(method,arguments)
+      | EffectTerm.Returned(factory,boundArguments) => ReturnedEffect(factory,boundArguments,arguments)
+      | EffectTerm.Local(header) =>
+        mutable value;
+        if(localEffects.TryGetValue(header,out value)) Specialize(value,Rows(header),arguments) else Evaluate(EffectTerm.Unknown())
+      | EffectTerm.CachedLocal(key) =>
+        mutable bindings;
+        Specialize(cachedEffects[key],if(cachedRows.TryGetValue(key,out bindings)) bindings else [],arguments)
+      | EffectTerm.Join(children) =>
+        def result=EffectSet(); foreach(child in children) result.Include(EvaluateCallable(child,arguments)); result
+      | EffectTerm.FrozenCall(formula,bindings,includeArguments) =>
+        def result=Specialize(Value(EffectFormulaParser.Parse(formula,bindings.Map(pair=>pair[1]))),bindings,arguments);
+        when(includeArguments) foreach(argument in arguments) result.Include(Evaluate(argument));
+        result
+      | _ => Evaluate(function)
+    }
+  }
+
+  ReturnedEffect(factory : EffectTerm, boundArguments : list[EffectTerm], invocationArguments : list[EffectTerm]) : EffectSet
+  {
+    def evaluate(header : TFunHeader) : EffectSet
+    {
+      mutable resultTerm;
+      unless(callableResults.TryGetValue(header,out resultTerm))
+      {
+        mutable summary;
+        when(methods.TryGetValue(header,out summary) && summary.Safety!=null)
+        {
+          def index=summary.Safety.ResultParameter;
+          when(index>=0 && index<boundArguments.Length)
+            return EvaluateCallable(boundArguments.Nth(index),invocationArguments);
+        }
+        return Evaluate(EffectTerm.Unknown());
+      }
+      unless(resolvingResults.Add(header)) return Evaluate(EffectTerm.Unknown());
+      try
+      {
+        def bindings=Rows(header);
+        def returned(origin : EffectTerm) : EffectSet
+        {
+          match(origin)
+          {
+            | EffectTerm.Callback(symbol) =>
+              foreach((index,name) in bindings)
+                when(name==symbol && index>=0 && index<boundArguments.Length)
+                  return EvaluateCallable(boundArguments.Nth(index),invocationArguments);
+              Evaluate(origin)
+            | EffectTerm.Join(children) =>
+              def result=EffectSet(); foreach(child in children) result.Include(returned(child)); result
+            | _ => Specialize(EvaluateCallable(origin,invocationArguments),bindings,boundArguments)
+          }
+        }
+        returned(resultTerm)
+      }
+      finally { _=resolvingResults.Remove(header); }
+    }
+    match(factory)
+    {
+      | EffectTerm.Invoke(method) when !OpenDispatch(method) =>
+        def original=CanonicalMethod(method);
+        if(original is MethodBuilder) evaluate(original.Header)
+        else ForeignReturnedEffect(original,boundArguments,invocationArguments)
+      | EffectTerm.Local(header) => evaluate(header)
+      | EffectTerm.Join(children) =>
+        def result=EffectSet(); foreach(child in children) result.Include(ReturnedEffect(child,boundArguments,invocationArguments)); result
+      | _ => Evaluate(EffectTerm.Unknown())
+    }
+  }
+
+  CallableArguments(type : TypeVar) : list[TypeVar]
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.Fun as signature) => def (arguments,_)=signature.Decompose; arguments
+      | hint => def (_,_,arguments,_)=Nemerle.Compiler.typer.Typer.TryExtractFunType(hint); arguments
+    }
+  }
+
+  ResultRows(types : list[TypeVar], prefix : string) : list[int * string]
+  {
+    mutable result=[];
+    mutable index=0;
+    foreach(type in types ?? [])
+    {
+      when(IsCallable(type)) result ::= (index,prefix+index.ToString());
+      index++;
+    }
+    result.Rev()
+  }
+
+  ForeignReturnedEffect(method : IMethod, boundArguments : list[EffectTerm], invocationArguments : list[EffectTerm]) : EffectSet
+  {
+    def safety=ForeignGenericSafety(method);
+    when(safety.ResultParameter>=0 && safety.ResultParameter<boundArguments.Length)
+      return EvaluateCallable(boundArguments.Nth(safety.ResultParameter),invocationArguments);
+    def inputRows=ResultRows(method.GetParameters().Map(parameter=>parameter.Type),"e");
+    def resultRows=ResultRows(CallableArguments(method.ReturnType),"r");
+    mutable text : string=null;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectResultContractAttribute"]))
+    {
+      | Some(marker) =>
+        def handle=method.GetMethodBase();
+        when(handle!=null)
+          foreach(attribute in handle.GetCustomAttributesData())
+            when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+              match(attribute.ConstructorArguments[0].Value) { | value is string => text=value; | _ => (); }
+      | _ => ();
+    }
+    when(text==null) return Evaluate(EffectTerm.Unknown());
+    try
+    {
+      def formula=EffectFormulaParser.Parse(text,(inputRows+resultRows).Map(row=>row[1]));
+      Specialize(Specialize(Value(formula),inputRows,boundArguments),resultRows,invocationArguments)
+    }
+    catch
+    {
+      | _ is System.ArgumentException => Evaluate(EffectTerm.Unknown())
+      | _ is System.FormatException => Evaluate(EffectTerm.Unknown())
+    }
+  }
+
+  EmitReturnedContract(method : MethodBuilder) : void
+  {
+    unless(IsCallable(method.ReturnType)) return;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectResultContractAttribute"]))
+    {
+      | Some(marker) when !(marker is Nemerle.Compiler.type_builder.TypeBuilder) =>
+        unless(method.GetModifiers().FindAttributesWithArgs(marker,manager.CoreEnv).IsEmpty)
+        {
+          Message.Error(method.Location,"returned-callable effect metadata is generated by the compiler");
+          return;
+        }
+        def inputTypes=method.GetParameters().Map(parameter=>parameter.Type);
+        def resultTypes=CallableArguments(method.ReturnType);
+        when(resultTypes==null) return;
+        def inputRows=ResultRows(inputTypes,"e");
+        def resultRows=ResultRows(resultTypes,"r");
+        def arguments(types : list[TypeVar], prefix : string) : list[EffectTerm]
+        {
+          mutable result=[];
+          mutable index=0;
+          foreach(type in types)
+          {
+            result ::= if(IsCallable(type)) EffectTerm.Callback(prefix+index.ToString()) else EffectTerm.Empty();
+            index++;
+          }
+          result.Rev()
+        }
+        def effects=ReturnedEffect(EffectTerm.Invoke(method),arguments(inputTypes,"e"),arguments(resultTypes,"r"));
+        def formula=universe.Normalize(ToFormula(effects));
+        def allowed : SCG.HashSet[string]=SCG.HashSet((inputRows+resultRows).Map(row=>row[1]),System.StringComparer.Ordinal);
+        def bound(expression : EffectFormula) : bool
+        {
+          match(expression)
+          {
+            | EffectFormula.Parameter(name) => allowed.Contains(name)
+            | EffectFormula.Union(left,right) | EffectFormula.Intersection(left,right) => bound(left) && bound(right)
+            | EffectFormula.Complement(inner) => bound(inner)
+            | _ => true
+          }
+        }
+        def text=if(bound(formula)) formula.Format() else "Any";
+        manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),
+          manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,text));
+      // Older bootstrap runtimes remain usable; consumers treat absent result
+      // metadata conservatively instead of inventing a purity contract.
+      | _ => ();
+    }
+  }
+
+  ContractRows(method : IMethod) : list[int * string]
+  {
+    if(method is MethodBuilder) Rows(method.Header)
+    else { _=Contract(method); mutable bindings; if(foreignRows.TryGetValue(method,out bindings)) bindings else []; }
+  }
+
+  InheritedFormula(method : MethodBuilder, inherited : IMethod, annotation : string) : EffectFormula
+  {
+    def bindings=ContractRows(inherited);
+    def formula=EffectFormulaParser.Parse(annotation,bindings.Map(pair=>pair[1]));
+    def substitutions : SCG.Dictionary[string,EffectFormula]=SCG.Dictionary(System.StringComparer.Ordinal);
+    // Metadata row names belong to the declaring signature. Compare bodies in
+    // the implementation's scope, matching callable parameters by position.
+    foreach((index,symbol) in bindings)
+    {
+      mutable target : string=null;
+      foreach((ownIndex,ownSymbol) in Rows(method.Header))
+        when(ownIndex==index) target=ownSymbol;
+      when(target==null)
+        throw System.ArgumentException("an inherited latent effect parameter has no matching callable parameter");
+      substitutions[symbol]=EffectFormula.Parameter(target);
+    }
+    EffectSubstitution.Replace(formula,substitutions)
+  }
+
+  OpenDispatch(method : IMethod) : bool
+  { method.Attributes %&& NemerleModifiers.Virtual && !method.IsFinal }
+
+  MethodEffect(method : IMethod, arguments : list[EffectTerm]) : EffectSet
+  {
+    def annotation=Contract(method);
+    def virtualCall=OpenDispatch(method);
+    mutable source;
+    if(!virtualCall && methods.TryGetValue(method.Header,out source)) Specialize(source.Inferred,Rows(method.Header),arguments)
+    else if(annotation!=null)
+      try
+      {
+        def bindings=ContractRows(method);
+        Specialize(Value(EffectFormulaParser.Parse(annotation,bindings.Map(pair=>pair[1]))),bindings,arguments)
+      }
+      catch
+      {
+        | error is System.ArgumentException => Message.Error(method.Location,error.Message); Evaluate(EffectTerm.Unknown())
+        | error is System.FormatException => Message.Error(method.Location,error.Message); Evaluate(EffectTerm.Unknown())
+      }
+    else if(method.DeclaringType.FullName=="System.Math" || method.DeclaringType.FullName=="System.MathF"
+            || method.DeclaringType.FullName=="System.Object" && method.IsConstructor) EffectSet()
+    else if(virtualCall && method.DeclaringType is Nemerle.Compiler.type_builder.TypeBuilder) Evaluate(EffectTerm.Unknown())
+    else
+    {
+      // An opaque CLR call may invoke callable arguments. Their effects do not
+      // disappear at that boundary merely because the host API has no scheme.
+      def result=Evaluate(EffectTerm.Atom("IO"));
+      foreach(argument in arguments) result.Include(Evaluate(argument));
+      mutable index=0;
+      foreach(parameter in method.GetParameters())
+      {
+        when(index>=arguments.Length && IsCallable(parameter.Type)) result.Include(Evaluate(EffectTerm.Unknown()));
+        index++;
+      }
+      result
+    }
+  }
+
+  Evaluate(term : EffectTerm) : EffectSet
+  {
+    def result=match(term)
+    {
+      | EffectTerm.Empty | EffectTerm.Null => EffectSet()
+      | EffectTerm.Atom(name) => def result=EffectSet(); _=result.Names.Add(name); result
+      | EffectTerm.Unknown => def result=EffectSet(); result.Names.UnionWith(names); result.Other=true; result
+      | EffectTerm.Require => EffectSet()
+      | EffectTerm.GenericCreation => EffectSet()
+      | EffectTerm.Join(children) => def result=EffectSet(); foreach(child in children) result.Include(Evaluate(child)); result
+      | EffectTerm.Remove(body,name) =>
+        def result=Evaluate(body); _=result.Names.Remove(name); _=result.Origins.Remove(name);
+        when(result.Symbolic!=null) result.Symbolic=EffectFormula.Difference(result.Symbolic,EffectFormula.Named(name));
+        result
+      | EffectTerm.Local | EffectTerm.CachedLocal | EffectTerm.FrozenCall | EffectTerm.Returned => EvaluateCallable(term,[])
+      | EffectTerm.Constant(value) => value.Copy()
+      | EffectTerm.Callback(symbol) =>
+        def result=FromFormula(EffectFormula.Parameter(symbol)); result.Symbolic=EffectFormula.Parameter(symbol); result
+      | EffectTerm.Apply(function,arguments) => EvaluateCallable(function,arguments)
+      | EffectTerm.Invoke(method) => MethodEffect(method,[])
+    };
+    when(result.Symbolic!=null)
+    {
+      def normalized=universe.Normalize(result.Symbolic);
+      def bounds=FromFormula(normalized);
+      result.Names.Clear(); result.Names.UnionWith(bounds.Names); result.Other=bounds.Other;
+      result.Symbolic=if(HasParameters(normalized)) normalized else null;
+      def oldOrigins : SCG.List[string]=SCG.List(result.Origins.Keys);
+      foreach(name in oldOrigins) unless(result.Names.Contains(name)) _=result.Origins.Remove(name);
+    }
+    when(term.HasLocation)
+      foreach(name in result.Names)
+        unless(result.Origins.ContainsKey(name)) result.Origins[name]=term.At;
+    result
+  }
+
+  HasParameters(formula : EffectFormula) : bool
+  {
+    match(formula)
+    {
+      | EffectFormula.Parameter => true
+      | EffectFormula.Union(left,right) | EffectFormula.Intersection(left,right) => HasParameters(left) || HasParameters(right)
+      | EffectFormula.Complement(inner) => HasParameters(inner)
+      | _ => false
+    }
+  }
+
+  Same(left : EffectSet, right : EffectSet) : bool
+  { if(left.Symbolic==null && right.Symbolic==null) left.Same(right) else universe.Equivalent(ToFormula(left),ToFormula(right)) }
+
+  Render(effects : EffectSet) : string
+  {
+    if(effects.Symbolic!=null) effects.Symbolic.Format()
+    else if(effects.Other) "Any - {" + names.Filter(name => !effects.Names.Contains(name)).ToString(", ") + "}"
+    else "{" + names.Filter(name => effects.Names.Contains(name)).ToString(", ") + "}"
+  }
+
+  EmitContract(method : MethodBuilder, text : string, bindings : list[int * string] = null) : void
+  {
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectContractAttribute"]))
+    {
+      | Some(marker) =>
+        def attribute=manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,text);
+        manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),attribute);
+      | _ => Message.Error(method.Location,"the runtime is missing effect contract metadata");
+    }
+    foreach((index,symbol) in bindings ?? [])
+      match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectParameterAttribute"]))
+      {
+        | Some(marker) =>
+          def constructor=marker.SystemType.GetConstructor(array[typeof(int),typeof(string)]);
+          if(constructor==null) Message.Error(method.Location,"the runtime is missing latent effect parameter metadata support");
+          else
+          {
+            def values : array[object]=array[index : object,symbol : object];
+            def attribute=System.Reflection.Emit.CustomAttributeBuilder(constructor,values);
+            manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),attribute);
+          }
+        | _ => Message.Error(method.Location,"the runtime is missing latent effect parameter metadata");
+      }
+  }
+
+  EmitInferred(method : MethodBuilder, effects : EffectSet) : void
+  {
+    if(effects.Symbolic==null) EmitContract(method,Render(effects))
+    else
+    {
+      def substitutions : SCG.Dictionary[string,EffectFormula]=SCG.Dictionary(System.StringComparer.Ordinal);
+      mutable bindings=[];
+      foreach((index,symbol) in Rows(method.Header))
+      {
+        def name="e" + index.ToString();
+        substitutions[symbol]=EffectFormula.Parameter(name);
+        bindings ::= (index,name);
+      }
+      def formula=universe.Normalize(EffectSubstitution.Replace(effects.Symbolic,substitutions));
+      def allowed : SCG.HashSet[string]=SCG.HashSet(bindings.Map(pair=>pair[1]),System.StringComparer.Ordinal);
+      def bound(expression : EffectFormula) : bool
+      {
+        match(expression)
+        {
+          | EffectFormula.Parameter(name) => allowed.Contains(name)
+          | EffectFormula.Union(left,right) | EffectFormula.Intersection(left,right) => bound(left) && bound(right)
+          | EffectFormula.Complement(inner) => bound(inner)
+          | _ => true
+        }
+      }
+      // An unresolved escaping row is opaque, not a new free variable in the
+      // consumer's scope. Never publish implementation-local names as contracts.
+      if(bound(formula)) EmitContract(method,formula.Format(),bindings.Rev());
+      else EmitContract(method,"Any");
+    }
+  }
+
+  CacheKey(method : IMethod) : string
+  {
+    def key=Incremental.Key(method);
+    mutable member;
+    if(key!=null && cacheMembers.TryGetValue(key,out member) && System.Object.ReferenceEquals(member,method)) key else null
+  }
+
+  FreezeCall(method : IMethod) : EffectTerm
+  {
+    mutable bindings=[];
+    mutable arguments=[];
+    mutable index=0;
+    foreach(parameter in method.GetParameters())
+    {
+      if(parameter.Kind==ParmKind.Normal && IsCallable(parameter.Type))
+      {
+        def symbol="frozen" + index.ToString();
+        bindings ::= (index,symbol);
+        arguments ::= EffectTerm.Callback(symbol);
+      }
+      else arguments ::= EffectTerm.Empty();
+      index++;
+    }
+    def value=MethodEffect(method,arguments.Rev());
+    def formula=universe.Normalize(ToFormula(value));
+    // Free implementation-local rows cannot be reconstructed from a method
+    // signature. Refuse caching instead of publishing a narrower summary.
+    def allowed : SCG.HashSet[string]=SCG.HashSet(bindings.Map(pair=>pair[1]),System.StringComparer.Ordinal);
+    def bound(expression : EffectFormula) : bool
+    {
+      match(expression)
+      {
+        | EffectFormula.Parameter(name) => allowed.Contains(name)
+        | EffectFormula.Union(left,right) | EffectFormula.Intersection(left,right) => bound(left) && bound(right)
+        | EffectFormula.Complement(inner) => bound(inner)
+        | _ => true
+      }
+    }
+    unless(bound(formula)) throw System.FormatException("an unbound callable effect cannot be frozen in a cache graph");
+    mutable source;
+    def opaque=Contract(method)==null && !methods.TryGetValue(method.Header,out source)
+      && method.DeclaringType.FullName!="System.Math" && method.DeclaringType.FullName!="System.MathF"
+      && !(method.DeclaringType.FullName=="System.Object" && method.IsConstructor);
+    EffectTerm.FrozenCall(formula.Format(),bindings.Rev(),opaque)
+  }
+
+  SaveGraphs() : void
+  {
+    when(manager.Incremental!=null && cacheMembers!=null)
+      foreach(summary in methods.Values)
+      {
+        def key=CacheKey(summary.Method);
+        when(key!=null && !System.String.IsNullOrEmpty(summary.Method.Location.File))
+          try
+          {
+            def text=summary.Persisted ?? EffectGraph.Encode(summary.Body,locals,CacheKey,FreezeCall,Rows);
+            manager.Incremental.Record(summary.Method.Location.File).Effects[key]=text;
+          }
+          catch { | _ is System.FormatException => (); }
+      }
+  }
+
+  public static PrepareMasks(manager : ManagerClass) : void
+  {
+    mutable analysis;
+    when(instances.TryGetValue(manager,out analysis)) analysis.PrepareMasks();
+  }
+
+  PrepareMasks() : void
+  {
+    when(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectMaskAttribute"]).IsSome)
+      manager.Hierarchy.Iter(type =>
+      {
+        def text=MaskText(type);
+        when(text!=null)
+          try
+          {
+            def formula=ExpandMask(type,text).Format();
+            type.DoBeforeFinalization(fun () {
+              match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectMaskExpansionAttribute"]))
+              {
+                | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(type.GetTypeBuilder(),
+                    manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,formula));
+                | _ => Message.Error(type.Location,"the runtime is missing effect mask metadata");
+              }
+            });
+          }
+          catch { | error is System.ArgumentException => Message.Error(type.Location,error.Message);
+                  | error is System.FormatException => Message.Error(type.Location,error.Message); }
+      });
+  }
+
+  public static Finish(manager : ManagerClass) : void
+  {
+    mutable analysis;
+    when(instances.TryGetValue(manager,out analysis)) analysis.Finish();
+  }
+
+  Finish() : void
+  {
+    SolveGenericSafety();
+    // Ordinary code remains valid without annotations. Summaries are solved
+    // together so forward calls and mutually recursive methods see the same
+    // least fixed point, independent of parallel typing order.
+    mutable changed=true;
+    while(changed)
+    {
+      changed=false;
+      foreach(entry in locals)
+      {
+        def next=Evaluate(entry.Value);
+        unless(Same(next,localEffects[entry.Key])) { localEffects[entry.Key]=next; changed=true; }
+      }
+      foreach(entry in cachedLocals)
+      {
+        def next=Evaluate(entry.Value);
+        unless(Same(next,cachedEffects[entry.Key])) { cachedEffects[entry.Key]=next; changed=true; }
+      }
+      foreach(summary in methods.Values)
+      {
+        def next=Evaluate(summary.Body);
+        unless(Same(next,summary.Inferred)) { summary.Inferred=next; changed=true; }
+      }
+    }
+    foreach(summary in methods.Values)
+    {
+      CheckGenericCalls(summary);
+      CheckTypeTerms(summary.Body);
+      foreach(local in summary.LocalRoots)
+        when(locals.ContainsKey(local)) CheckTypeTerms(locals[local]);
+      EmitReturnedContract(summary.Method);
+      EmitGenericSafety(summary);
+      def annotation=Contract(summary.Method);
+      when(annotation!=null)
+        try
+        {
+          def expected=EffectFormulaParser.Parse(annotation);
+          def actual=ToFormula(summary.Inferred);
+          unless(universe.Equivalent(actual,expected))
+          {
+            Message.Error(summary.Method.Location,"the declared effect formula " + (SourceContract(summary.Method) ?? annotation) + " does not match inferred "
+              + Render(summary.Inferred) + " for `" + summary.Method.Name + "'");
+            foreach(origin in summary.Inferred.Origins)
+              unless(universe.Subset(EffectFormula.Named(origin.Key),expected))
+                Message.Hint(origin.Value,"this operation contributes the " + origin.Key + " effect");
+          }
+        }
+        catch { | error is System.ArgumentException => Message.Error(summary.Method.Location,error.Message);
+                | error is System.FormatException => Message.Error(summary.Method.Location,error.Message); }
+      foreach(implemented in InheritedContracts(summary.Method))
+      {
+        CheckInheritedTypes(summary,implemented);
+        def inherited=Contract(implemented);
+        when(inherited!=null)
+          try
+          {
+            unless(universe.Subset(ToFormula(summary.Inferred),InheritedFormula(summary.Method,implemented,inherited)))
+            {
+              Message.Error(summary.Method.Location,"the implementation adds effects forbidden by `" + implemented.Name + "': " + Render(summary.Inferred));
+              Message.Hint(implemented.Location,"the inherited effect contract is " + inherited);
+            }
+          }
+          catch { | error is System.ArgumentException => Message.Error(summary.Method.Location,error.Message);
+                  | error is System.FormatException => Message.Error(summary.Method.Location,error.Message); }
+      }
+      when(annotation==null)
+      {
+        // An unannotated overridable method makes no promise about future
+        // implementations. Its current body cannot justify a pure dispatch ABI.
+        def effects=if(summary.Method.Attributes %&& NemerleModifiers.Virtual && !summary.Method.IsFinal)
+          Evaluate(EffectTerm.Unknown()) else summary.Inferred;
+        EmitInferred(summary.Method,effects);
+      }
+    }
+    EmitGenericTypes();
+    EmitQualifiedMembers();
+    // Bodyless declarations still cross assembly boundaries. Without metadata
+    // an unannotated source interface would be mistaken for an ordinary CLR IO
+    // call, losing effects that an implementation may legitimately introduce.
+    manager.Hierarchy.Iter(type =>
+      foreach(method is MethodBuilder in type.GetDirectMembers())
+        when(method.HasAbstractBody && !method.SkipEmiting && Contract(method)==null)
+          EmitContract(method,"Any"));
+    foreach(entry in expandedContracts)
+      match(manager.CoreEnv.LookupType(["Nemerle","Internal","EffectExpandedContractAttribute"]))
+      {
+        | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(entry.Key.GetMethodBase(),
+            manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,entry.Value));
+        | _ => Message.Error(entry.Key.Location,"the runtime is missing expanded effect contract metadata");
+      };
+    SaveGraphs();
+  }
+}

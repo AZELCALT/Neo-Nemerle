@@ -1,0 +1,95 @@
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.ownership;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+internal sealed class OwnershipFields
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,OwnershipFields]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  manager : ManagerClass;
+  fields : SCG.Dictionary[IField,OwnershipBinding]=SCG.Dictionary();
+  markedTypes : SCG.HashSet[TypeInfo]=SCG.HashSet();
+  private this(manager : ManagerClass) {this.manager=manager;}
+  public static For(manager : ManagerClass) : OwnershipFields
+  {instances.GetValue(manager,value=>OwnershipFields(value))}
+
+  public Get(field : IField) : OwnershipBinding
+  {
+    lock(fields)
+    {
+      mutable cached;
+      when(fields.TryGetValue(field,out cached)) return cached;
+    }
+    mutable result : OwnershipBinding=null;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipFieldAttribute"]))
+    {
+      | Some(marker) when field.DeclaringType is TypeBuilder =>
+        def owner=field.DeclaringType :> TypeBuilder;
+        def annotations=field.GetModifiers().FindAttributesWithArgs(marker,owner.GlobalEnv);
+        when(annotations.Length>1) Message.Error(field.Location,"a field has exactly one ownership policy");
+        foreach((attribute,arguments) in annotations)
+          match(arguments)
+          {
+            | [<[ typeof($rule) ]>] =>
+              def type=owner.BindFixedType(rule);
+              def mode=Ownership.RuleMode(type);
+              unless(["owned","shared","exclusive","immutable"].Contains(mode))
+                Message.Error(attribute.Location,"a field policy must name a standalone ownership rule");
+              when(mode=="immutable" && !Ownership.ImmutableType(field.GetMemType()))
+                Message.Error(attribute.Location,"an immutable field requires provably immutable storage");
+              result=OwnershipBinding(mode,type.TypeInfo.FullName,true,attribute.Location);
+            | _ => Message.Error(attribute.Location,"an ownership field requires typeof(policy)");
+          }
+      | Some(_) =>
+        def handle=field.GetFieldInfo();
+        when(handle!=null)
+          foreach(attribute in handle.GetCustomAttributesData())
+            when(attribute.AttributeType.FullName=="Nemerle.Internal.OwnershipFieldAttribute"
+              && attribute.ConstructorArguments.Count==1)
+              match(attribute.ConstructorArguments[0].Value)
+              {
+                | rule is System.Type =>
+                  mutable mode : string=null;
+                  foreach(annotation in rule.GetCustomAttributesData())
+                    when(annotation.AttributeType.FullName=="Nemerle.Internal.OwnershipRuleAttribute"
+                      && annotation.ConstructorArguments.Count==1)
+                      match(annotation.ConstructorArguments[0].Value)
+                      { | value is string => mode=value | _ => (); }
+                  result=OwnershipBinding(mode,rule.FullName,true,Location.Default);
+                | _ => ();
+              }
+      | _ => ();
+    }
+    lock(fields) fields[field]=result;
+    when(result!=null && field.DeclaringType is TypeBuilder)
+      manager.OnCommit(()=>MarkType(field.DeclaringType :> TypeBuilder));
+    result
+  }
+
+  MarkType(type : TypeBuilder) : void
+  {
+    unless(markedTypes.Add(type)) return;
+    type.DoBeforeFinalization(()=>
+      match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+      {
+        | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(type.GetTypeBuilder(),
+            manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,"NemerleOwnership"));
+        | _ => Message.Error(type.Location,"policy-bearing fields require a CLR target with feature-required metadata");
+      });
+  }
+
+  public Has(type : TypeInfo) : bool
+  {
+    when(type==null) return false;
+    type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+      | System.Reflection.BindingFlags.NonPublic).Exists(field=>Get(field)!=null)
+  }
+}

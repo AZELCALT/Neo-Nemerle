@@ -374,7 +374,7 @@ using Nemerle.Compiler.Utility;
         meth_inf = FrameworkGetMethod (system_from_type, meth_inf);
       //Message.Debug ($"gmi mi2: $meth_inf");
 
-      def m_typarms = meth.GetHeader().TypeParameters;
+      mutable m_typarms = meth.GetHeader().TypeParameters;
       unless (m_typarms.IsEmpty)
       {
         def pars = typars.MapToArray(x => x.GetNonVoidSystemType());
@@ -734,11 +734,37 @@ using Nemerle.Compiler.Utility;
             
         | CtorOf(ty, method) =>
           def sysType = ty.GetSystemType();
-          def ctorInfo = GetConstructorInfo (sysType, method);
-          _ilg.Emit (OpCodes.Ldtoken, ctorInfo);
+          // Persisted ILGenerator rejects ldtoken(ConstructorInfo), and local
+          // metadata tokens are not assigned until Save. Resolve the exact
+          // constructor on the reified type using its substituted signature.
           _ilg.Emit (OpCodes.Ldtoken, sysType);
-          _ilg.Emit (OpCodes.Call, SystemTypeCache.MethodBase_GetMethodFromHandle2);
-          _ilg.Emit (OpCodes.Castclass, typeof(ConstructorInfo));
+          _ilg.Emit (OpCodes.Call, SystemTypeCache.Type_GetTypeFromHandle);
+          if(method.Name==".cctor")
+            _ilg.Emit(OpCodes.Callvirt,(typeof(Type).GetProperty("TypeInitializer") :> PropertyInfo).GetGetMethod())
+          else
+          {
+            _ilg.Emit(OpCodes.Ldc_I4, (BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance) :> int);
+            _ilg.Emit(OpCodes.Ldnull);
+            def parameters=method.GetParameters();
+            _ilg.Emit(OpCodes.Ldc_I4,parameters.Length);
+            _ilg.Emit(OpCodes.Newarr,SystemTypeCache.Type);
+            def substitution=ty.Fix().ConstructSubstForTypeInfo(method.DeclaringType);
+            mutable index=0;
+            foreach(parameter in parameters)
+            {
+              def parameterType=substitution.Apply(parameter.ty.Fix()).GetSystemType();
+              def element=if(parameterType.IsByRef) parameterType.GetElementType() else parameterType;
+              _ilg.Emit(OpCodes.Dup); _ilg.Emit(OpCodes.Ldc_I4,index);
+              _ilg.Emit(OpCodes.Ldtoken,element);
+              _ilg.Emit(OpCodes.Call,SystemTypeCache.Type_GetTypeFromHandle);
+              when(parameterType.IsByRef)
+                _ilg.Emit(OpCodes.Callvirt,typeof(Type).GetMethod("MakeByRefType",Type.EmptyTypes));
+              _ilg.Emit(OpCodes.Stelem_Ref); index++;
+            }
+            _ilg.Emit(OpCodes.Ldnull);
+            _ilg.Emit(OpCodes.Callvirt,typeof(Type).GetMethod("GetConstructor",
+              array[typeof(BindingFlags),typeof(Binder),typeof(array[Type]),typeof(array[ParameterModifier])]));
+          }
           
         | MethodOf(from_type, method, typars) =>
           def methodInfo = GetMethodInfo(from_type, method, typars);
@@ -838,6 +864,19 @@ using Nemerle.Compiler.Utility;
 
         // when expr throws we shouldn't emit anything
         | TypeConversion (expr, _, _, _) when expr.Throws => emit (expr)
+        | TypeConversion(expr,target,ConversionKind.HigherKindPack,_) =>
+          emit(expr);
+          when(expr.GetSystemType().IsValueType || expr.GetSystemType().IsGenericParameter)
+            _ilg.Emit(OpCodes.Box,expr.GetSystemType());
+          def carrier=target.Fix() :> FixedType.Class;
+          def constructor=carrier.tycon.LookupMember(".ctor").Find(member=>member is IMethod).Value :> IMethod;
+          _ilg.Emit(OpCodes.Newobj,GetConstructorInfo(target.GetSystemType(),constructor));
+        | TypeConversion(expr,target,ConversionKind.HigherKindUnpack,_) =>
+          emit(expr);
+          def carrier=expr.Type.Fix() :> FixedType.Class;
+          def unpack=carrier.tycon.LookupMember("Unpack").Find(member=>member is IMethod).Value :> IMethod;
+          _ilg.Emit(OpCodes.Callvirt,GetMethodInfo(carrier,unpack));
+          _ilg.Emit(OpCodes.Unbox_Any,target.GetSystemType());
         // (a cast that is the null check of a value C# declares `?')
         | TypeConversion (expr, cast_to_type, ConversionKind.NotNull, _) =>
           emit (expr);
@@ -1040,9 +1079,9 @@ using Nemerle.Compiler.Utility;
 
      
         /* assignment to ref/out parameter */
-        | Assign (LocalRef (local_var), val) when local_var.IsByRefParm =>
+        | Assign (LocalRef (local_var), val) when local_var.IsByRefParm || local_var.IsManagedPtr =>
           def vars = emit_exprs_prepare ([val]);
-          emit_ldarg (local_var.ParmIndex);
+          emit_ce_ref(local_var,get_address_for_value_types = true);
           emit_exprs_push (vars, [val]);
 
           def ty = val.GetSystemType ();
@@ -1208,7 +1247,7 @@ using Nemerle.Compiler.Utility;
           def from =
             if (base_ctor.DeclaringType.Equals (_parent_type_builder))
               _type_of_this
-            else _type_of_this.BaseType;
+            else _parent_type_builder.GetMemType().GetInstantiatedSuperType(base_ctor.DeclaringType).GetSystemType();
 
           def ctr_inf = GetConstructorInfo (from, base_ctor);
           _ilg.Emit (OpCodes.Call, ctr_inf);
@@ -1768,7 +1807,7 @@ using Nemerle.Compiler.Utility;
       def local_variables = array (needed_local_variables);
 
       foreach (i in [0 .. needed_local_variables - 1]) {
-        def expr = exprs_array[i];
+        mutable expr = exprs_array[i];
         def var_type =
           if (expr.NeedAddress)
             make_ref_type (expr.GetSystemType ())
@@ -1818,7 +1857,7 @@ using Nemerle.Compiler.Utility;
           _ilg.MarkSequencePoint (doc, line, col, eline, ecol);
         }
 
-        def l = di.Location;
+        mutable l = di.Location;
         def expr_doc = DefineDebugDocument(di.Location.FileIndex); // TExpr source file (possible from #line pragma)
         
         match (di.pexpr)
@@ -1895,7 +1934,15 @@ using Nemerle.Compiler.Utility;
         if (get_address_for_value_types && !decl.IsManagedPtr)
           _ilg.Emit (OpCodes.Ldloca, decl.LocalSlot)
         else
-          _ilg.Emit (OpCodes.Ldloc, decl.LocalSlot)
+        {
+          _ilg.Emit (OpCodes.Ldloc, decl.LocalSlot);
+          when (!get_address_for_value_types && decl.IsManagedPtr)
+          {
+            def ty=decl.Type.GetSystemType();
+            if(ty.IsValueType || ty.IsGenericParameter) emit_ldind_for_value_type(ty)
+            else _ilg.Emit(OpCodes.Ldind_Ref);
+          }
+        }
       }
     }
 
@@ -2229,8 +2276,10 @@ using Nemerle.Compiler.Utility;
       }
 
       // its value, read at the reference it returns, unless the address is what is wanted (a store through it)
-      when (byRef && !(expr : object == _address_of : object))
-        _ilg.Emit (OpCodes.Ldobj, method.ReturnType.GetElementType ());
+      when (byRef && !expr.NeedAddress && !(expr : object == _address_of : object))
+        // Reflection.Emit wrappers for a constructed type can expose the
+        // definition's open !0 here. The typed call has the substituted result.
+        _ilg.Emit (OpCodes.Ldobj, expr.GetSystemType());
 
       when (imethod != null)
         emit_tuple_function_conversion (expr.FixedType(), from, imethod);
@@ -2391,7 +2440,7 @@ using Nemerle.Compiler.Utility;
     
     private emit_ptr_indexing(needAddress : bool, ptr : TExpr, index : TExpr) : void
     {
-      def type = ptr.Type;
+      mutable type = ptr.Type;
       
       assert(type.IsPointer);
       emit(ptr);
@@ -2648,7 +2697,7 @@ using Nemerle.Compiler.Utility;
       {
         Emited(opcode);
         try { _ilg.Emit(opcode, con) }
-        catch { | e is ArgumentException => throw InvalidOperationException($"Cannot emit constructor $con on $((con.DeclaringType :> Type).AssemblyQualifiedName)", e); }
+        catch { | e is ArgumentException => throw InvalidOperationException($"Cannot emit constructor $con ($opcode): $(e.Message)", e); }
       }
       public Emit (opcode : OpCode, arg       : double )         : void { Emited(opcode); _ilg.Emit(opcode, arg)       }
       public Emit (opcode : OpCode, field     : FieldInfo )      : void { Emited(opcode); _ilg.Emit(opcode, field)     }

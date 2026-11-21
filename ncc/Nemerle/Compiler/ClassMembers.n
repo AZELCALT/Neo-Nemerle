@@ -657,7 +657,7 @@ public class FieldBuilder : MemberBuilder, IField
       }
       finally { scriptInferring = false; }
     }
-    def script = DeclaringType.Manager.Options.Script;
+    mutable script = DeclaringType.Manager.Options.Script;
     when (script != null && DeclaringType.FullName == script.TypeName && script.InferredInitializers.ContainsKey(Name) && !script.TypedInitializers.ContainsKey(Name))
     {
       // The other eager def path (script fields) must also respect NotYet.
@@ -669,7 +669,7 @@ public class FieldBuilder : MemberBuilder, IField
       {
         // (an `await' in it waits by blocking here: this typing gives the value's type, and a script that waits types
         // it again in its async code, see MainParser.ParseScript)
-        def value = script.InferredInitializers[Name];
+        mutable initialValue = script.InferredInitializers[Name];
         // (the local functions above it that it calls, and those they call)
         def names(e : PExpr) : SCG.HashSet[string]
         {
@@ -687,7 +687,7 @@ public class FieldBuilder : MemberBuilder, IField
           | _ => []
         }
         def available = if (script.InferenceFunctions.ContainsKey(Name)) script.InferenceFunctions[Name] else [];
-        def used = names(value);
+        def used = names(initialValue);
         mutable needed = [];
         mutable grew = true;
         while (grew)
@@ -701,8 +701,8 @@ public class FieldBuilder : MemberBuilder, IField
         }
         def value = match (available.Filter(needed.Contains))
           {
-            | [] => value
-            | functions => PExpr.Sequence(value.Location, functions + [value])
+            | [] => initialValue
+            | functions => PExpr.Sequence(initialValue.Location, functions + [initialValue])
           };
         Manager.UserData["Nemerle.AsyncMacros.blocking"] = true;
         // A waiting script types this value again at its execution site, which reports its errors. Isolate only
@@ -1304,8 +1304,25 @@ public class MethodBuilder : MemberBuilder, IMethod
 
   public ImplementedMethods : list[FixedType.Class * IMethod] { get; internal set; }
 
+  // Class overrides and interface implementations are stored separately.
+  // Semantic contracts must check both sets, not just CLR interface mappings.
+  internal InheritedContractMethods : list[IMethod]
+  {
+    get
+    {
+      def interfaces=ImplementedMethods.Map(implementation=>implementation[1]);
+      if(overridden_method==null) interfaces else overridden_method::interfaces
+    }
+  }
+
   /// What typing the body learned about its values' flow, kept across its typing attempts (see typer_flow).
   public mutable FlowFacts : Nemerle.Compiler.typer_flow.FlowFacts = Nemerle.Compiler.typer_flow.FlowFacts();
+  internal mutable HasOwnershipBindings : bool;
+  internal mutable HasAsyncBody : bool;
+  internal mutable SourceEffectsPending : bool;
+  // Getter source remains available when an immutable companion is generated after emission.
+  internal mutable SnapshotGetterBody : PT.PExpr;
+  internal mutable SnapshotGetterProjection : int;
 
   public SkipEmiting : bool { get; set; }
 
@@ -1426,7 +1443,7 @@ public class MethodBuilder : MemberBuilder, IMethod
   /// the compiling thread may do (a ParallelConflict, or any failure), the method is left as it was, for typing in order.
   internal PreType () : void
   {
-    def header = fun_header;
+    mutable header = fun_header;
     def (body, yieldType, closureVars, allLocals, firstClassChild, cannotInline, usage) =
       (header.body, header.yield_type, header.closure_vars, header.all_locals, header.has_1st_class_child, header.cannot_inline, header.usage);
     def state = ManagerClass.TypingState(Manager);
@@ -1484,7 +1501,7 @@ public class MethodBuilder : MemberBuilder, IMethod
     // (typed on a worker: committed now, unless it reached what only this thread may do, then typed as usual)
     when (pretyped != null)
     {
-      def state = pretyped;
+      mutable state = pretyped;
       pretyped = null;
       when (state.Conflict == null) { Commit(state); return }
     }
@@ -1640,7 +1657,7 @@ public class MethodBuilder : MemberBuilder, IMethod
     def typarms =
       if (declaring_type.forced_typarms != null)
       {
-        def tmp = declaring_type.forced_typarms;
+        mutable tmp = declaring_type.forced_typarms;
         declaring_type.forced_typarms = null;
         isForcedTyparms = true;
         tmp
@@ -1788,6 +1805,10 @@ public class MethodBuilder : MemberBuilder, IMethod
       loc          = functionAst.header.Location);
 
     fun_header.body = fun_body;
+    when(is_property && this.name.StartsWith("get_"))
+      match(fun_body) { | FunBody.Parsed(body) => SnapshotGetterBody=body; | _ => (); }
+    HasAsyncBody=match(Manager.UserData["Nemerle.AsyncMacros.async-headers"])
+    { | headers is SCG.HashSet[PT.PFunHeader] => lock(Manager.UserData.SyncRoot) headers.Contains(functionAst.header) | _ => false };
 
     ty = FixedType.ConstructFunctionType (fun_header);
 
@@ -2104,7 +2125,7 @@ public class MethodBuilder : MemberBuilder, IMethod
 
     internal CompileAfterTyping () : void
     {
-      when (SkipEmiting || IsTypedOnly || Manager.IsCompletionInProgress)
+      when (SkipEmiting || IsTypedOnly || SourceEffectsPending || Manager.IsCompletionInProgress)
         return;
 
       def setup_method (emitter) {
@@ -2621,14 +2642,14 @@ public class MethodBuilder : MemberBuilder, IMethod
       assert(declaring_type.IsDerivedFrom(ifaceType));
       // Message.Debug($"make impl wrap $this IMPL $impl_meth");
       def hd = impl_meth.GetHeader();
-      def parms = hd.Parameters;
+      mutable parms = hd.Parameters;
       mutable new_typarms = [];
 
       Nemerle.Compiler.UtilMacros.cassert(Name.IndexOf('.') == -1, $"impl loop, $this IMPL $impl_meth, $(this.GetMemType()) != $(declaring_type.GetMemType().TypeOfMember(impl_meth))");
 
       def subst = impl_meth.DeclaringType.MakeSubst(ifaceType.args);
       //def subst = declaring_type.SubtypingSubst(impl_meth.DeclaringType);
-      def orig_typarms = hd.TypeParameters;
+      mutable orig_typarms = hd.TypeParameters;
       //this.GetHeader().typarms;
       unless (orig_typarms.IsEmpty)
       {
@@ -2704,7 +2725,7 @@ public class MethodBuilder : MemberBuilder, IMethod
     // ---- merged from generation/Typer3.n ----
     internal PrepareForEmission (fn : TFunHeader, subst : Subst) : void
     {
-      def new_header = fun_header;
+      mutable new_header = fun_header;
       fun_header = fn;
 
       def clo_count = Typer3.ClosureParmCount (fn);

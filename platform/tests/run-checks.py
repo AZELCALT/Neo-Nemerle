@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 here = pathlib.Path(__file__).resolve().parent
-sources = [here.parent / 'ClrCompilerSection.cs', here.parent / 'ClrResXReader.cs', here.parent / 'ClrAssemblyLoader.cs', here.parent / 'ClrAssemblySession.cs', here.parent / 'ClrSigning.cs', here.parent / 'ClrTargetReferences.cs', here.parent / 'ClrEmission.cs', here.parent / 'ClrMetadata.cs', here.parent / 'ClrAttributes.cs', here / 'EmissionChecks.cs']
+sources = sorted(here.parent.glob('*.cs'))
 
 def run(*args):
     print("Running:", args[0], flush=True)
@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='nemerle-emission-') as folder:
     references = sorted(ref_versions, key=lambda p: tuple(int(x) for x in p.name.split('.')[:3]))[-1]
     tfm = 'net' + references.name.split('.')[0] + '.0'
     for driver in ('EmissionChecks', 'AttributeChecks', 'AssemblySessionChecks'):
-        test_sources = sources[:-1] + [here.parent / 'MonoPersistence.cs', here.parent / 'ClrConstructorFactories.cs', here / (driver + '.cs')]
+        test_sources = sources + [here / (driver + '.cs')]
         mono = output / (driver + '.exe')
         run('mcs', '-r:' + str(cecil), '-out:' + str(mono), *test_sources)
         run('mono', mono, output, here.parent.parent / 'misc/keys/Nemerle.Compiler.snk')
