@@ -2,6 +2,19 @@
 
 This is an engineering progress record, not a statement that the complete language extension is available.
 
+Follow-up validation: candidate 08's composition, source-effect DLL/C# and
+cached-factory snapshot suites pass (`out/facilities-integration-08/`). Handler
+lowering now drains generated-type compilation and pending method plans before
+CLR finalization, rather than special-casing lambda constructors. Snapshot and
+higher-kind helper combinations pass in both source and scripts. The requesting
+snapshot file is conservatively retyped until demands are persisted in the
+incremental cache. Candidate 07's qualified-library suite, including C# and
+incremental checks, verifies the callable-row import correction. General
+ownership contracts, all 96 resource checks, full snapshots and synchronization
+passed earlier paired candidates; candidate 08's wider matrix remains running.
+Final self-bootstrap, editor/book example acceptance and the remaining source
+handler/kind/field boundaries listed in the book are not claimed complete.
+
 Current checkpoint: the book's
 [`14-language-facilities.md`](book/src/14-language-facilities.md) distinguishes
 intended semantics, completed validation and outstanding work. Candidate 02's
