@@ -91,7 +91,7 @@ Each row describes completed checks, not blanket approval of the entire feature.
 | Ownership | General ownership and full contract suites; all 96 resource checks, including partial tuple/field moves, field initialization/replacement, affine delegates, owned closure/tuple returns, exceptions, async and iterators; DLL and C# wrapper boundaries. |
 | Copy and reference | Full snapshot, immutable-policy and local/nonlocal logical-cell suites, including inherited/generic layouts, projected getters in scripts, cycles, sharing and C# read-only boundaries. |
 | Synchronization | Full source/script suite, repeated parallel compilation, CLR ref-return evaluation order, coordination across DLLs, and C# runtime-only deployment. |
-| Callable effects | Complete checker suite under the former development switch; default-mode source checks and qualified-library rechecks, including C# and incremental contracts. The wider default-mode matrix is running. |
+| Callable effects | Complete default-mode callable qualification, effects, formula and incremental suites on candidate 08, including library/C# contracts. Final-image rechecks remain pending. |
 | Source handlers | Source/script checks for deep and multishot handling, arguments, nested handlers, abort, catch/finally, loops and pattern matching; deep calls through two DLLs with producer sources removed; C# wrapper execution with runtime-only deployment and rejection of direct unresolved calls. |
 | Combined facilities | Source/script execution of snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helper methods are lowered before CLR finalization. |
 | Higher-kind access | Constructor/partial applications, arrays, reads/writes, properties, method calls, forwarding and polymorphic use in source/scripts; separate DLLs, late-provider discovery and C# wrappers. |
@@ -100,31 +100,17 @@ Each row describes completed checks, not blanket approval of the entire feature.
 
 ## What remains unfinished
 
-- **Latest source checkpoint:** field-policy validation now also runs for unused
-  fields. Kind-boundary work adds native generic-parameter checks, prefers exact
-  generic arity during lookup, and carries inferred kind constraints between
-  compilation stages. New `field-boundaries` and `kind-boundaries` suites cover
-  these changes, but this batch has not passed acceptance. The generic-kind
-  helper's missing type qualification is fixed. Rebuild r4 completed the compiler,
-  macros, CLI and portable runtime, then failed in scripting because imported
-  kinds were inspected before the core environment existed. An initialization
-  guard is staged. Follow-up builds found and corrected a catch-pattern syntax
-  error and a nullable reflection access in the new metadata reader. Rebuild r7
-  includes those fixes and the snapshot-discovery change below; acceptance is
-  still pending. Previously passing toolchains do not validate these latest
-  source changes.
-- **Generic owned results:** an owned aggregate cannot capture an ordinary,
-  unconstrained generic argument: it could alias a borrowed mutable object.
-  The dispatch examples now transfer `decl item[Owner]:T` instead. The complete
-  source/script/DLL/C# dispatch suite passes with this contract, including a
-  negative test for the unqualified argument
-  (`out/facilities-dispatch-transfer-full.log`). This validates the ownership
-  behavior in candidate 08, rather than the newer kind/field source batch.
-  A resource-valued variant also exposed missing owned-array element cleanup.
-  Compiler cleanup selection and runtime traversal are now staged to fix that
-  gap. The runtime source passes explicit cycle/alias checks and cleanup of
-  20,000 elements after a child throws; the packaged compiler/script path still
-  needs its rebuild and execution check.
+- **Exact kind contracts:** candidate 09 rejects constructors passed to ordinary
+  CLR generic value parameters, preserves exact native arity lookup, and runs
+  explicit constructor applications in source/scripts. It emits kind signatures
+  across DLLs, but its application normalization loses a marker and leaves the
+  application's result kind unconstrained. An unused binary constructor can
+  consequently occupy a unary slot. Marker preservation and a source/DLL
+  rejection test are staged; their rebuilt validation is pending.
+- **Field borrow lifetimes:** candidate 09 passes unused-policy validation,
+  owned-field transfer/cleanup through DLLs, and C# masks. Shared/exclusive field
+  borrow lifetimes and alias/access enforcement still need completion. Owned
+  fields passing these checks does not establish all field-policy semantics.
 - **Source handler boundaries:** escaping resumptions and resumable local
   functions need effect-qualified escape contracts. Resumable construction and
   ref/out signatures need an explicit storage/construction boundary. Virtual,
@@ -133,21 +119,22 @@ Each row describes completed checks, not blanket approval of the entire feature.
 - **Snapshot cache coverage:** the getter proof fix passes the full snapshot
   suite. The cached-factory regression now passes by retyping the requesting
   file while unrelated files may reuse IL. Persisting/replaying snapshot demands
-  would recover that reuse; broaden imported-base and subtype-demand coverage.
-  A new separate-library probe confirms the missing local-subtype companion
-  when only the imported library performs the copy. Discovery from the imported
-  base's authenticated companion is staged, with rebuilt execution still pending.
-- **Kind and field boundaries:** broaden checks of imported/inferred kinds,
-  recursive access requirements, and policy-bearing fields across library and
-  CLR boundaries. Passing the ordinary access examples is not a proof of all
-  constructor-kind combinations or access policies.
-  Exact kind-signature metadata and separate-library arity checks are now staged
-  for the next build; they are not yet validated. The existing CLR feature
-  marker alone does not describe the exact inferred constructor kind.
-- **Final acceptance:** finish the complete default-mode effect suite and combined
+  would recover that reuse. Candidate 09 also passes discovery of a caller's
+  local derived companion when only the imported library performs the copy,
+  with producer sources removed. Broader subtype combinations still need coverage.
+- **Final acceptance:** finish the complete default-mode effect qualifications and combined
   regressions against the final image, then self-bootstrap, validate editor/LSP
   packaging and compile the book examples. No final self-bootstrap or complete
   editor acceptance is claimed for this checkpoint.
+
+Candidate 09 is a complete development build of runtime, compiler, macros, CLI
+and scripting. Its generic owned-resource return passes in source and scripts:
+`decl item[Owner]:T` transfers into the returned owned array and its elements
+are disposed on scope exit. An ordinary unconstrained `item:T` is rejected
+because it could alias borrowed mutable data. Runtime checks also cover cycles,
+distinct resources that compare equal, and cleanup of 20,000 elements after a
+child throws. The full dispatch suite passed on candidate 08 before this
+resource-valued case was added; final-image regression acceptance remains open.
 
 Follow-up commits will update this chapter as these items are completed. The
 engineering record in `doc/LANGUAGE-FACILITIES.md` retains intermediate results

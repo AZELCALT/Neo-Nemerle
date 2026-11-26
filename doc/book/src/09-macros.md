@@ -194,6 +194,26 @@ this kind.
 
 ## Macro zones
 
+Ordinary macros already construct and transform full Nemerle AST nodes.
+Attribute macros can add or change declarations, and typed macros can inspect
+types at their chosen compiler phase. A zone adds a different **entry point**:
+an explicit region whose provider owns its input syntax before ordinary Nemerle
+parsing. It also tells the provider whether its result will be an expression,
+type members, or file-level code.
+
+| Mechanism | Input boundary | What it supplies |
+| --- | --- | --- |
+| Ordinary call/syntax macro | A macro invocation, matched using its call or `syntax (...)` form. | AST transformation at the macro's phase; attribute macros can transform declarations too. |
+| Macro-zone provider | Raw grouped tokens inside `<{ provider ... }>`, before parsing that body as Nemerle. | A whole expression AST, a list of member ASTs, or replacement tokens for that insertion point. |
+| Nitra grammar and space | A body parsed by declared grammar rules. | Declarative parsing, tokens, precedence and grammar composition, with mappings to Nemerle AST. |
+
+The zone is useful when a library needs an aggressive local transformation or a
+small custom notation without adding syntax to surrounding code. It does not
+need a Nitra grammar declaration: provider code can inspect tokens itself, parse
+selected fragments as Nemerle, and build the resulting AST directly. If it
+introduces custom notation, the provider must still interpret and validate it;
+the delimiters do not invent a parser automatically.
+
 `<{ ... }>` delimits a macro zone. Its meaning depends on its position: inside an expression or a function it is a
 block with local bindings; at a file or type declaration position it contributes declarations at that position.
 
@@ -257,12 +277,84 @@ expression result; a member position requires members. File positions accept mem
 Quotations retain definition-site hygiene; `context.UseSite(name)` deliberately introduces a name visible to the
 caller. Return fresh AST nodes for each expansion, as with ordinary macros.
 
+The `answer` example deliberately ignores its raw body. The words before `!!`
+are therefore not parsed or interpreted; they demonstrate that the provider is
+reached before the ordinary grammar rejects that text. A useful provider usually
+reads those tokens or parses part of them, rather than returning a constant.
+
+### Transforming a complete region
+
+This provider accepts ordinary Nemerle inside its region, parses it in the
+caller's environment, and wraps the resulting expression in a larger AST:
+
+```nemerle,lib=zone_tools
+// ncc: -r:{toolchain}/Nemerle.Compiler.dll
+// file: zone_tools.n
+using Nemerle.Compiler;
+using Nemerle.Compiler.macro_zones;
+
+[Nemerle.Internal.MacroZone]
+macro trace(context, body)
+{
+  unless (context.Position == MacroZonePosition.Expression)
+    throw System.ArgumentException("trace needs an expression position");
+  mutable expression = context.ParseExpression(body);
+  MacroZoneExpansion.Expression(<[
+    def result = $expression;
+    System.Console.WriteLine("zone finished");
+    result
+  ]>)
+}
+```
+
+```nemerle
+// ncc: -r:{chapter}/zone_tools.dll
+using zone_tools;
+
+Run():int
+{
+  def input = 40;
+  <{ trace input+2 }>
+}
+
+System.Console.WriteLine(Run());
+```
+
+```text
+zone finished
+42
+```
+
+`input` resolves at the use site; the generated `result` has quotation hygiene.
+The provider is not limited to adding that print: it can inspect and rebuild the
+parsed tree, introduce control flow and helper expressions, or, at a declaration
+position, produce methods and types through `MacroZoneExpansion.Members`.
+The compiler checks the expanded code normally, including its types and effects.
+Here the generated output makes `Run` effectful.
+
+An ordinary macro could perform this particular wrapping too. Choose a zone for
+the explicit region, its insertion context, or ownership of raw custom syntax;
+AST construction by itself does not require a zone. The expansion replaces its
+region at that insertion point; it is not a whole-program rewrite pass, and an
+expression position still requires an expression. As with other macros, the
+provider executes inside the compiler: the delimiters are not a security sandbox
+for compiler extensions.
+
+### Visibility, phases and the grammar boundary
+
 Providers add no keywords to surrounding Nemerle code. A normal function, lambda, or macro may have the same name.
 Two visible providers with the same name are ambiguous; qualify the selection, for example
 `<{ zone_dsl.answer ... }>`. The normal lexer still groups strings, comments, and balanced delimiters inside the
 zone. Provider failures are reported at the zone, and the language server recognizes the provider name as a macro
 with hover and definition navigation. Parser-stage providers run before typing; emit ordinary macro calls when
 part of the expansion needs the existing typed-macro phases.
+
+The provider owns the region's AST expansion, while the ordinary lexer still
+owns strings, comments and balanced delimiters. A zone does not change lexical
+rules for the rest of the file. Use [grammars and spaces](10-grammars.md) when you
+want declared grammar rules, precedence or composition of languages. A zone is
+the middle ground when directly building and transforming the local AST is
+enough.
 
 ## Macros and the license
 

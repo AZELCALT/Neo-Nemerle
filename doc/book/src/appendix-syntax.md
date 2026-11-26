@@ -23,6 +23,9 @@
 | `Name(a : T) : R { ... }` | function (a member of the file module or type) |
 | `Name(a : T) : R \ effect{IO, State} { ... }` | named method with an exact effect contract |
 | `effect Work { IO + State }` | name a reusable effect formula |
+| `effect Ask { def ask():int; }` | declare an algebraic operation effect; see [Effects and handlers](15-effects.md) |
+| `perform Ask.ask()` | request an operation from an enclosing handler |
+| `handle { body } with { Ask.ask(resume) => resume(42) }` | handle an operation and resume its source computation |
 | `class C : Base, IFace { ... }` | class |
 | `struct S { ... }` | value type |
 | `interface I { ... }` | interface |
