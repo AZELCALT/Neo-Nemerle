@@ -76,13 +76,22 @@ cases = [
      'def target:Base=Child(); {decl x[Owner]:Resource=Resource(); decl y[Owner]:Resource=target.Forward(x);' + show + '}' + show,
      '0\n1', None),
     ('generic-virtual-owned-result',
-     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](item:T):array[T] {array[item]}} '
-     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](item:T):array[T] {array[item]}}',
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](decl item[Owner]:T):array[T] {array[item]}} '
+     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](decl item[Owner]:T):array[T] {array[item]}}',
      'def target:Base=Child(); decl x[Owner]:array[int]=target.Make(42); System.Console.WriteLine(x[0]);', '42', None),
     ('generic-class-owned-result',
-     'class Base[T] {[Nemerle.Internal.OwnedResult] public virtual Make(item:T):array[T] {array[item]}} '
-     'class Child[T]:Base[T] {[Nemerle.Internal.OwnedResult] public override Make(item:T):array[T] {array[item]}}',
+     'class Base[T] {[Nemerle.Internal.OwnedResult] public virtual Make(decl item[Owner]:T):array[T] {array[item]}} '
+     'class Child[T]:Base[T] {[Nemerle.Internal.OwnedResult] public override Make(decl item[Owner]:T):array[T] {array[item]}}',
      'def target:Base[int]=Child.[int](); decl x[Owner]:array[int]=target.Make(42); System.Console.WriteLine(x[0]);', '42', None),
+    ('generic-virtual-owned-resource-result', resource +
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](decl item[Owner]:T):array[T] {array[item]}} '
+     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](decl item[Owner]:T):array[T] {array[item]}}',
+     'def target:Base=Child();{decl item[Owner]:Resource=Resource();'
+     'decl result[Owner]:array[Resource]=target.Make(item);System.Console.WriteLine(result.Length);}' + show,
+     '1\n1', None),
+    ('generic-owned-result-rejects-unqualified-alias',
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](item:T):array[T] {array[item]}}',
+     '', None, 'an owned aggregate element requires'),
     ('base-owned-forward', resource +
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Forward(decl x[Owner]:Resource):Resource {x}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Forward(decl x[Owner]:Resource):Resource {base.Forward(x)}}',

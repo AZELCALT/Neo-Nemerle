@@ -48,3 +48,17 @@ assert built.returncode == 0, built.stdout + built.stderr
 ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
 assert ran.returncode == 0 and ran.stdout.strip() == '43', ran.stdout + ran.stderr
 print('PASS: rebuilt DLL retains unseeded derived snapshot with producer sources removed', flush=True)
+
+# The consumer contains no copy expression. The base library's capture method
+# must still be able to snapshot safe source subtypes defined by its caller.
+consumer.write_text('using models;using factory;'
+                    'class LocalChild:Parent {public mutable Local:int=44;}'
+                    'def image=Snapshots.Capture(LocalChild());'
+                    'System.Console.WriteLine(image.GetType().GetField("Local")?.GetValue(image));\n')
+built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(consumer), '-r:' + str(library),
+                        '-out:' + str(work / 'program.dll'), *common],
+                       capture_output=True, text=True, timeout=120)
+assert built.returncode == 0, built.stdout + built.stderr
+ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+assert ran.returncode == 0 and ran.stdout.strip() == '44', ran.stdout + ran.stderr
+print('PASS: imported capture discovers a local derived snapshot without a local copy demand', flush=True)
