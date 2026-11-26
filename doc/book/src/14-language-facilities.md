@@ -41,7 +41,28 @@ Handlers are intended to support deep handling and multiple resumptions through
 compiler-lowered source calls. Affine or exclusively borrowed values cannot be
 duplicated by a multishot continuation. Arbitrary CLR frames cannot be captured;
 libraries expose ordinary C#-callable wrappers that resolve effects before
-crossing that boundary. Source handler execution remains under validation.
+crossing that boundary. The ordinary source handler paths below have passed;
+the complete extension still needs final acceptance and boundary work.
+
+For example, this handler resumes the suspended computation twice:
+
+```nemerle
+effect Ask { def ask():int; }
+
+Answer():int \ effect{}
+{
+  handle { perform Ask.ask() + 1 }
+  with { Ask.ask(resume) => resume(1) + resume(2) }
+}
+
+System.Console.WriteLine(Answer()); // 5
+```
+
+Each `resume` runs the continuation through the remainder of the handled body.
+A clause may also return without resuming. In a library, expose a public
+function that handles its effects and returns an ordinary CLR result; C# calls
+that wrapper. Direct calls to unresolved effectful methods require a Nemerle
+effect-aware caller and are rejected by C#.
 
 Pseudo declarations such as `pseudo F,T;` introduce names whose kinds are
 inferred. `F[T]` represents application of a type constructor. The compiler
@@ -63,31 +84,32 @@ Each row describes completed checks, not blanket approval of the entire feature.
 
 | Facility | Completed integration checks |
 | --- | --- |
-| Ownership | General ownership and full contract suites; source/script partial tuple and field moves; field initialization/replacement; affine delegates; 54 resource-lifetime checks covering exceptions, async and iterators; DLL and C# wrapper boundaries. |
-| Copy and reference | Immutable-policy suite and local/nonlocal logical-cell suites; substantial snapshot coverage including inheritance, generic layouts, cycles and sharing. |
+| Ownership | General ownership and full contract suites; all 96 resource checks, including partial tuple/field moves, field initialization/replacement, affine delegates, owned closure/tuple returns, exceptions, async and iterators; DLL and C# wrapper boundaries. |
+| Copy and reference | Full snapshot, immutable-policy and local/nonlocal logical-cell suites, including inherited/generic layouts, projected getters in scripts, cycles, sharing and C# read-only boundaries. |
 | Synchronization | Full source/script suite, repeated parallel compilation, CLR ref-return evaluation order, coordination across DLLs, and C# runtime-only deployment. |
-| Callable effects | Complete checker suite under the former development switch, including generic storage, DLL, C# and incremental checks; focused positive/rejection tests after enabling the checker by default. |
+| Callable effects | Complete checker suite under the former development switch; default-mode source checks and qualified-library rechecks, including C# and incremental contracts. The wider default-mode matrix is running. |
+| Source handlers | Source/script checks for deep and multishot handling, arguments, nested handlers, abort, catch/finally, loops and pattern matching; deep calls through two DLLs with producer sources removed; C# wrapper execution with runtime-only deployment and rejection of direct unresolved calls. |
+| Combined facilities | Source/script execution of snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helper methods are lowered before CLR finalization. |
 | Higher-kind access | Constructor/partial applications, arrays, reads/writes, properties, method calls, forwarding and polymorphic use in source/scripts; separate DLLs, late-provider discovery and C# wrappers. |
 | Macro zones | Full zone/provider suite, incremental expansion checks, and saved execution without compiler or macro tooling. |
 | Scripting | Core scripting/embedded integration suite, including source execution, compiled artifacts and runtime-only artifact evaluation. |
 
 ## What remains unfinished
 
-- **Source handlers/CPS:** parsing is integrated, but execution tests exposed
-  premature emission, malformed generated arrays and missing operation-effect
-  registration. Fixes are present in the latest built candidate and still need
-  execution validation. Runtime computation tests alone do not complete this.
-- **Owned closure results:** local affine closures and delegates work, but
-  returning a freshly allocated owned closure exposed a result-checking gap.
-  The closure and aggregate result fixes need validation.
-- **Snapshot discovery:** a script getter proof rejected the compiler-generated
-  captured receiver. Its fix needs validation. Incremental builds must also
-  reconstruct subtype snapshot demands rather than omit required companions.
+- **Source handler boundaries:** escaping resumptions and resumable local
+  functions need effect-qualified escape contracts. Resumable construction and
+  ref/out signatures need an explicit storage/construction boundary. Virtual,
+  async/iterator and broader generic dispatch need additional implementation or
+  validation; ordinary CLR ref/out interoperability is separately supported.
+- **Snapshot cache coverage:** the getter proof fix passes the full snapshot
+  suite. The cached-factory regression now passes by retyping the requesting
+  file while unrelated files may reuse IL. Persisting/replaying snapshot demands
+  would recover that reuse; broaden imported-base and subtype-demand coverage.
 - **Kind and field boundaries:** broaden checks of imported/inferred kinds,
   recursive access requirements, and policy-bearing fields across library and
   CLR boundaries. Passing the ordinary access examples is not a proof of all
   constructor-kind combinations or access policies.
-- **Final acceptance:** run the complete default-mode effect suite and combined
+- **Final acceptance:** finish the complete default-mode effect suite and combined
   regressions against the final image, then self-bootstrap, validate editor/LSP
   packaging and compile the book examples. No final self-bootstrap or complete
   editor acceptance is claimed for this checkpoint.
