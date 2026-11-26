@@ -106,12 +106,14 @@ Each row describes completed checks, not blanket approval of the entire feature.
   and constructors in ordinary CLR generic value slots, while accepting valid
   explicit applications. Recursive access-requirement closure, advanced kind
   combinations and incremental kind-contract replay still need final coverage.
-- **Field borrow lifetimes:** candidate 09 passes unused-policy validation,
-  owned-field transfer/cleanup through DLLs, and C# masks. Shared/exclusive field
-  borrow lifetimes and alias/access enforcement still need completion. Write and
-  alias checks are staged after a baseline demonstrated an accepted shared-field
-  write; their rebuilt validation is pending. Owned
-  fields passing these checks does not establish all field-policy semantics.
+- **Field borrow lifetimes:** candidate 13 passes shared/immutable field access
+  and alias checks, declaring-constructor initialization, scoped shared borrows
+  of owned fields/tuples, overlap protection, disjoint sibling moves/replacements,
+  and DLL field checks with producer sources removed. Unused-policy validation
+  and owned-field/DLL/C# boundaries also pass. Exclusive field-path borrowing,
+  origins of shared/exclusive field slots, and loans stored in escaping objects
+  still need lifetime contracts. Scoped shared loans do not establish those
+  broader nonlocal semantics.
 - **Source handler boundaries:** escaping resumptions and resumable local
   functions need effect-qualified escape contracts. Resumable construction and
   ref/out signatures need an explicit storage/construction boundary. Virtual,
