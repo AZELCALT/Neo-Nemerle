@@ -30,6 +30,8 @@ cases = [
      'def values=List.[int]();values.Add(42);def value=Box(values);System.Console.WriteLine(value.First());', '42', None),
     ('explicit-constructor-class', box +
      'def values=List.[int]();values.Add(42);def value=Box.[List,int](values);System.Console.WriteLine(value.First());', '42', None),
+    ('source-wrong-constructor-arity', box +
+     'def value:Box[Dictionary,int]=null;System.Console.WriteLine(42);', None, 'type-constructor kinds'),
     ('explicit-constructor-function',
      'using System.Collections.Generic;pseudo F,T;First(values:F[T]):T{values[0]}'
      'def values=List.[int]();values.Add(42);System.Console.WriteLine(First.[List,int](values));', '42', None),

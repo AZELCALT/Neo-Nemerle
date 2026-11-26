@@ -100,16 +100,17 @@ Each row describes completed checks, not blanket approval of the entire feature.
 
 ## What remains unfinished
 
-- **Exact kind contracts:** candidate 09 rejects constructors passed to ordinary
-  CLR generic value parameters, preserves exact native arity lookup, and runs
-  explicit constructor applications in source/scripts. It emits kind signatures
-  across DLLs, but its application normalization loses a marker and leaves the
-  application's result kind unconstrained. An unused binary constructor can
-  consequently occupy a unary slot. Marker preservation and a source/DLL
-  rejection test are staged; their rebuilt validation is pending.
+- **Higher-kind integration:** candidate 10 preserves constructor application
+  markers and exact imported kind signatures. Its source/script/DLL suite now
+  rejects binary constructors in unary slots, value types in constructor slots,
+  and constructors in ordinary CLR generic value slots, while accepting valid
+  explicit applications. Recursive access-requirement closure, advanced kind
+  combinations and incremental kind-contract replay still need final coverage.
 - **Field borrow lifetimes:** candidate 09 passes unused-policy validation,
   owned-field transfer/cleanup through DLLs, and C# masks. Shared/exclusive field
-  borrow lifetimes and alias/access enforcement still need completion. Owned
+  borrow lifetimes and alias/access enforcement still need completion. Write and
+  alias checks are staged after a baseline demonstrated an accepted shared-field
+  write; their rebuilt validation is pending. Owned
   fields passing these checks does not establish all field-policy semantics.
 - **Source handler boundaries:** escaping resumptions and resumable local
   functions need effect-qualified escape contracts. Resumable construction and
@@ -122,7 +123,7 @@ Each row describes completed checks, not blanket approval of the entire feature.
   would recover that reuse. Candidate 09 also passes discovery of a caller's
   local derived companion when only the imported library performs the copy,
   with producer sources removed. Broader subtype combinations still need coverage.
-- **Final acceptance:** finish the complete default-mode effect qualifications and combined
+- **Final acceptance:** rerun the complete default-mode effect qualifications and combined
   regressions against the final image, then self-bootstrap, validate editor/LSP
   packaging and compile the book examples. No final self-bootstrap or complete
   editor acceptance is claimed for this checkpoint.
@@ -135,6 +136,10 @@ because it could alias borrowed mutable data. Runtime checks also cover cycles,
 distinct resources that compare equal, and cleanup of 20,000 elements after a
 child throws. The full dispatch suite passed on candidate 08 before this
 resource-valued case was added; final-image regression acceptance remains open.
+Candidate 10 also completes a source self-build of compiler, macros, CLI,
+runtime and scripting. The isolated candidate 09 scripting acceptance passes
+embedded APIs, source/artifact/runtime-only execution, REPL behavior and eleven
+async/file parity programs. This does not replace final bootstrap acceptance.
 
 Follow-up commits will update this chapter as these items are completed. The
 engineering record in `doc/LANGUAGE-FACILITIES.md` retains intermediate results

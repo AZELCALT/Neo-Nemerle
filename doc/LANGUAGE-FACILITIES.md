@@ -2,6 +2,21 @@
 
 This is an engineering progress record, not a statement that the complete language extension is available.
 
+Latest verified kind checkpoint: candidate 10's artifacts and application-marker
+source hash match its manifests, and `out/facilities-kind-boundaries-10.log`
+passes all source/script/DLL cases, including unused wrong-arity rejection.
+`out/facilities-self-build-10.log` completes compiler/macros/CLI/runtime/scripting
+using candidate 09 as the compiling toolchain. The isolated scripting run
+`out/facilities-scripting-09-isolated.log` passes embedded APIs, CLI/artifact and
+runtime-only execution, REPL checks and all eleven async/file parity programs.
+New shared/immutable field-access work is unbuilt: baseline candidate 09 permits
+a shared-field array write (`out/facilities-field-access-baseline09.log`). Source
+checks now cover direct/element writes, unsafe aliases, methods and ref/out,
+with declaring-constructor initialization handled separately. The helper passes
+an isolated compile; the paired build is in
+`out/facilities-fields-build-11.log`. Field borrow lifetimes remain unfinished.
+The entries below are earlier checkpoint records.
+
 Latest candidate: `out/facilities-candidate-09/toolchain`, frozen from the
 successful paired build in `out/facilities-boundaries-build-r9.log`. Artifact
 hashes are in `out/facilities-candidate-09/artifacts.json`. Its field-boundary and
