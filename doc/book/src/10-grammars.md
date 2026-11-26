@@ -1,5 +1,10 @@
 # Grammars and spaces
 
+For an isolated region that reads tokens and directly constructs Nemerle AST,
+see [macro zones](09-macros.md#macro-zones). A zone provider can implement a small
+notation without declaring a Nitra grammar. This chapter covers the declarative
+grammar machinery for explicit rules, precedence and language composition.
+
 Macros extend the language one construct at a time. A **grammar** goes further: it defines a whole small language.
 A **space** is code written in that language: a logical file of its own inside a Nemerle file. The grammar machinery
 is Nitra, built into the compiler. The grammar is checked and compiled with the program, and a space is translated to

@@ -301,10 +301,11 @@ Report();
 42
 ```
 
-These contracts preserve ordinary eager evaluation. Callable effect annotations
-are enabled in the development source; algebraic operation/handler execution
-remains under validation. See [the facilities status chapter](14-language-facilities.md)
-for the intended behavior, completed checks and outstanding work.
+These contracts preserve ordinary eager evaluation. Continue with
+[Effects and handlers](15-effects.md) for qualified callable types, operation
+declarations, `perform`, deep and multishot handlers, and C# library wrappers.
+The [facilities status chapter](14-language-facilities.md) records completed
+checks and the boundaries still unfinished.
 
 ## Iterators
 

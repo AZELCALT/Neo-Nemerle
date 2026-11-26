@@ -2,6 +2,41 @@
 
 This is an engineering progress record, not a statement that the complete language extension is available.
 
+Latest candidate: `out/facilities-candidate-09/toolchain`, frozen from the
+successful paired build in `out/facilities-boundaries-build-r9.log`. Artifact
+hashes are in `out/facilities-candidate-09/artifacts.json`. Its field-boundary and
+incremental/imported-base snapshot suites pass
+(`out/facilities-boundary-acceptance-09/results.json`), as do generic owned-array
+returns containing disposable resources in source/scripts
+(`out/facilities-dispatch-generic-09.log`). The kind suite passes native value
+boundaries, exact arity lookup, explicit applications and DLL access, but fails
+the unused imported binary-in-unary-slot rejection. Reflection confirms the
+signature is emitted; `type_class` reconstruction drops
+`IsConstructorApplication`, so the result kind remains unconstrained. Preserving
+that marker and a corresponding source rejection case are staged. Candidate 09
+successfully rebuilt compiler/macros/CLI/runtime/scripting in
+`out/facilities-self-build-09.log`; that run began before the marker fix and does
+not validate it. The subsequent build in `out/facilities-self-build-10.log`
+includes the correction. Candidate 08's wider resumed matrix has passed effects,
+formulas, incremental effects, callable qualifications and macro zones, as well
+as ownership, snapshots, cells and synchronization. Its scripting harness timed
+out after 120 seconds; an isolated candidate 09 rerun is in progress in
+`out/facilities-scripting-09-isolated.log`.
+
+The book now has a dedicated `15-effects.md` guide, linked from Functions and
+the table of contents: inference, exact method contracts, callable bounds,
+formula masks, operations, deep/multishot/aborting handlers and CLR wrappers.
+All 12 examples pass (`out/facilities-book-effects-09.log`); its eight plain
+examples also pass all 24 script/parallel/incremental runs
+(`out/facilities-book-effects-variants-09.log`). The macro chapter now compares
+ordinary macros, zones and grammars, distinguishes AST power from parser entry,
+and demonstrates an AST region wrapper without a Nitra grammar. All 14 macro
+chapter examples pass (`out/facilities-book-macros-09-r2.log`). The default book
+was rendered into `doc/book/book`, and its navigation and new chapter links were
+checked. This is documentation validation on candidate 09, not final acceptance
+of the complete language-facilities plan.
+The entries below retain earlier development history.
+
 Boundary follow-up to checkpoint `af08268`: the generic kind-check helper's
 unqualified `StaticTypeVar` name is corrected. Rebuild r4 completed the compiler,
 macros, CLI and portable runtime, then failed initializing scripting: imported
