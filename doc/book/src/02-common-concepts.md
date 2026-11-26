@@ -78,7 +78,7 @@ without a type can even be given a value of another type later; that comes at th
 ## Ownership-qualified locals
 
 A `rule` gives a name to one ownership policy. Its body contains exactly one of
-`owned;`, `shared;`, or `exclusive;`. A `decl` uses that rule on a local binding
+`owned;`, `shared;`, `exclusive;`, or `immutable;`. A `decl` uses that rule on a local binding
 and always states a fixed type:
 
 ```nemerle

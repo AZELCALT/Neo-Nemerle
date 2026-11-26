@@ -40,6 +40,63 @@ ada: 150
 - **`{ get; }`** declares an auto-property that only the constructor can set; **`{ get; set; }`** one that anyone can.
 - **`new` isn't used** to create objects: `Account("ada", 100)` calls the constructor.
 
+## Ownership-policy fields
+
+`decl Name[Policy]:Type` attaches an ownership rule to a field's storage slot.
+Its CLR type stays `Type`. An owned holder can transfer an owned field or borrow
+it for a smaller scope:
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+rule Frozen { immutable; }
+
+class Bundle
+{
+  public decl Values[Owner]:array[int] = array[42];
+  public decl Version[Frozen]:int;
+  public this() { Version=1; }
+}
+
+Run():void
+{
+  decl bundle[Owner]:Bundle = Bundle();
+  {
+    decl view[Reader]:array[int] = bundle.Values;
+    System.Console.WriteLine(view[0]);
+  }
+  bundle.Values=array[43];
+  System.Console.WriteLine(bundle.Values[0]+bundle.Version);
+}
+Run();
+```
+
+```text
+42
+44
+```
+
+While `view` is live, writing through it, replacing `Values`, moving its owner,
+or replacing `bundle` is rejected. Its loan ends at the inner scope's exit, so
+the later replacement is valid. An immutable field such as `Version` can be
+initialized by its declaring constructor and is read-only afterwards; copying
+its immutable scalar value into a separate local is allowed.
+Loans track their storage paths: borrowing one field does not prevent moving or
+replacing a disjoint sibling, while overlapping paths and whole-owner replacement
+remain protected.
+
+Owned fields participate in the owned holder's cleanup. Transferring one field
+leaves its siblings with the holder; transferring the whole holder after a
+partial move is rejected until the missing field is restored. These rules call
+resource cleanup hooks and preserve CLR garbage collection.
+
+The checked field contracts travel through compiled Nemerle libraries. C# uses
+ordinary library wrappers around ownership-aware operations. Shared/exclusive
+field origins and borrows stored in escaping objects still need lifetime
+contracts; the working scoped borrow above is from an explicitly owned path.
+See [ownership-qualified locals](02-common-concepts.md#ownership-qualified-locals)
+and [the current implementation status](14-language-facilities.md).
+
 ## `[Record]`
 
 Writing a constructor that just copies its parameters into fields is common enough to have a macro. `[Record]` writes

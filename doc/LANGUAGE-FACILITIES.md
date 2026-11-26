@@ -2,6 +2,22 @@
 
 This is an engineering progress record, not a statement that the complete language extension is available.
 
+Field access checkpoint: candidate 13 completes the paired build in
+`out/facilities-fields-build-13.log`, with artifacts frozen in
+`out/facilities-candidate-13/`. Its full field-access and field-boundary suites
+pass (`out/facilities-fields-acceptance13/`). Checked paths include source and
+scripts, immutable constructor initialization after T2's captured-this rewrite,
+shared/immutable write and ref/out rejection, unsafe alias escapes, scoped
+shared loans of owned fields and tuple components, scope-end release, disjoint
+sibling moves/replacements, and field contracts imported from DLLs with source
+removed. Loan paths are retained in flow snapshots; whole-owner and overlapping
+accesses remain blocked. Candidate 11's full ownership-contract suite passed
+before the path change; its candidate 13 rerun and policy-field suite are in
+progress. Exclusive path loans and shared/exclusive slot origins across escaping
+holders remain unfinished, as do the source-handler escape boundaries and final
+bootstrap/editor acceptance. The Types chapter's eleven examples also pass on
+candidate 12 (`out/facilities-book-fields12.log`).
+
 Latest verified kind checkpoint: candidate 10's artifacts and application-marker
 source hash match its manifests, and `out/facilities-kind-boundaries-10.log`
 passes all source/script/DLL cases, including unused wrong-arity rejection.
