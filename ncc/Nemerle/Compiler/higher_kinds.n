@@ -20,6 +20,100 @@ internal module HigherKinds
 {
   static boundaries : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SCG.HashSet[object]]=
     System.Runtime.CompilerServices.ConditionalWeakTable();
+  static importedKinds : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SCG.Dictionary[string,TypeKind]]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  // Variable identities are shared within an assembly's signatures. Call-site
+  // instantiation copies the whole parameter list, retaining its relationships.
+  static EncodeKind(kind : TypeKind) : string
+  {
+    match(kind)
+    {
+      | TypeKind.Value => "v"
+      | TypeKind.Variable(id) => "x"+id.ToString(System.Globalization.CultureInfo.InvariantCulture)+";"
+      | TypeKind.Arrow(argument,result) => "a"+EncodeKind(argument)+EncodeKind(result)
+    }
+  }
+
+  static EmitSignature(manager : ManagerClass, target : object,
+                       parameters : list[StaticTypeVar], location : Location) : void
+  {
+    def shapes=parameters.Map(parameter=>manager.MainSolver.Kinds.Resolve(parameter.ParameterKind));
+    unless(shapes.Exists(shape=>shape is TypeKind.Arrow)) return;
+    MarkBoundary(manager,target,location);
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","HigherKindSignatureAttribute"]))
+    {
+      | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(target,
+          manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,
+            "1:"+string.Join(",",shapes.Map(EncodeKind).ToArray())));
+      | _ => Message.Error(location,"the runtime cannot preserve inferred higher-kind signatures");
+    }
+  }
+
+  static ReadSignature(manager : ManagerClass, parameter : System.Type) : TypeKind
+  {
+    def member : System.Reflection.MemberInfo=if(parameter.DeclaringMethod!=null)
+      parameter.DeclaringMethod else parameter.DeclaringType;
+    when(member==null) return null;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","HigherKindSignatureAttribute"]))
+    {
+      | Some(marker) =>
+        foreach(attribute in member.GetCustomAttributesData())
+          when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+            match(attribute.ConstructorArguments[0].Value)
+            {
+              | schema is string =>
+                try
+                {
+                  unless(schema.StartsWith("1:")) throw System.FormatException();
+                  def entries=schema.Substring(2).Split(array[',']);
+                  def count=if(parameter.DeclaringMethod!=null) parameter.DeclaringMethod.GetGenericArguments().Length
+                    else (member :> System.Type).GetGenericArguments().Length;
+                  unless(entries.Length==count) throw System.FormatException();
+                  def text=entries[parameter.GenericParameterPosition];
+                  mutable position=0;
+                  def read(depth : int) : TypeKind
+                  {
+                    when(depth>128 || position>=text.Length) throw System.FormatException();
+                    def tag=text[position];position++;
+                    match(tag)
+                    {
+                      | 'v' => TypeKind.Value()
+                      | 'a' => def argument=read(depth+1);TypeKind.Arrow(argument,read(depth+1))
+                      | 'x' =>
+                        def end=text.IndexOf(';',position);
+                        when(end<=position) throw System.FormatException();
+                        def id=int.Parse(text.Substring(position,end-position),System.Globalization.CultureInfo.InvariantCulture);
+                        when(id<0) throw System.FormatException();
+                        position=end+1;
+                        def key=member.Module.ModuleVersionId.ToString()+":"+id.ToString();
+                        def variables=importedKinds.GetValue(manager,_=>SCG.Dictionary());
+                        lock(variables)
+                        {
+                          mutable kind;
+                          unless(variables.TryGetValue(key,out kind))
+                          {kind=TypeKind.Variable(manager.GetNewId());variables[key]=kind;}
+                          kind
+                        }
+                      | _ => throw System.FormatException()
+                    }
+                  }
+                  def kind=read(0);
+                  unless(position==text.Length) throw System.FormatException();
+                  return kind;
+                }
+                catch { | _ is System.FormatException =>
+                  Message.Error(Location.Default,"invalid higher-kind signature metadata on "+member.Name);
+                  return TypeKind.Value();
+                | _ is System.OverflowException =>
+                  Message.Error(Location.Default,"invalid higher-kind signature metadata on "+member.Name);
+                  return TypeKind.Value(); }
+              | _ => Message.Error(Location.Default,"invalid higher-kind signature metadata on "+member.Name);
+            }
+      | _ => ();
+    }
+    null
+  }
 
   public MarkBoundary(manager : ManagerClass, target : object, location : Location) : void
   {
@@ -51,11 +145,11 @@ internal module HigherKinds
     {
       when(owner.type_builder==null) return;
       when(owner.Typarms.Exists(parameter=>manager.MainSolver.Kinds.Resolve(parameter.ParameterKind) is TypeKind.Arrow))
-        MarkBoundary(manager,owner.GetTypeBuilder(),owner.Location);
+        EmitSignature(manager,owner.GetTypeBuilder(),owner.Typarms,owner.Location);
       foreach(method is Nemerle.Compiler.ClassMembers.MethodBuilder in owner.GetDirectMembers())
-        when(!method.SkipEmiting && !method.IsTypedOnly
+        when(!method.SkipEmiting && !method.IsTypedOnly && !method.IsConstructor
           && method.Header.TypeParameters.Exists(parameter=>manager.MainSolver.Kinds.Resolve(parameter.ParameterKind) is TypeKind.Arrow))
-          MarkBoundary(manager,method.GetMethodBase(),method.Location);
+          EmitSignature(manager,method.GetMethodBase(),method.Header.TypeParameters,method.Location);
     });
   }
   // CLR generic parameters consume value types unless the declaration carries
@@ -64,6 +158,12 @@ internal module HigherKinds
   // whichever caller happens to bind them first.
   public ImportedParameterKind(manager : ManagerClass, parameter : System.Type) : TypeKind
   {
+    // Runtime types are reflected while InitNemerleTypes is still constructing
+    // CoreEnv. They use ordinary CLR value parameters; user contracts are read
+    // after the core environment exists.
+    when(manager.CoreEnv==null) return TypeKind.Value();
+    def signature=ReadSignature(manager,parameter);
+    when(signature!=null) return signature;
     def owner=parameter.DeclaringType ?? typeof(object);
     def assembly=owner.Assembly;
     unless(assembly.GetName().Name=="Nemerle"

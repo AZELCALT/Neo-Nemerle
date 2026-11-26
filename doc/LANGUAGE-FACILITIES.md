@@ -2,6 +2,40 @@
 
 This is an engineering progress record, not a statement that the complete language extension is available.
 
+Boundary follow-up to checkpoint `af08268`: the generic kind-check helper's
+unqualified `StaticTypeVar` name is corrected. Rebuild r4 completed the compiler,
+macros, CLI and portable runtime, then failed initializing scripting: imported
+kind inspection ran before CoreEnv was initialized. Rebuild r5 includes its guard.
+Candidate 08 passes the complete ownership dispatch suite after correcting its
+generic owned-array fixtures to consume ownership-qualified arguments. A new
+negative fixture preserves rejection of unqualified generic aliases. Evidence:
+`out/facilities-dispatch-transfer-full.log` and
+`out/facilities-dispatch-generic-transfer.log`. The book checkpoint renders via
+the offline Python builder in `out/book-facilities-boundary-checkpoint/`.
+Versioned exact higher-kind signatures and DLL arity tests are staged after r4;
+their source changes require a subsequent build and are not accepted yet.
+The resource-valued generic-return test exposed owned-array element cleanup
+being omitted. Compiler cleanup selection and runtime array traversal are
+staged for r5. Recompiled runtime-source contracts pass cycle/alias handling and
+cleanup of all 20,000 children despite a throwing child (artifact:
+`out/ownership-array-probe/program.dll`); packaged/compiler/script acceptance is
+pending. Cleanup uses reference identity tracking and iterative sibling cleanup.
+All eight runtime source/packaged gates now pass in
+`out/facilities-array-runtime-validation.log`, using candidate 08's compiler and
+the rebuilt runtime. This does not validate the newly staged compiler lowering.
+Rebuild r6's remaining compiler error was a nullable `DeclaringType` access in
+the kind-signature reader; it now uses the already-checked declaring member.
+Rebuild r7 (`out/facilities-boundaries-build-r7.log`) includes that fix and the
+imported-base snapshot discovery below. Its acceptance is pending. The chapter
+14 handler example now checks output 5 and passes ordinary, script, parallel and
+incremental execution under candidate 08 (`out/facilities-book14-check.log`,
+`out/facilities-book14-variants.log`).
+The added imported-base snapshot probe reproduces a missing companion in a
+consumer with no local copy expression
+(`out/facilities-snapshot-imported-base-probe.log`). Discovery now also follows
+authentic imported base companions; that source change is staged after r6 and
+still needs rebuilt execution validation.
+
 Follow-up validation: candidate 08's composition, source-effect DLL/C# and
 cached-factory snapshot suites pass (`out/facilities-integration-08/`). Handler
 lowering now drains generated-type compilation and pending method plans before

@@ -30,7 +30,6 @@ suites = {
         '--case', 'field-replace', '--case', 'field-reinitialize',
         '--case', 'field-partial-repeat', '--case', 'field-partial-whole']),
     'field-boundaries': ('check-ownership-fields.py', []),
-    'field-boundaries': ('check-ownership-fields.py', []),
     'ownership-contracts': ('check-ownership-contracts.py', []),
     'ownership-dispatch': ('check-ownership-dispatch.py', []),
     'immutable': ('check-immutable-policies.py', []),

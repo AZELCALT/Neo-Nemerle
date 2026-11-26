@@ -82,3 +82,26 @@ if not a.case or 'constructor-class-dll' in a.case:
     ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
     assert ran.returncode == 0 and ran.stdout.strip() == '42', ran.stdout + ran.stderr
     print('PASS: constructor class and access requirements across a DLL with source removed', flush=True)
+
+    for name, text, error in [
+        ('imported-exact-kind',
+         'using System.Collections.Generic;using box_library;'
+         'def value:Box[List,int]=null;System.Console.WriteLine(42);', None),
+        ('imported-wrong-constructor-arity',
+         'using System.Collections.Generic;using box_library;'
+         'def value:Box[Dictionary,int]=null;System.Console.WriteLine(42);', 'type-constructor kinds'),
+        ('imported-value-in-constructor-slot',
+         'using box_library;def value:Box[int,int]=null;System.Console.WriteLine(42);', 'type-constructor kinds'),
+    ]:
+        consumer.write_text(text + '\n')
+        built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(consumer), '-r:' + str(library),
+                                '-out:' + str(work / 'program.dll'), *common], capture_output=True, text=True, timeout=120)
+        diagnostic = built.stdout + built.stderr
+        assert 'internal compiler error' not in diagnostic.lower(), (name, diagnostic)
+        if error:
+            assert built.returncode != 0 and error in diagnostic, (name, diagnostic)
+        else:
+            assert built.returncode == 0, (name, diagnostic)
+            ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+            assert ran.returncode == 0 and ran.stdout.strip() == '42', (name, ran.stdout, ran.stderr)
+        print('PASS:', name, flush=True)

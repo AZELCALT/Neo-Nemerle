@@ -58,6 +58,10 @@ Answer():int \ effect{}
 System.Console.WriteLine(Answer()); // 5
 ```
 
+```text
+5
+```
+
 Each `resume` runs the continuation through the remainder of the handled body.
 A clause may also return without resuming. In a library, expose a public
 function that handles its effects and returns an ordinary CLR result; C# calls
@@ -100,13 +104,27 @@ Each row describes completed checks, not blanket approval of the entire feature.
   fields. Kind-boundary work adds native generic-parameter checks, prefers exact
   generic arity during lookup, and carries inferred kind constraints between
   compilation stages. New `field-boundaries` and `kind-boundaries` suites cover
-  these changes, but this batch has not passed acceptance: the compiler rebuild
-  currently fails while typing the new generic-kind checking helper. Previously
-  passing toolchains do not validate these latest source changes.
-- **Known ownership regression:** the refreshed dispatch suite passes its first
-  24 source/script checks, then rejects `generic-virtual-owned-result` with an
-  owned-aggregate transfer diagnostic. Generic owned-result forwarding needs
-  correction and a complete rerun before the dispatch boundary is accepted.
+  these changes, but this batch has not passed acceptance. The generic-kind
+  helper's missing type qualification is fixed. Rebuild r4 completed the compiler,
+  macros, CLI and portable runtime, then failed in scripting because imported
+  kinds were inspected before the core environment existed. An initialization
+  guard is staged. Follow-up builds found and corrected a catch-pattern syntax
+  error and a nullable reflection access in the new metadata reader. Rebuild r7
+  includes those fixes and the snapshot-discovery change below; acceptance is
+  still pending. Previously passing toolchains do not validate these latest
+  source changes.
+- **Generic owned results:** an owned aggregate cannot capture an ordinary,
+  unconstrained generic argument: it could alias a borrowed mutable object.
+  The dispatch examples now transfer `decl item[Owner]:T` instead. The complete
+  source/script/DLL/C# dispatch suite passes with this contract, including a
+  negative test for the unqualified argument
+  (`out/facilities-dispatch-transfer-full.log`). This validates the ownership
+  behavior in candidate 08, rather than the newer kind/field source batch.
+  A resource-valued variant also exposed missing owned-array element cleanup.
+  Compiler cleanup selection and runtime traversal are now staged to fix that
+  gap. The runtime source passes explicit cycle/alias checks and cleanup of
+  20,000 elements after a child throws; the packaged compiler/script path still
+  needs its rebuild and execution check.
 - **Source handler boundaries:** escaping resumptions and resumable local
   functions need effect-qualified escape contracts. Resumable construction and
   ref/out signatures need an explicit storage/construction boundary. Virtual,
@@ -116,10 +134,16 @@ Each row describes completed checks, not blanket approval of the entire feature.
   suite. The cached-factory regression now passes by retyping the requesting
   file while unrelated files may reuse IL. Persisting/replaying snapshot demands
   would recover that reuse; broaden imported-base and subtype-demand coverage.
+  A new separate-library probe confirms the missing local-subtype companion
+  when only the imported library performs the copy. Discovery from the imported
+  base's authenticated companion is staged, with rebuilt execution still pending.
 - **Kind and field boundaries:** broaden checks of imported/inferred kinds,
   recursive access requirements, and policy-bearing fields across library and
   CLR boundaries. Passing the ordinary access examples is not a proof of all
   constructor-kind combinations or access policies.
+  Exact kind-signature metadata and separate-library arity checks are now staged
+  for the next build; they are not yet validated. The existing CLR feature
+  marker alone does not describe the exact inferred constructor kind.
 - **Final acceptance:** finish the complete default-mode effect suite and combined
   regressions against the final image, then self-bootstrap, validate editor/LSP
   packaging and compile the book examples. No final self-bootstrap or complete
