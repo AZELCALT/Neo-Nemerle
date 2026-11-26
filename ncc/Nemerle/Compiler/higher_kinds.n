@@ -18,6 +18,91 @@ using SCG=System.Collections.Generic;
 // an object with unrelated get/set methods.
 internal module HigherKinds
 {
+  static boundaries : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SCG.HashSet[object]]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public MarkBoundary(manager : ManagerClass, target : object, location : Location) : void
+  {
+    def marked=boundaries.GetValue(manager,_=>SCG.HashSet());
+    unless(marked.Add(target)) return;
+    match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+    {
+      | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(target,
+          manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,"NemerleHigherKinds"));
+      | _ => Message.Error(location,"the target cannot mark a higher-kind CLR boundary; expose an ordinary library wrapper");
+    }
+  }
+
+  public PublishKinds(manager : ManagerClass, parameters : list[StaticTypeVar], location : Location) : void
+  {
+    def shapes=parameters.Map(parameter=>manager.Solver.Kinds.Resolve(parameter.ParameterKind));
+    manager.OnCommit(()=>Nemerle.Collections.NList.Iter2(parameters,shapes,(parameter,shape)=>
+    {
+      when(manager.Incremental!=null
+        && KindSolver.Describe(manager.MainSolver.Kinds.Resolve(parameter.ParameterKind))!=KindSolver.Describe(shape))
+        manager.Incremental.OnUserMacro();
+      _=manager.MainSolver.Kinds.Require(parameter.ParameterKind,shape,location);
+    }));
+  }
+
+  public MarkInferredBoundaries(manager : ManagerClass) : void
+  {
+    manager.Hierarchy.Iter(owner=>
+    {
+      when(owner.type_builder==null) return;
+      when(owner.Typarms.Exists(parameter=>manager.MainSolver.Kinds.Resolve(parameter.ParameterKind) is TypeKind.Arrow))
+        MarkBoundary(manager,owner.GetTypeBuilder(),owner.Location);
+      foreach(method is Nemerle.Compiler.ClassMembers.MethodBuilder in owner.GetDirectMembers())
+        when(!method.SkipEmiting && !method.IsTypedOnly
+          && method.Header.TypeParameters.Exists(parameter=>manager.MainSolver.Kinds.Resolve(parameter.ParameterKind) is TypeKind.Arrow))
+          MarkBoundary(manager,method.GetMethodBase(),method.Location);
+    });
+  }
+  // CLR generic parameters consume value types unless the declaration carries
+  // a Nemerle higher-kind boundary. Keep older Nemerle constructor-qualified
+  // APIs inferable; ordinary foreign containers must not infer a new kind from
+  // whichever caller happens to bind them first.
+  public ImportedParameterKind(manager : ManagerClass, parameter : System.Type) : TypeKind
+  {
+    def owner=parameter.DeclaringType ?? typeof(object);
+    def assembly=owner.Assembly;
+    unless(assembly.GetName().Name=="Nemerle"
+      || System.Array.Exists(assembly.GetReferencedAssemblies(),reference=>reference.Name=="Nemerle"))
+      return TypeKind.Value();
+    def marked(member : System.Reflection.MemberInfo) : bool
+    {
+      match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+      {
+        | Some(marker) =>
+          foreach(attribute in member.GetCustomAttributesData())
+            when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+              match(attribute.ConstructorArguments[0].Value)
+              { | name is string when name=="NemerleHigherKinds" => return true; | _ => (); }
+        | _ => ();
+      }
+      false
+    }
+    when(parameter.DeclaringMethod!=null)
+      return if(marked(parameter.DeclaringMethod)) TypeKind.Variable(manager.GetNewId()) else TypeKind.Value();
+    def flags=System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+      | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static
+      | System.Reflection.BindingFlags.DeclaredOnly;
+    when(marked(owner) || System.Array.Exists(owner.GetMethods(flags),method=>marked(method))
+      || System.Array.Exists(owner.GetConstructors(flags),constructor=>marked(constructor)))
+      return TypeKind.Variable(manager.GetNewId());
+    TypeKind.Value()
+  }
+
+  public IsRepresentationParameter(manager : ManagerClass, parameter : System.Type) : bool
+  {
+    when(parameter==null || !parameter.IsGenericParameter || parameter.DeclaringMethod!=null) return false;
+    match(manager.CoreEnv.LookupType(["Nemerle","generic_access_runtime","Application"]))
+    {
+      | Some(carrier) => parameter.DeclaringType==carrier.SystemType
+      | _ => false
+    }
+  }
+
   public Applied(carrier : TypeInfo, constructor : TypeVar, argument : TypeVar) : FixedType
   {
     def result=FixedType.Class(carrier,[constructor,argument]);
@@ -164,6 +249,16 @@ internal module HigherKinds
   {
     match(type.Hint)
     {
+      | Some(FixedType.Array(element,_)) | Some(FixedType.Ref(element)) | Some(FixedType.Out(element)) =>
+        _=manager.Solver.Kinds.Require(Kind(manager,element),TypeKind.Value(),type.Location);
+        TypeKind.Value()
+      | Some(FixedType.Tuple(elements)) =>
+        foreach(element in elements) _=manager.Solver.Kinds.Require(Kind(manager,element),TypeKind.Value(),type.Location);
+        TypeKind.Value()
+      | Some(FixedType.Fun(from,to)) =>
+        _=manager.Solver.Kinds.Require(Kind(manager,from),TypeKind.Value(),type.Location);
+        _=manager.Solver.Kinds.Require(Kind(manager,to),TypeKind.Value(),type.Location);
+        TypeKind.Value()
       | Some(FixedType.StaticTypeVarRef(parameter)) => parameter.ParameterKind
       | Some(FixedType.Class(info,[])) =>
         match(Definition(manager,info))

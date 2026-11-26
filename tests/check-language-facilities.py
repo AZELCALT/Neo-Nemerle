@@ -12,6 +12,7 @@ suites = {
     'runtime': ('check-language-runtime.py', []),
     'access-discovery': ('check-generic-access-discovery.py', []),
     'pseudo': ('check-pseudo-declarations.py', []),
+    'kind-boundaries': ('check-kind-boundaries.py', []),
     'higher-kind-access': ('check-pseudo-declarations.py', [
         '--case', 'constructor-property', '--case', 'constructor-set',
         '--case', 'constructor-method', '--case', 'constructor-forward',
@@ -28,6 +29,8 @@ suites = {
         '--case', 'field-cleanup', '--case', 'field-partial-move',
         '--case', 'field-replace', '--case', 'field-reinitialize',
         '--case', 'field-partial-repeat', '--case', 'field-partial-whole']),
+    'field-boundaries': ('check-ownership-fields.py', []),
+    'field-boundaries': ('check-ownership-fields.py', []),
     'ownership-contracts': ('check-ownership-contracts.py', []),
     'ownership-dispatch': ('check-ownership-dispatch.py', []),
     'immutable': ('check-immutable-policies.py', []),
