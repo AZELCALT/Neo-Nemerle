@@ -96,6 +96,17 @@ Each row describes completed checks, not blanket approval of the entire feature.
 
 ## What remains unfinished
 
+- **Latest source checkpoint:** field-policy validation now also runs for unused
+  fields. Kind-boundary work adds native generic-parameter checks, prefers exact
+  generic arity during lookup, and carries inferred kind constraints between
+  compilation stages. New `field-boundaries` and `kind-boundaries` suites cover
+  these changes, but this batch has not passed acceptance: the compiler rebuild
+  currently fails while typing the new generic-kind checking helper. Previously
+  passing toolchains do not validate these latest source changes.
+- **Known ownership regression:** the refreshed dispatch suite passes its first
+  24 source/script checks, then rejects `generic-virtual-owned-result` with an
+  owned-aggregate transfer diagnostic. Generic owned-result forwarding needs
+  correction and a complete rerun before the dispatch boundary is accepted.
 - **Source handler boundaries:** escaping resumptions and resumable local
   functions need effect-qualified escape contracts. Resumable construction and
   ref/out signatures need an explicit storage/construction boundary. Virtual,
