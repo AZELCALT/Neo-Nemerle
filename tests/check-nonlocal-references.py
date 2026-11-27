@@ -25,8 +25,15 @@ prelude = ('using Nemerle.Imperative; rule Owner {owned;}\n'
            'class Operands {public static mutable Calls:int=0; public static Receiver(value:Cell):Cell {Calls++;value} '
            'public static Index():int {Calls++;0} public static Amount():int {Calls++;1}}\n'
            'Increment(value:ref int):void {value++;}\n'
-           'mutable topLevel:int=41;\n')
+           'mutable topLevel:int=41;ReadTopLevel():int {topLevel}\n')
 cases = [
+    ('module-state-shadowed',
+     'mutable topLevel:int=41;def view=ref topLevel;view=42;'
+     'System.Console.WriteLine(topLevel);System.Console.WriteLine(ReadTopLevel());', '42\n41', None),
+    ('module-field-initializer-order',
+     'def original=Cell();original.Value=42;mutable alias:Cell=original;'
+     'System.Console.WriteLine(System.Object.ReferenceEquals(original,alias));System.Console.WriteLine(alias.Value);',
+     'True\n42', None),
     ('field', 'def cell=Cell(); def view=ref cell.Value; cell.Value=42; System.Console.WriteLine(view); '
      'view=43; System.Console.WriteLine(cell.Value);', '42\n43', None),
     ('typed-field', 'def cell=Cell(); def view:int=ref cell.Value; view=42; System.Console.WriteLine(cell.Value);', '42', None),
@@ -75,7 +82,8 @@ cases = [
 for name, body, expected, error in cases:
     if a.case and name not in a.case:
         continue
-    source = prelude + 'Run():void {' + body + '} Run();\n'
+    source = prelude + (body + '\n' if name == 'module-field-initializer-order'
+                        else 'Run():void {' + body + '} Run();\n')
     for suffix in ('.n', '.ns'):
         path = work / ('main' + suffix)
         path.write_text(source)

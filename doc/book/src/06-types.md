@@ -85,6 +85,47 @@ Loans track their storage paths: borrowing one field does not prevent moving or
 replacing a disjoint sibling, while overlapping paths and whole-owner replacement
 remain protected.
 
+An exclusive loan can update an owned field and replace its value. Rebinding
+the loan writes back to the field, rather than changing only a temporary local:
+
+```nemerle
+rule Owner { owned; }
+rule Writer { exclusive; }
+
+class Bundle
+{
+  public decl Values[Owner]:array[int] = array[42];
+}
+
+Run():void
+{
+  decl bundle[Owner]:Bundle = Bundle();
+  {
+    decl edit[Writer]:array[int] = bundle.Values;
+    edit=array[44];
+  }
+  System.Console.WriteLine(bundle.Values[0]);
+}
+Run();
+```
+
+```text
+44
+```
+
+Overlapping access through the owner is rejected while `edit` is live.
+Exclusive access also needs evidence that the storage has no outside aliases.
+An `owned` declaration alone cannot establish this: a constructor might publish
+`this`. The compiler checks source constructor bodies and their owned-child
+construction dependencies, and carries successful proofs in compiled libraries.
+Currently this proof supports scalar constructor parameters and checked fresh
+owned children; it does not infer arbitrary reference-parameter or foreign CLR
+constructor alias contracts. After a branch merge, every possible constructor
+must satisfy the proof. Replacing a resource-bearing owned field cleans up its
+previous value; the holder later cleans up the replacement.
+An exclusive receiver does not make an ordinary reference field's referent
+exclusive. Such shared data retains its normal synchronization guards.
+
 Owned fields participate in the owned holder's cleanup. Transferring one field
 leaves its siblings with the holder; transferring the whole holder after a
 partial move is rejected until the missing field is restored. These rules call

@@ -86,6 +86,38 @@ cases = [
      'pseudo F,T; Read(value:F[T]):T { value.Value }\n'
      'pseudo F,T; Write(box:F[T],value:T):void { box.Value=value; }\n'
      'def box=Box.[int](0);Write(box,42);System.Console.WriteLine(Read(box));', '42', None),
+    ('constructor-recursive-growing',
+     'using Nemerle.Imperative;using System.Collections.Generic;'
+     'pseudo F,T;Read(values:F[T]):T {values[0]}'
+     'pseudo F,T;Walk(values:F[T],depth:int):void {'
+     '_=Read.[F,T](values);when(depth>0) {'
+     'def nested=List.[F[T]]();nested.Add(values);Walk.[List,F[T]](nested,depth-1);}}'
+     'def values=List.[int]();values.Add(42);Walk.[List,int](values,2);'
+     'System.Console.WriteLine(42);', '42', None),
+    ('constructor-recursive-abstract',
+     'using Nemerle.Imperative;using System.Collections.Generic;'
+     'pseudo F,T;Read(values:F[T]):T {values[0]}'
+     'pseudo F,T;Walk(values:F[T],next:F[List[T]],depth:int):void {'
+     '_=Read.[F,T](values);when(depth>0) Walk.[F,List[T]](next,null,depth-1);}'
+     'def values=List.[int]();values.Add(42);'
+     'def nested=List.[List[int]]();nested.Add(values);'
+     'Walk.[List,int](values,nested,1);System.Console.WriteLine(42);', '42', None),
+    ('constructor-covariant-native',
+     'using System.Collections.Generic;'
+     'pseudo F,T;First(values:F[T]):T {values[0]}'
+     'Run():void {def list=List.[int]();list.Add(42);'
+     'mutable values:IReadOnlyList[int]=list;'
+     'System.Console.WriteLine(First.[IReadOnlyList,int](values));}Run();', '42', None),
+    ('constructor-conversion-profile',
+     'using System.Collections.Generic;'
+     'pseudo F,T;Read(values:F[T],slot:System.Int16):T {values[slot]}'
+     'def values=List.[int]();values.Add(42);'
+     'System.Console.WriteLine(Read(values,(0:System.Int16)));', '42', None),
+    ('constructor-boxing-profile',
+     'using System.Collections.Generic;'
+     'pseudo F,T;Read(values:F[T]):object {values[0]}'
+     'def values=List.[int]();values.Add(42);'
+     'System.Console.WriteLine(Read(values));', '42', None),
 ]
 for name, source, expected, error in cases:
     if a.case and name not in a.case:
