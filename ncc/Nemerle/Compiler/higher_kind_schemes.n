@@ -14,7 +14,10 @@ using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.subst;
 using Nemerle.Compiler.higher_kinds;
 using Nemerle.Compiler.higher_kind_access;
+using Nemerle.Compiler.higher_kind_principal;
 using Nemerle.Compiler.higher_kind_metadata;
+using Nemerle.Compiler.higher_kind_normalization;
+using Nemerle.Compiler.kind_inference;
 using Nemerle.Collections;
 using Nemerle.Imperative;
 using SCG=System.Collections.Generic;
@@ -53,6 +56,19 @@ internal sealed class HigherKindSchemes
   static Key(operation : HigherKindOperation) : string
   {operation.Identity+"|"+operation.Receiver.DeepFix().ToString()+"|"
     +operation.Arguments.Map(type=>type.DeepFix().ToString()).ToString(";")+"|"+operation.Result.DeepFix().ToString()}
+
+  AddDemand(plan : HigherKindMethod, operation : HigherKindOperation) : bool
+  {
+    def key=Key(operation);
+    when(plan.Operations.ContainsKey(key)) return false;
+    foreach(existing in plan.Operations.Values)
+      when(existing.Identity==operation.Identity && existing.Kind==operation.Kind && existing.Member==operation.Member
+        && HigherKindNormalization.Covers(existing.Receiver,existing.Arguments,existing.Result,
+          operation.Receiver,operation.Arguments,operation.Result,
+          parameter=>manager.MainSolver.Kinds.Resolve(parameter.ParameterKind) is TypeKind.Arrow)) return false;
+    plan.Operations.Add(key,operation);
+    true
+  }
 
   public static Record(typer : Typer, body : TExpr) : void
   {
@@ -162,10 +178,16 @@ internal sealed class HigherKindSchemes
             when(methods.TryGetValue(call.Target,out callee))
               foreach(operation in SCG.List(callee.Operations.Values).ToArray())
               {
-                def instantiated=Instantiate(operation,call.Substitution);
-                def key=Key(instantiated);
-                unless(plan.Operations.ContainsKey(key))
-                {plan.Operations.Add(key,instantiated);changed=true;}
+                // A native receiver is discharged by the typed adapter in its
+                // defining plan. Forward only unresolved constructor demands:
+                // repeatedly substituting a concrete List[F[T]] through a
+                // polymorphically recursive call otherwise grows an infinite
+                // family of List[List[...]] profiles for the same operation.
+                when(HigherKinds.NativeType(manager,operation.Receiver)==null)
+                {
+                  def instantiated=Instantiate(operation,call.Substitution);
+                  when(AddDemand(plan,instantiated)) changed=true;
+                }
               }
           }
       }
@@ -186,14 +208,24 @@ internal sealed class HigherKindSchemes
         foreach(operation in plan.Operations.Values)
         {
           def native=HigherKinds.NativeType(manager,operation.Receiver);
-          when(native!=null && generated.Add(Key(operation))) Emit(operation,native);
+          when(native!=null && generated.Add(Key(operation)))
+            match(PrincipalAccessSchemes.Find(manager,operation,native))
+            {
+              | Some((principal,definition)) =>
+                // Keep concrete call-site validation, but register the native
+                // generic member signature so recursive instantiations can
+                // close the same checked adapter at runtime.
+                Emit(operation,native,false);
+                when(generated.Add("principal:"+Key(principal))) Emit(principal,definition);
+              | _ => Emit(operation,native);
+            }
         }
       }
     }
     finally {draining=false;}
   }
 
-  Emit(operation : HigherKindOperation, native : TypeVar) : void
+  Emit(operation : HigherKindOperation, native : TypeVar, registerAdapter : bool=true) : void
   {
     def variables : SCG.List[StaticTypeVar]=SCG.List();
     def seen : SCG.HashSet[StaticTypeVar]=SCG.HashSet();
@@ -211,14 +243,20 @@ internal sealed class HigherKindSchemes
     }
     collect(native);foreach(argument in operation.Arguments) collect(argument);collect(operation.Result);
     def (substitution,parameters)=StaticTypeVar.CopyList(NList.FromArray(variables.ToArray()));
+    // Native interfaces may declare variant parameters. An adapter is a class;
+    // copy the construction constraints, but not interface/delegate variance.
+    foreach(parameter in parameters)
+      parameter.ClearVariance();
     def receiverType=substitution.Apply(native.Fix());
     def argumentTypes=operation.Arguments.Map(type=>substitution.Apply(type.Fix()));
     def resultType=substitution.Apply(operation.Result.Fix());
     def scope=manager.CoreEnv.EnterIntoNamespace(["_N_HigherKinds"]);
     def name=Name("Access_"+manager.GetNewId().ToString(),0,scope);
     def scheme=HigherKindMetadata.Scheme(manager,operation,native,NList.FromArray(variables.ToArray()));
-    def declaration= <[ decl:
+    def declaration=if(registerAdapter) <[ decl:
       [Nemerle.Internal.GenericAccessRegistration($(operation.Identity : string),$(scheme : string))]
+      public sealed class $(name : name) : Nemerle.generic_access_runtime.GenericAccessAdapter {}
+    ]> else <[ decl:
       public sealed class $(name : name) : Nemerle.generic_access_runtime.GenericAccessAdapter {}
     ]>;
     declaration.Location=operation.Location.AsGenerated();

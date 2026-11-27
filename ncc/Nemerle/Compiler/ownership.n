@@ -292,6 +292,7 @@ internal sealed class OwnershipState
   public Source : LocalValue;
   public mutable SourcePath : list[string];
   public mutable Unique : bool;
+  public FreshConstructors : SCG.HashSet[IMethod]=SCG.HashSet();
   public Readers : SCG.HashSet[LocalValue] = SCG.HashSet();
   public Writers : SCG.HashSet[LocalValue] = SCG.HashSet();
   public MovedPaths : SCG.Dictionary[string,list[string]]=SCG.Dictionary();
@@ -304,6 +305,7 @@ internal sealed class OwnershipState
   {
     def result = OwnershipState(Policy, Source, Unique);
     result.SourcePath=SourcePath;
+    result.FreshConstructors.UnionWith(FreshConstructors);
     result.Availability = Availability;
     result.Readers.UnionWith(Readers); result.Writers.UnionWith(Writers);
     foreach(entry in MovedPaths) result.MovedPaths[entry.Key]=entry.Value;
@@ -332,6 +334,7 @@ internal sealed class OwnershipChecker
   mutable facts : SCG.Dictionary[LocalValue, OwnershipState] = SCG.Dictionary();
   policies : SCG.Dictionary[LocalValue, OwnershipBinding] = SCG.Dictionary();
   aliases : SCG.Dictionary[LocalValue, LocalValue] = SCG.Dictionary();
+  pathAliases : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
   mutable exceptions : SCG.List[SCG.Dictionary[LocalValue, OwnershipState]];
   mutable reachable : bool = true;
   cleanups : SCG.Stack[OwnershipCleanup] = SCG.Stack();
@@ -385,6 +388,30 @@ internal sealed class OwnershipChecker
         policy!=null && policy.Mode=="owned" && OwnedPath(receiver)
       | TExpr.ArrayIndexer(receiver,_) | TExpr.TupleIndexer(receiver,_,_) => OwnedPath(receiver)
       | _ => false
+    }
+  }
+
+  StableFieldPath(value : TExpr) : bool
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.LocalRef => true
+      | TExpr.FieldMember(receiver,_) => StableFieldPath(receiver)
+      | _ => false
+    }
+  }
+
+  ResolveAlias(local : LocalValue) : TExpr
+  {
+    mutable path;
+    if(pathAliases.TryGetValue(local,out path))
+      path.Walk(node=>match(node)
+      { | TExpr.LocalRef(root) when aliases.ContainsKey(root) || pathAliases.ContainsKey(root) => ResolveAlias(root) | _ => null })
+    else
+    {
+      mutable source=local;
+      while(aliases.ContainsKey(source)) source=aliases[source];
+      TExpr.LocalRef(source.Type,source)
     }
   }
 
@@ -474,6 +501,7 @@ internal sealed class OwnershipChecker
       mutable other;
       unless (right.TryGetValue(entry.Key, out other)
         && entry.Value.Availability == other.Availability && entry.Value.Unique == other.Unique
+        && entry.Value.FreshConstructors.SetEquals(other.FreshConstructors)
         && entry.Value.Readers.SetEquals(other.Readers) && entry.Value.Writers.SetEquals(other.Writers)
         && entry.Value.MovedPaths.Count==other.MovedPaths.Count) return false;
       foreach(key in entry.Value.MovedPaths.Keys) unless(other.MovedPaths.ContainsKey(key)) return false;
@@ -561,6 +589,9 @@ internal sealed class OwnershipChecker
       {
         entry.Value.Availability = entry.Value.Availability | other.Availability;
         entry.Value.Unique = entry.Value.Unique && other.Unique;
+        // Either branch may supply the value. Every conditional constructor
+        // proof must hold before a later borrow can claim exclusive storage.
+        entry.Value.FreshConstructors.UnionWith(other.FreshConstructors);
         entry.Value.Readers.UnionWith(other.Readers); entry.Value.Writers.UnionWith(other.Writers);
         foreach(path in other.MovedPaths) entry.Value.MovedPaths[path.Key]=path.Value;
       }
@@ -743,35 +774,47 @@ internal sealed class OwnershipChecker
         Error(local, value.Location, "an owned binding needs a fresh value or an ownership transfer");
       // Only proven fresh array storage and scalar values justify exclusivity.
       // Other constructors can publish `this'; allocation alone is not a proof.
-      def unique = Ownership.Scalar(value) || raw is TExpr.Array || known && original.Unique
+      def constructor=Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Candidate(value);
+      def unique = Ownership.Scalar(value) || raw is TExpr.Array || constructor!=null || known && original.Unique
         || contracts!=null && contracts.IsOwnedResultCall(value) && value.Type.Hint is Some(FixedType.Array);
       facts[local] = OwnershipState(policy, null, unique);
+      if(constructor!=null) _=facts[local].FreshConstructors.Add(constructor);
+      else when(known) facts[local].FreshConstructors.UnionWith(original.FreshConstructors);
     }
     else
     {
       def place=Place(initializer);
-      def pathBorrow=policy.Mode=="shared" && known && place!=null && !place.Path.IsEmpty
-        && ["owned","shared","exclusive"].Contains(original.Policy.Mode) && OwnedPath(initializer);
+      def pathBorrow=["shared","exclusive"].Contains(policy.Mode) && known && place!=null && !place.Path.IsEmpty
+        && ["owned","shared","exclusive"].Contains(original.Policy.Mode) && OwnedPath(initializer)
+        && (policy.Mode=="shared" || StableFieldPath(initializer));
       if (!policy.Initialized || !known || Ownership.IdentitySource(initializer) == null && !pathBorrow)
         Error(local, value.Location, "a borrow needs an initialized ownership-qualified local");
       else
       {
         when(policy.Mode=="exclusive" && borrowedSource!=null && contracts.BorrowedMode(value)!="exclusive")
           Error(source,value.Location,"a shared result cannot initialize an exclusive borrow");
-        if(pathBorrow) CheckPlace(place,false);
+        if(pathBorrow) CheckPlace(place,policy.Mode=="exclusive");
         else Access(source, value.Location, policy.Mode == "exclusive");
         when (policy.Mode == "exclusive" && original.Policy.Mode == "shared")
           Error(source, value.Location, "an exclusive borrow cannot be made from a shared borrow");
         when (policy.Mode=="exclusive" && !original.Unique)
           Error(source, value.Location, "exclusive storage has not been established for this value");
+        when(policy.Mode=="exclusive" && original.Unique)
+          foreach(constructor in original.FreshConstructors)
+            Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance)
+              .Require(constructor,value.Location);
         unless (pathBorrow || Nemerle.Compiler.type_var.TypeVar.StructuralEquals(local.Type, source.Type))
           Error(local, value.Location, "a borrow must preserve the source cell's type");
-        facts[local] = OwnershipState(policy, source, !pathBorrow && original.Unique);
+        facts[local] = OwnershipState(policy, source, (!pathBorrow || policy.Mode=="exclusive") && original.Unique);
+        facts[local].FreshConstructors.UnionWith(original.FreshConstructors);
         when(pathBorrow) facts[local].SourcePath=place.Path;
         // The field/element value is evaluated into the borrow's own CLR local.
         // The source owner stays live and cannot change while this loan exists;
         // replacing this local with the owner's differently typed root is wrong.
         unless(pathBorrow) aliases[local] = source;
+        // The typed macro envelope records syntax provenance, not a different
+        // storage location. Keep an actual lvalue for rebinding and cleanup.
+        when(pathBorrow && policy.Mode=="exclusive") pathAliases[local]=Ownership.Strip(initializer);
         if (policy.Mode == "shared") _ = original.Readers.Add(local);
         else _ = original.Writers.Add(local);
       }
@@ -934,6 +977,12 @@ internal sealed class OwnershipChecker
               state.MovedPaths.Clear();
               state.Unique = Ownership.Scalar(value) || Ownership.Strip(value) is TExpr.Array || fromOwner && sourceState.Unique
                 || contracts!=null && contracts.IsOwnedResultCall(value) && value.Type.Hint is Some(FixedType.Array);
+              def constructor=Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Candidate(value);
+              def proofs=if(fromOwner) SCG.HashSet(sourceState.FreshConstructors) else SCG.HashSet();
+              state.FreshConstructors.Clear();
+              if(constructor!=null) _=state.FreshConstructors.Add(constructor);
+              else state.FreshConstructors.UnionWith(proofs);
+              when(constructor!=null) state.Unique=true;
             }
             else
             {
@@ -947,16 +996,32 @@ internal sealed class OwnershipChecker
                   def source=Ownership.IdentitySource(value);
                   mutable replacement : OwnershipState=null;
                   def ownedSource=source!=null && facts.TryGetValue(source,out replacement) && replacement.Policy.Mode=="owned";
-                  def unique=Ownership.Scalar(value) || Ownership.Strip(value) is TExpr.Array || ownedSource && replacement.Unique;
+                  def freshness=Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance);
+                  def constructor=freshness.Candidate(value);
+                  def proofs=if(ownedSource) SCG.HashSet(replacement.FreshConstructors) else SCG.HashSet();
+                  when(constructor!=null) _=proofs.Add(constructor);
+                  def unique=Ownership.Scalar(value) || Ownership.Strip(value) is TExpr.Array || constructor!=null || ownedSource && replacement.Unique;
                   unless(unique) Error(local,value.Location,"exclusive storage has not been established for the replacement");
+                  when(unique) foreach(proof in proofs) freshness.Require(proof,value.Location);
                   Escape(value,true);
                   state.Unique=unique;
-                  mutable parent=state.Source;
-                  mutable borrowed : OwnershipState=null;
-                  while(parent!=null && facts.TryGetValue(parent,out borrowed))
+                  state.FreshConstructors.Clear();state.FreshConstructors.UnionWith(proofs);
+                  if(pathAliases.ContainsKey(local))
                   {
-                    borrowed.Unique=unique;
-                    parent=borrowed.Source;
+                    node.OwnershipRestore=Place(ResolveAlias(local));
+                    mutable parent : OwnershipState=null;
+                    when(facts.TryGetValue(state.Source,out parent)) parent.Unique=false;
+                  }
+                  else
+                  {
+                    mutable parent=state.Source;
+                    mutable borrowed : OwnershipState=null;
+                    while(parent!=null && facts.TryGetValue(parent,out borrowed))
+                    {
+                      borrowed.Unique=unique;
+                      borrowed.FreshConstructors.Clear();borrowed.FreshConstructors.UnionWith(proofs);
+                      parent=borrowed.Source;
+                    }
                   }
                 }
               }
@@ -977,6 +1042,11 @@ internal sealed class OwnershipChecker
             }
             RestorePlace(place);
             when(fieldPolicy!=null && fieldPolicy.Mode=="owned") node.OwnershipRestore=place;
+            when(fieldPolicy!=null && fieldPolicy.Mode=="owned" && place!=null && place.Root!=null)
+            {
+              mutable parent : OwnershipState=null;
+              when(facts.TryGetValue(place.Root,out parent)) parent.Unique=false;
+            }
           }
           node
         | TExpr.If(condition, yes, no, _, _) =>
@@ -1101,6 +1171,10 @@ internal sealed class OwnershipChecker
                   Error(source,argument.expr.Location,"an exclusive borrow cannot be made from a shared borrow");
                 when(exclusive && !state.Unique)
                   Error(source,argument.expr.Location,"exclusive storage has not been established for this value");
+                when(exclusive && state.Unique)
+                  foreach(constructor in state.FreshConstructors)
+                    Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance)
+                      .Require(constructor,argument.expr.Location);
                 def loan=LocalValue(source.DefinedIn,Util.tmpname("call_borrow"),argument.expr.Type,LocalValue.Kind.Plain(),false);
                 facts[loan]=OwnershipState(callPolicy,source,state.Unique);
                 when(argumentPlace!=null && !argumentPlace.Path.IsEmpty) facts[loan].SourcePath=argumentPlace.Path;
@@ -1350,7 +1424,7 @@ internal sealed class OwnershipChecker
     while (flowChanged)
     {
       flowChanged = false;
-      facts.Clear(); aliases.Clear(); jumps.Clear(); labels.Clear(); labelScopes.Clear();
+      facts.Clear(); aliases.Clear(); pathAliases.Clear(); jumps.Clear(); labels.Clear(); labelScopes.Clear();
       foreach(parameter in parameters ?? [])
         facts[parameter]=OwnershipState(parameter.BindingOwnership,null,parameter.BindingOwnership.Mode=="exclusive" || Ownership.ScalarType(parameter.Type));
       reachable = true;
@@ -1362,10 +1436,7 @@ internal sealed class OwnershipChecker
     {
       match (node)
       {
-        | TExpr.LocalRef(local) when aliases.ContainsKey(local) =>
-          mutable source : LocalValue = aliases[local];
-          while (aliases.ContainsKey(source)) source = aliases[source];
-          TExpr.LocalRef(node.Location, source.Type, source)
+        | TExpr.LocalRef(local) when aliases.ContainsKey(local) || pathAliases.ContainsKey(local) => ResolveAlias(local)
         | _ => null;
       }
     })

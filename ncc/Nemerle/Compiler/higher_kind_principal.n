@@ -1,0 +1,113 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.subst;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.higher_kind_access;
+using Nemerle.Compiler.effect_analysis;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+
+// Derive a reusable native signature, rather than registering only the first
+// concrete instantiation seen by a caller. Conversion-dependent and overloaded
+// profiles retain their existing checked concrete adapters until a principal
+// native signature can be established without changing overload selection.
+internal module PrincipalAccessSchemes
+{
+  public Find(manager : ManagerClass, operation : HigherKindOperation, native : TypeVar)
+    : option[HigherKindOperation * TypeVar]
+  {
+    def closed=Subst();
+    mutable definition : TypeInfo=null;
+    mutable generic : TypeVar=null;
+    match(native.Hint)
+    {
+      | Some(FixedType.Class(info,arguments)) when !info.Typarms.IsEmpty =>
+        definition=info;
+        generic=FixedType.Class(info,info.Typarms.Map(parameter=>FixedType.StaticTypeVarRef(parameter)));
+        NList.Iter2(info.Typarms,arguments,(parameter,argument)=>closed.Add(parameter,argument));
+      | Some(FixedType.Array(element,rank)) =>
+        def parameter=StaticTypeVar(manager,"Element");
+        parameter.SetConstraints(System.Reflection.GenericParameterAttributes.None,[]);
+        def value=FixedType.StaticTypeVarRef(parameter);
+        closed.Add(parameter,element);
+        generic=FixedType.Array(value,rank);
+        when(operation.Kind=="index-get" || operation.Kind=="index-set")
+        {
+          mutable arguments : list[TypeVar]=[];
+          for(mutable index=0;index<rank;index++) arguments ::= manager.InternalType.Int32;
+          def result=if(operation.Kind=="index-get") value else manager.InternalType.Void;
+          when(operation.Kind=="index-set") arguments=arguments+[value];
+          return Checked(operation,generic,arguments,result,closed);
+        }
+        match(manager.CoreEnv.LookupType(["System","Array"]))
+        { | Some(info) => definition=info | _ => return None(); }
+      | _ => return None();
+    }
+    def name=if(operation.Kind=="index-get" || operation.Kind=="index-set")
+      definition.DefaultIndexerName else operation.Member;
+    mutable count=0;
+    mutable selectedArguments : list[TypeVar]=[];
+    mutable selectedResult : TypeVar=null;
+    foreach(member in definition.LookupMember(name))
+      when(!member.IsStatic && !member.IsPrivate)
+      {
+        def substitution=Subst();
+        unless(member.DeclaringType.Typarms.IsEmpty)
+        {
+          def from=generic.Fix().GetInstantiatedSuperType(member.DeclaringType);
+          NList.Iter2(member.DeclaringType.Typarms,from.args,
+            (parameter,argument)=>substitution.Add(parameter,argument));
+        }
+        mutable method : IMethod=null;
+        mutable arguments : list[TypeVar]=null;
+        mutable result : TypeVar=null;
+        match(member)
+        {
+          | field is IField when operation.Kind=="get" =>
+            arguments=[];result=substitution.Apply(field.GetMemType());
+          | field is IField when operation.Kind=="set" && field.IsMutable =>
+            arguments=[substitution.Apply(field.GetMemType())];result=manager.InternalType.Void;
+          | property is IProperty when operation.Kind=="get" && !property.IsIndexer
+              || operation.Kind=="index-get" && property.IsIndexer => method=property.GetGetter();
+          | property is IProperty when operation.Kind=="set" && !property.IsIndexer
+              || operation.Kind=="index-set" && property.IsIndexer => method=property.GetSetter();
+          | candidate is IMethod when operation.Kind=="call" => method=candidate;
+          | _ => ();
+        }
+        when(method!=null && !method.IsPrivate)
+        {
+          // Method-generic inference and ref/out need their own principal
+          // invocation contracts; preserve the existing path for those calls.
+          when(method.Header.TypeParameters.IsEmpty
+            && method.Header.Parameters.ForAll(parameter=>parameter.Kind==ParmKind.Normal))
+          {
+            arguments=method.Header.Parameters.Map(parameter=>substitution.Apply(parameter.Type.Fix()));
+            result=substitution.Apply(method.ReturnType.Fix());
+          }
+        }
+        when(arguments!=null && arguments.Length==operation.Arguments.Length)
+        {
+          count++;selectedArguments=arguments;selectedResult=result;
+        }
+      }
+    if(count==1) Checked(operation,generic,selectedArguments,selectedResult,closed) else None()
+  }
+
+  static Checked(operation : HigherKindOperation, native : TypeVar, arguments : list[TypeVar], result : TypeVar,
+                 closed : Subst) : option[HigherKindOperation * TypeVar]
+  {
+    def exact(pattern : TypeVar, actual : TypeVar) : bool
+    {
+      def instantiated=closed.Apply(pattern.Fix());
+      TypeVar.StructuralEquals(instantiated,actual) && EffectAnalysis.SameTypeContracts(instantiated,actual)
+    }
+    unless(arguments.Length==operation.Arguments.Length && arguments.ForAll2(operation.Arguments,exact)
+      && exact(result,operation.Result)) return None();
+    Some((HigherKindOperation(operation.Identity,operation.Kind,operation.Member,native,arguments,result,operation.Location),native))
+  }
+}

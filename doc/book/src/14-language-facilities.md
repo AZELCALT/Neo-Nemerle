@@ -104,16 +104,32 @@ Each row describes completed checks, not blanket approval of the entire feature.
   markers and exact imported kind signatures. Its source/script/DLL suite now
   rejects binary constructors in unary slots, value types in constructor slots,
   and constructors in ordinary CLR generic value slots, while accepting valid
-  explicit applications. Recursive access-requirement closure, advanced kind
-  combinations and incremental kind-contract replay still need final coverage.
+  explicit applications. Candidate 15 also executes native-growing recursive
+  access in source and scripts. Candidate 16's generic matcher terminates
+  abstract-growing recursion, but execution exposes a missing reusable native
+  profile. Candidate 17's principal native profiles execute that recursive step
+  in source/scripts. Covariant interfaces and explicit Object result contexts
+  expose follow-up corrections staged in candidate 18. Advanced kind combinations and incremental kind-contract
+  replay still need final coverage.
 - **Field borrow lifetimes:** candidate 13 passes shared/immutable field access
   and alias checks, declaring-constructor initialization, scoped shared borrows
   of owned fields/tuples, overlap protection, disjoint sibling moves/replacements,
   and DLL field checks with producer sources removed. Unused-policy validation
-  and owned-field/DLL/C# boundaries also pass. Exclusive field-path borrowing,
-  origins of shared/exclusive field slots, and loans stored in escaping objects
-  still need lifetime contracts. Scoped shared loans do not establish those
-  broader nonlocal semantics.
+  and owned-field/DLL/C# boundaries also pass. Candidate 15's targeted source
+  and script checks add scoped exclusive field mutation/rebinding, replacement
+  cleanup, and safe/unsafe constructor joins. Its full field/DLL regression run
+  passes, including exclusive writeback with producer source removed. The full
+  synchronization suite and a shared-referent guard probe pass too. Broader
+  ownership-contract checking exposes an owned-array factory regression; its
+  constructor-candidate correction passes targeted source/script and DLL/C#
+  checks on candidate 17, while the full contract rerun remains pending. Indexed
+  exclusive origins, origins of shared/exclusive
+  field slots, and loans stored in escaping objects still need lifetime
+  contracts; these scoped checks do not establish broader nonlocal semantics.
+- **Module initialization:** a plain annotated mutable initializer can run
+  before earlier executable bindings and read their default values. Candidate
+  18 stages statement-order initialization. Until validated, put dependent
+  bindings inside a function; explicit CLR member initialization is separate.
 - **Source handler boundaries:** escaping resumptions and resumable local
   functions need effect-qualified escape contracts. Resumable construction and
   ref/out signatures need an explicit storage/construction boundary. Virtual,
