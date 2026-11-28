@@ -154,14 +154,38 @@ public class Typer2
     }
   }
 
+  internal mutable GeneratedReplay : bool;
+
+  RegisterLocal(local : LocalValue) : void
+  {
+    if(GeneratedReplay && local.IsRegistered) local.RegisterForGeneratedReplay();
+    else local.Register();
+  }
+
   // Normalize generated helper calls without rerunning stage events or walking
   // an already lowered method for a second time.
   internal LowerGenerated(expression : TExpr, owner : TFunHeader) : TExpr
   {
     mutable previous = current_fun;
+    mutable previousReplay=GeneratedReplay;
     current_fun = owner;
-    try { Walk(Context.TopLevel, expression) }
-    finally { current_fun = previous; }
+    GeneratedReplay=true;
+    try
+    {
+      _=expression.Walk(node=>
+      {
+        match(node)
+        {
+          | TExpr.LocalRef(local) when local.DefinedIn.Equals(owner) => RegisterLocal(local);
+          | _ => ();
+        }
+        null
+      });
+      def result=Walk(Context.TopLevel, expression);
+      FixupCurrentFunction();
+      result
+    }
+    finally { current_fun = previous;GeneratedReplay=previousReplay; }
   }
 
   /// Typing has finished for the whole scope, including its nested functions. A logical container that receives
@@ -593,8 +617,8 @@ public class Typer2
         null
 
       | Pattern.As(_, decl) =>
-        unless (decl.IsRegistered)
-          decl.Register();
+        if(GeneratedReplay) RegisterLocal(decl);
+        else unless(decl.IsRegistered) decl.Register();
         null
 
       | _ => null
@@ -662,7 +686,9 @@ public class Typer2
           when (h.usage == FunctionUsage.UsedJustOnce || (inside_yielding_function && top_fun.id == current_fun.id) || current_fun.yield_type != null)
             if (h.TypeParameters is [] && !h.ConvertToLoopWithClosure)
             {
-              current_fun.closure_vars += h.closure_vars;
+              foreach(captured in h.closure_vars)
+                unless(current_fun.closure_vars.Contains(captured))
+                  current_fun.closure_vars ::= captured;
               h.closure_vars = [];
             }
             else unless (h.ConvertToLoopWithClosure)
@@ -710,7 +736,11 @@ public class Typer2
         }
 
         v.InClosure = true;
-        v.DefinedIn.closure_vars ::= v;
+        // Ownership lowering can register capture cells before the generated
+        // body is replayed. A local still has exactly one field in its owning
+        // closure, including when loop captures are merged into that closure.
+        unless(v.DefinedIn.closure_vars.Contains(v))
+          v.DefinedIn.closure_vars ::= v;
       }
     }
 
@@ -1163,15 +1193,22 @@ public class Typer2
 
         | TExpr.DefFunctionsIn(funs, body) =>
           foreach (fn in funs)
-            fn.decl.Register();
+            RegisterLocal(fn.decl);
 
           foreach (fn in funs)
           {
             mutable last_fun = current_fun;
             current_fun = fn;
 
+            when(GeneratedReplay)
+            {
+              fn.all_locals=[];fn.closure_vars=[];fn.children_funs=[];
+              fn.used_closures=null;fn.has_1st_class_child=false;
+              foreach(capture in fn.OwnershipCaptures) RegisterLocal(capture.Cell);
+            }
+
             foreach (parm in fn.Parameters)
-              parm.decl.Register();
+              RegisterLocal(parm.decl);
 
             match (fn.body)
             {
@@ -1366,7 +1403,13 @@ public class Typer2
           };
           DoWalk(ctx, res)
 
-        | TExpr.Call(func, parms, false) =>
+        // A retained function body can already carry T2 tail markers. The
+        // surrounding computation has changed, so derive tail position again
+        // from this walk's context rather than trusting the previous pass.
+        | TExpr.SelfTailCall(function,arguments) =>
+          DoWalk(ctx,TExpr.Call(expr.Location,expr.Type,function,arguments,false))
+        | TExpr.Call(func, parms, _) as call =>
+          call.is_tail=false;
           match (Unfold(func))
           {
             | TExpr.StaticRef(_, meth, _) as sr
@@ -1542,10 +1585,6 @@ public class Typer2
               }
           }
 
-        | TExpr.Call
-        | TExpr.SelfTailCall => assert(false)
-
-
         | TExpr.Assign(target, source) =>
           def event_expr = ConvertEventExpr(target, source);
           if (event_expr != null)
@@ -1657,7 +1696,7 @@ public class Typer2
 
 
         | TExpr.DefValIn(name, val, body) =>
-          name.Register();
+          RegisterLocal(name);
           // goto is allowed inside value definition, because
           // we do the store at the end anyway
           def val = if (name.Flow != null && name.Flow.Valueless) TExpr.DefaultValue(name.Type) else val;
@@ -1721,7 +1760,7 @@ public class Typer2
           {
             | Try_case.Catch(exn, _)
             | Try_case.Filter(exn, _, _) =>
-              exn.Register();
+              RegisterLocal(exn);
             | Try_case.Fault => ()
           }
           foreach (case in cases)
@@ -1769,6 +1808,7 @@ public class Typer2
                 is_mutable = false);
             this_ptr_decl.Register();
           }
+          when(GeneratedReplay) RegisterLocal(this_ptr_decl);
           this_ptr_decl.UseFrom(current_fun);
           TExpr.LocalRef(this_ptr_decl);
 

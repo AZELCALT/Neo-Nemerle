@@ -292,6 +292,7 @@ internal sealed class OwnershipState
   public Source : LocalValue;
   public mutable SourcePath : list[string];
   public mutable Unique : bool;
+  public mutable ContentsUnique : bool;
   public FreshConstructors : SCG.HashSet[IMethod]=SCG.HashSet();
   public Readers : SCG.HashSet[LocalValue] = SCG.HashSet();
   public Writers : SCG.HashSet[LocalValue] = SCG.HashSet();
@@ -305,12 +306,20 @@ internal sealed class OwnershipState
   {
     def result = OwnershipState(Policy, Source, Unique);
     result.SourcePath=SourcePath;
+    result.ContentsUnique=ContentsUnique;
     result.FreshConstructors.UnionWith(FreshConstructors);
     result.Availability = Availability;
     result.Readers.UnionWith(Readers); result.Writers.UnionWith(Writers);
     foreach(entry in MovedPaths) result.MovedPaths[entry.Key]=entry.Value;
     result
   }
+}
+
+internal sealed class OwnershipSelection
+{
+  public Captures : SCG.List[LocalValue*TExpr]=SCG.List();
+  public Accesses : SCG.Dictionary[TExpr,TExpr]=SCG.Dictionary();
+  public mutable Value : TExpr;
 }
 
 internal sealed class OwnershipExit
@@ -335,6 +344,7 @@ internal sealed class OwnershipChecker
   policies : SCG.Dictionary[LocalValue, OwnershipBinding] = SCG.Dictionary();
   aliases : SCG.Dictionary[LocalValue, LocalValue] = SCG.Dictionary();
   pathAliases : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
+  selections : SCG.Dictionary[LocalValue,OwnershipSelection]=SCG.Dictionary();
   mutable exceptions : SCG.List[SCG.Dictionary[LocalValue, OwnershipState]];
   mutable reachable : bool = true;
   cleanups : SCG.Stack[OwnershipCleanup] = SCG.Stack();
@@ -399,6 +409,120 @@ internal sealed class OwnershipChecker
       | TExpr.FieldMember(receiver,_) => StableFieldPath(receiver)
       | _ => false
     }
+  }
+
+  IndexedPath(value : TExpr) : bool
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.ArrayIndexer => true
+      | TExpr.FieldMember(receiver,_) | TExpr.TupleIndexer(receiver,_,_) => IndexedPath(receiver)
+      | _ => false
+    }
+  }
+
+  UniqueValue(value : TExpr, proofs : SCG.HashSet[IMethod]) : bool
+  {
+    when(Ownership.Scalar(value) || Ownership.ImmutableType(value.Type)) return true;
+    match(Ownership.Strip(value))
+    {
+      | TExpr.Array(values,_) => values.ForAll(element=>UniqueValue(element,proofs))
+      | TExpr.LocalRef(local) =>
+        mutable state;
+        when(facts.TryGetValue(local,out state) && state.Unique
+          && (!(value.Type.Hint is Some(FixedType.Array)) || state.ContentsUnique))
+        {proofs.UnionWith(state.FreshConstructors);return true;}
+        false
+      | _ =>
+        def constructor=Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Candidate(value);
+        if(constructor==null) false else {_=proofs.Add(constructor);true}
+    }
+  }
+
+  OwnedStorage(value : TExpr) : bool
+  {
+    unless(OwnedPath(value)) return false;
+    mutable source=Root(value);
+    mutable state;
+    while(source!=null && facts.TryGetValue(source,out state))
+    {
+      when(state.Policy.Mode=="owned") return true;
+      source=state.Source;
+    }
+    false
+  }
+
+  OriginPlace(place : Nemerle.Compiler.ownership_places.OwnershipPlace) : Nemerle.Compiler.ownership_places.OwnershipPlace
+  {
+    mutable source=place.Root;
+    mutable path=place.Path;
+    mutable state;
+    while(source!=null && facts.TryGetValue(source,out state) && state.Source!=null)
+    {
+      when(state.SourcePath!=null) path=state.SourcePath+path;
+      source=state.Source;
+    }
+    Nemerle.Compiler.ownership_places.OwnershipPlace(source,place.Receiver,path,place.Value,place.Field)
+  }
+
+  SelectIndex(local : LocalValue, value : TExpr) : TExpr
+  {
+    mutable selection;
+    when(selections.TryGetValue(local,out selection)) return selection.Value;
+    selection=OwnershipSelection();
+    def capture(expression : TExpr) : TExpr
+    {
+      def owner=local.DefinedIn;
+      def saved=LocalValue(owner,Util.tmpname("ownership_selection"),expression.Location,expression.Type,LocalValue.Kind.Plain(),false);
+      saved.Register();saved.UseFrom(owner);
+      when(local.InClosure)
+      {saved.InClosure=true;owner.closure_vars ::= saved;foreach(user in local.UsedIn) saved.UseFrom(user);}
+      selection.Captures.Add((saved,expression));
+      TExpr.LocalRef(expression.Location,saved.Type,saved)
+    }
+    def select(expression : TExpr) : TExpr
+    {
+      def raw=Ownership.Strip(expression);
+      match(raw)
+      {
+        | TExpr.ArrayIndexer(receiver,indices) =>
+          def arrayValue=capture(receiver);
+          def access=TExpr.ArrayIndexer(raw.Location,raw.Type,arrayValue,indices.Map(capture));
+          selection.Accesses[raw]=access;
+          access
+        | TExpr.FieldMember(receiver,field) =>
+          def selected=if(receiver.Type.IsValueType) select(receiver) else capture(receiver);
+          TExpr.FieldMember(raw.Location,raw.Type,selected,field)
+        | TExpr.TupleIndexer(receiver,index,variable) =>
+          TExpr.TupleIndexer(raw.Type,select(receiver),index,variable)
+        | _ => raw
+      }
+    }
+    selection.Value=select(value);
+    selections[local]=selection;
+    selection.Value
+  }
+
+  RewriteLoans(body : TExpr) : TExpr
+  {
+    body.Walk(node=>match(node)
+    {
+      | TExpr.DefValIn(local,_,rest) when selections.ContainsKey(local) =>
+        mutable selection=selections[local];
+        mutable code=TExpr.DefValIn(node.Type,local,selection.Value,RewriteLoans(rest));
+        mutable index=selection.Captures.Count;
+        while(index>0)
+        {
+          index--;
+          mutable capture=selection.Captures[index];
+          mutable saved=capture[0];
+          mutable value=capture[1];
+          code=TExpr.DefValIn(node.Type,saved,RewriteLoans(value),code);
+        }
+        code
+      | TExpr.LocalRef(local) when aliases.ContainsKey(local) || pathAliases.ContainsKey(local) => ResolveAlias(local)
+      | _ => null
+    })
   }
 
   ResolveAlias(local : LocalValue) : TExpr
@@ -501,6 +625,7 @@ internal sealed class OwnershipChecker
       mutable other;
       unless (right.TryGetValue(entry.Key, out other)
         && entry.Value.Availability == other.Availability && entry.Value.Unique == other.Unique
+        && entry.Value.ContentsUnique == other.ContentsUnique
         && entry.Value.FreshConstructors.SetEquals(other.FreshConstructors)
         && entry.Value.Readers.SetEquals(other.Readers) && entry.Value.Writers.SetEquals(other.Writers)
         && entry.Value.MovedPaths.Count==other.MovedPaths.Count) return false;
@@ -568,6 +693,7 @@ internal sealed class OwnershipChecker
       {
         def uninitialized = entry.Value.Copy();
         uninitialized.Availability = 4; uninitialized.Unique = false;
+        uninitialized.ContentsUnique=false;
         uninitialized.Readers.Clear(); uninitialized.Writers.Clear();
         result[entry.Key] = uninitialized;
       }
@@ -589,6 +715,7 @@ internal sealed class OwnershipChecker
       {
         entry.Value.Availability = entry.Value.Availability | other.Availability;
         entry.Value.Unique = entry.Value.Unique && other.Unique;
+        entry.Value.ContentsUnique=entry.Value.ContentsUnique && other.ContentsUnique;
         // Either branch may supply the value. Every conditional constructor
         // proof must hold before a later borrow can claim exclusive storage.
         entry.Value.FreshConstructors.UnionWith(other.FreshConstructors);
@@ -671,6 +798,18 @@ internal sealed class OwnershipChecker
         when(Nemerle.Compiler.ownership_places.OwnershipPlace.Overlap(place.Path,moved)
           && !(write && Nemerle.Compiler.ownership_places.OwnershipPlace.Prefix(place.Path,moved)))
           Error(place.Root,place.Value.Location,"this storage path overlaps a moved field");
+    }
+  }
+
+  VisitPlaceOperands(value : TExpr) : void
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.LocalRef | TExpr.This | TExpr.Base => ()
+      | TExpr.FieldMember(receiver,_) | TExpr.TupleIndexer(receiver,_,_) => VisitPlaceOperands(receiver)
+      | TExpr.ArrayIndexer(receiver,indices) =>
+        VisitPlaceOperands(receiver);foreach(index in indices) Visit(index);
+      | _ => Visit(value);
     }
   }
 
@@ -778,15 +917,18 @@ internal sealed class OwnershipChecker
       def unique = Ownership.Scalar(value) || raw is TExpr.Array || constructor!=null || known && original.Unique
         || contracts!=null && contracts.IsOwnedResultCall(value) && value.Type.Hint is Some(FixedType.Array);
       facts[local] = OwnershipState(policy, null, unique);
+      facts[local].ContentsUnique=constructor!=null || known && original.ContentsUnique;
       if(constructor!=null) _=facts[local].FreshConstructors.Add(constructor);
       else when(known) facts[local].FreshConstructors.UnionWith(original.FreshConstructors);
+      when(local.Type.Hint is Some(FixedType.Array))
+        facts[local].ContentsUnique=UniqueValue(value,facts[local].FreshConstructors);
     }
     else
     {
       def place=Place(initializer);
       def pathBorrow=["shared","exclusive"].Contains(policy.Mode) && known && place!=null && !place.Path.IsEmpty
         && ["owned","shared","exclusive"].Contains(original.Policy.Mode) && OwnedPath(initializer)
-        && (policy.Mode=="shared" || StableFieldPath(initializer));
+        && (policy.Mode=="shared" || StableFieldPath(initializer) || IndexedPath(initializer));
       if (!policy.Initialized || !known || Ownership.IdentitySource(initializer) == null && !pathBorrow)
         Error(local, value.Location, "a borrow needs an initialized ownership-qualified local");
       else
@@ -799,6 +941,9 @@ internal sealed class OwnershipChecker
           Error(source, value.Location, "an exclusive borrow cannot be made from a shared borrow");
         when (policy.Mode=="exclusive" && !original.Unique)
           Error(source, value.Location, "exclusive storage has not been established for this value");
+        when(policy.Mode=="exclusive" && IndexedPath(initializer)
+          && !Ownership.Scalar(value) && !Ownership.ImmutableType(value.Type) && !original.ContentsUnique)
+          Error(source,value.Location,"exclusive storage has not been established for the selected element");
         when(policy.Mode=="exclusive" && original.Unique)
           foreach(constructor in original.FreshConstructors)
             Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance)
@@ -806,6 +951,7 @@ internal sealed class OwnershipChecker
         unless (pathBorrow || Nemerle.Compiler.type_var.TypeVar.StructuralEquals(local.Type, source.Type))
           Error(local, value.Location, "a borrow must preserve the source cell's type");
         facts[local] = OwnershipState(policy, source, (!pathBorrow || policy.Mode=="exclusive") && original.Unique);
+        facts[local].ContentsUnique=original.ContentsUnique;
         facts[local].FreshConstructors.UnionWith(original.FreshConstructors);
         when(pathBorrow) facts[local].SourcePath=place.Path;
         // The field/element value is evaluated into the borrow's own CLR local.
@@ -814,7 +960,8 @@ internal sealed class OwnershipChecker
         unless(pathBorrow) aliases[local] = source;
         // The typed macro envelope records syntax provenance, not a different
         // storage location. Keep an actual lvalue for rebinding and cleanup.
-        when(pathBorrow && policy.Mode=="exclusive") pathAliases[local]=Ownership.Strip(initializer);
+        when(pathBorrow && policy.Mode=="exclusive")
+          pathAliases[local]=if(IndexedPath(initializer)) SelectIndex(local,initializer) else Ownership.Strip(initializer);
         if (policy.Mode == "shared") _ = original.Readers.Add(local);
         else _ = original.Writers.Add(local);
       }
@@ -908,7 +1055,24 @@ internal sealed class OwnershipChecker
           def policy = Ownership.Policy(local, value);
           if (reachable)
           {
+            // Selecting an indexed place reads the container before its index
+            // expressions. Reserve it against replacement during that selection.
+            def source=Root(value);
+            mutable reserved : OwnershipState=null;
+            def reserve=policy!=null && policy.Mode=="exclusive" && IndexedPath(value)
+              && source!=null && facts.TryGetValue(source,out reserved);
+            when(reserve)
+            {
+              facts[local]=OwnershipState(OwnershipBinding("shared",policy.Rule,true,value.Location),source,false);
+              _=reserved.Readers.Add(local);
+            }
             Visit(value,policy!=null,policy!=null && policy.Mode=="owned");
+            when(reserve)
+            {
+              mutable current;
+              when(facts.TryGetValue(source,out current)) _=current.Readers.Remove(local);
+              _=facts.Remove(local);
+            }
             if (policy != null) Initialize(local, value, policy); else Escape(value, false);
           }
           else when (policy != null)
@@ -924,7 +1088,13 @@ internal sealed class OwnershipChecker
         | TExpr.FieldMember(obj,_) | TExpr.TupleIndexer(obj,_,_) =>
           def place=Place(node);
           CheckPlace(place,false);
-          when(place==null || place.Root==null) Visit(obj);
+          if(place==null || place.Root==null) Visit(obj) else VisitPlaceOperands(obj);
+          node
+        | TExpr.ArrayIndexer(obj,indices) =>
+          def place=Place(node);
+          CheckPlace(place,false);
+          if(place==null || place.Root==null) Visit(obj) else VisitPlaceOperands(obj);
+          foreach(index in indices) Visit(index);
           node
         | TExpr.StaticRef(_,method is IMethod,_) when contracts!=null && contracts.Has(method) =>
           Message.Error(node.Location,"an ownership-qualified method requires a direct checked call or an ordinary library mask");
@@ -958,8 +1128,9 @@ internal sealed class OwnershipChecker
           def targetPlace=Place(target);
           def fieldPolicy=if(targetPlace!=null && targetPlace.Field!=null)
             Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(targetPlace.Field) else null;
+          def ownedElement=Ownership.Strip(target) is TExpr.ArrayIndexer && OwnedStorage(target);
           def ownedTarget=target is TExpr.LocalRef && local!=null && facts.TryGetValue(local,out state) && state.Policy.Mode=="owned"
-            || fieldPolicy!=null && fieldPolicy.Mode=="owned";
+            || fieldPolicy!=null && fieldPolicy.Mode=="owned" || ownedElement;
           Visit(value,ownedTarget);
           when(resultSlots.Contains(local) && Ownership.IdentitySource(target)!=null) return node;
           if (target is TExpr.LocalRef && local != null && facts.TryGetValue(local, out state))
@@ -982,6 +1153,9 @@ internal sealed class OwnershipChecker
               state.FreshConstructors.Clear();
               if(constructor!=null) _=state.FreshConstructors.Add(constructor);
               else state.FreshConstructors.UnionWith(proofs);
+              state.ContentsUnique=constructor!=null || fromOwner && sourceState.ContentsUnique;
+              when(local.Type.Hint is Some(FixedType.Array))
+                state.ContentsUnique=UniqueValue(value,state.FreshConstructors);
               when(constructor!=null) state.Unique=true;
             }
             else
@@ -1005,12 +1179,19 @@ internal sealed class OwnershipChecker
                   when(unique) foreach(proof in proofs) freshness.Require(proof,value.Location);
                   Escape(value,true);
                   state.Unique=unique;
+                  state.ContentsUnique=UniqueValue(value,proofs);
                   state.FreshConstructors.Clear();state.FreshConstructors.UnionWith(proofs);
                   if(pathAliases.ContainsKey(local))
                   {
-                    node.OwnershipRestore=Place(ResolveAlias(local));
+                    def selected=Place(ResolveAlias(local));
+                    node.OwnershipRestore=if(selections.ContainsKey(local))
+                      Nemerle.Compiler.ownership_places.OwnershipPlace(state.Source,selected.Receiver,state.SourcePath,selected.Value,selected.Field)
+                      else selected;
                     mutable parent : OwnershipState=null;
-                    when(facts.TryGetValue(state.Source,out parent)) parent.Unique=false;
+                    when(facts.TryGetValue(state.Source,out parent))
+                      if(selections.ContainsKey(local))
+                      {parent.ContentsUnique=parent.ContentsUnique && state.ContentsUnique;parent.FreshConstructors.UnionWith(proofs);}
+                      else {parent.Unique=false;parent.ContentsUnique=false;}
                   }
                   else
                   {
@@ -1019,6 +1200,7 @@ internal sealed class OwnershipChecker
                     while(parent!=null && facts.TryGetValue(parent,out borrowed))
                     {
                       borrowed.Unique=unique;
+                      borrowed.ContentsUnique=state.ContentsUnique;
                       borrowed.FreshConstructors.Clear();borrowed.FreshConstructors.UnionWith(proofs);
                       parent=borrowed.Source;
                     }
@@ -1033,7 +1215,7 @@ internal sealed class OwnershipChecker
             def place=Place(target);
             CheckPlace(place,true);
             when(place==null) {Access(local,target.Location,true);Visit(target);}
-            if(fieldPolicy!=null && fieldPolicy.Mode=="owned") TransferAggregateElement(value)
+            if(fieldPolicy!=null && fieldPolicy.Mode=="owned" || ownedElement) TransferAggregateElement(value)
             else
             {
               when(fieldPolicy!=null && fieldPolicy.Mode=="immutable" && !Ownership.ImmutableType(value.Type))
@@ -1041,11 +1223,25 @@ internal sealed class OwnershipChecker
               Escape(value,false);
             }
             RestorePlace(place);
+            when(ownedElement && place!=null)
+            {
+              node.OwnershipRestore=OriginPlace(place);
+              mutable parent=place.Root;
+              mutable container;
+              def proofs : SCG.HashSet[IMethod]=SCG.HashSet();
+              def unique=UniqueValue(value,proofs);
+              while(parent!=null && facts.TryGetValue(parent,out container))
+              {
+                container.ContentsUnique=container.ContentsUnique && unique;
+                container.FreshConstructors.UnionWith(proofs);
+                parent=container.Source;
+              }
+            }
             when(fieldPolicy!=null && fieldPolicy.Mode=="owned") node.OwnershipRestore=place;
             when(fieldPolicy!=null && fieldPolicy.Mode=="owned" && place!=null && place.Root!=null)
             {
               mutable parent : OwnershipState=null;
-              when(facts.TryGetValue(place.Root,out parent)) parent.Unique=false;
+              when(facts.TryGetValue(place.Root,out parent)) {parent.Unique=false;parent.ContentsUnique=false;}
             }
           }
           node
@@ -1432,13 +1628,9 @@ internal sealed class OwnershipChecker
       when(reachable) EscapeResult(body);
     }
     foreach(access in exclusiveAccesses) access.Key.IsExclusiveStorageAccess=access.Value;
-    body.Walk(node =>
-    {
-      match (node)
-      {
-        | TExpr.LocalRef(local) when aliases.ContainsKey(local) || pathAliases.ContainsKey(local) => ResolveAlias(local)
-        | _ => null;
-      }
-    })
+    foreach(selection in selections.Values)
+      foreach(access in selection.Accesses)
+        access.Value.IsExclusiveStorageAccess=access.Key.IsExclusiveStorageAccess;
+    RewriteLoans(body)
   }
 }

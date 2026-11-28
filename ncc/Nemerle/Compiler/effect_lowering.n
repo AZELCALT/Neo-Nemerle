@@ -15,6 +15,7 @@ using Nemerle.Compiler.typer2;
 using Nemerle.Compiler.typer3;
 using Nemerle.Compiler.expr_walker;
 using Nemerle.Compiler.ownership_contracts;
+using Nemerle.Compiler.ownership;
 using Nemerle.Compiler.effect_cps;
 using Nemerle.Compiler.effect_operations;
 using Nemerle.Compiler.incremental;
@@ -26,11 +27,24 @@ using SCG=System.Collections.Generic;
 internal sealed class EffectCallSite
 {
   public Method : IMethod;
+  public Header : TFunHeader;
   public Handled : SCG.HashSet[string];
-  public this(method : IMethod, handled : SCG.HashSet[string]) {Method=method;Handled=SCG.HashSet(handled);}
+  public this(method : IMethod, handled : SCG.HashSet[string])
+  {Method=method;Header=method.Header;Handled=SCG.HashSet(handled);}
+  public this(header : TFunHeader, handled : SCG.HashSet[string])
+  {Method=null;Header=header;Handled=SCG.HashSet(handled);}
 }
 
-internal sealed class EffectMethodPlan
+internal class EffectScopePlan
+{
+  public Effects : SCG.HashSet[string]=SCG.HashSet();
+  public Sites : SCG.List[EffectCallSite]=SCG.List();
+  public Children : SCG.List[EffectScopePlan]=SCG.List();
+  public mutable HasHandlers : bool;
+  public mutable HasCallableCalls : bool;
+}
+
+internal sealed class EffectMethodPlan : EffectScopePlan
 {
   public Method : MethodBuilder;
   public Typer : Typer;
@@ -39,9 +53,6 @@ internal sealed class EffectMethodPlan
   public Body : TExpr;
   public Calls : SCG.HashSet[TFunHeader]=SCG.HashSet();
   public References : SCG.HashSet[IMethod]=SCG.HashSet();
-  public Effects : SCG.HashSet[string]=SCG.HashSet();
-  public Sites : SCG.List[EffectCallSite]=SCG.List();
-  public mutable HasHandlers : bool;
   public mutable Resumable : bool;
   public mutable Entry : MethodBuilder;
   public mutable Lowered : bool;
@@ -52,6 +63,8 @@ internal sealed class EffectMethodPlan
     State=typer.Manager.Typing;
     Body=Method.Header.TypedBody;
   }
+  public this(method : MethodBuilder)
+  {Method=method;}
 }
 
 // Retain stage-two bodies until the complete source call graph is available.
@@ -63,49 +76,105 @@ internal sealed class EffectLowering
     System.Runtime.CompilerServices.ConditionalWeakTable();
   manager : ManagerClass;
   methods : SCG.Dictionary[TFunHeader,EffectMethodPlan]=SCG.Dictionary();
+  scopes : SCG.Dictionary[TFunHeader,EffectScopePlan]=SCG.Dictionary();
   foreignEntries : SCG.Dictionary[IMethod,IMethod]=SCG.Dictionary();
   foreignEffects : SCG.Dictionary[IMethod,SCG.HashSet[string]]=SCG.Dictionary();
+  deferredSlots : SCG.Dictionary[TypeBuilder,SCG.HashSet[IMethod]]=SCG.Dictionary();
   mutable draining : bool;
   private this(manager : ManagerClass) {this.manager=manager;}
   static For(manager : ManagerClass) : EffectLowering
   {instances.GetValue(manager,value=>EffectLowering(value))}
 
+  public static DeferDispatchSlot(owner : TypeBuilder, slot : IMethod) : bool
+  {
+    unless(owner.Manager.UserData.Contains("Nemerle.SourceEffects")
+      && slot.Name.StartsWith("_N_effects_",System.StringComparison.Ordinal)) return false;
+    when(slot.DeclaringType is TypeBuilder) return false;
+    def lowering=For(owner.Manager);
+    foreach(original is IMethod in slot.DeclaringType.GetMembers())
+    {
+      def entry=lowering.ForeignEntry(original);
+      when(entry!=null && entry.Name==slot.Name)
+        foreach(implementation is MethodBuilder in owner.GetDirectMembers())
+          when(!implementation.HasAbstractBody && implementation.InheritedContractMethods.Exists(parent=>parent.Header==original.Header))
+          {
+            mutable obligations;
+            unless(lowering.deferredSlots.TryGetValue(owner,out obligations))
+            {obligations=SCG.HashSet();lowering.deferredSlots[owner]=obligations;}
+            _=obligations.Add(slot);
+            return true;
+          }
+    }
+    false
+  }
+
   public static Queue(typer : Typer, second : Typer2) : bool
   {
     def manager=typer.Manager;
     unless(manager.StateInference==0 && manager.UserData.Contains("Nemerle.SourceEffects")) return false;
+    when(typer.CurrentMethodBuilder.SourceEffectsTransport) return false;
     def lowering=For(manager);
     when(lowering.draining) return false;
     manager.OnCommit(()=>
     {
       def plan=EffectMethodPlan(typer,second);
       plan.Method.SourceEffectsPending=true;
-      def scan(body : TExpr, handled : SCG.HashSet[string]) : void
+      lowering.scopes[plan.Method.Header]=plan;
+      def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan) : void
       {
         _=body.Walk(node=>
         {
           match(node)
           {
             | TExpr.HandleEffect(body,clauses) =>
-              plan.HasHandlers=true;
+              scope.HasHandlers=true;
               def nested=SCG.HashSet(handled);
               foreach(clause in clauses) _=nested.Add(clause.Operation.EffectIdentity);
-              scan(body,nested);
+              scan(body,nested,scope);
               // A clause executes under the enclosing handlers.
-              foreach(clause in clauses) scan(clause.Function,handled);
+              foreach(clause in clauses) scan(clause.Header.TypedBody,handled,scope);
+              return node;
+            | TExpr.DefFunctionsIn(functions,rest) =>
+              foreach(function in functions)
+              {
+                mutable child;
+                unless(lowering.scopes.TryGetValue(function,out child))
+                {
+                  child=EffectScopePlan();lowering.scopes[function]=child;
+                  when(function.TypedBody!=null) scan(function.TypedBody,SCG.HashSet(),child);
+                }
+                scope.Children.Add(child);
+              }
+              // Creating a function value does not execute its body.
+              scan(rest,handled,scope);
               return node;
             | call is TExpr.Call =>
+              match(Ownership.Strip(call.func))
+              {
+                | TExpr.StaticRef(_, _ is IMethod, _) | TExpr.MethodRef | TExpr.OpCode | TExpr.LocalFunRef => ();
+                | _ => scope.HasCallableCalls=true;
+              }
               when(call.SourceEffectOperation!=null && !handled.Contains(call.SourceEffectOperation.EffectIdentity))
-                _=plan.Effects.Add(call.SourceEffectOperation.EffectIdentity);
+                _=scope.Effects.Add(call.SourceEffectOperation.EffectIdentity);
+              match(Ownership.Strip(call.func))
+              {
+                | TExpr.LocalFunRef(local,_) =>
+                  match(local.ValKind)
+                  {
+                    | LocalValue.Kind.Function(function,_) => scope.Sites.Add(EffectCallSite(function,handled));
+                    | _ => ();
+                  }
+                | _ => ();
+              }
               def method=OwnershipContracts.For(manager).CalledMethod(call.func);
               when(method!=null)
-              {_=plan.Calls.Add(method.Header);_=plan.References.Add(method);plan.Sites.Add(EffectCallSite(method,handled));}
+              {_=plan.Calls.Add(method.Header);_=plan.References.Add(method);scope.Sites.Add(EffectCallSite(method,handled));}
             | _ => ();
           }
           null
         });
       }
-      scan(plan.Body,SCG.HashSet());
+      scan(plan.Body,SCG.HashSet(),plan);
       lowering.methods[plan.Method.Header]=plan;
       manager.Incremental?.OnUserMacro();
     });
@@ -113,7 +182,7 @@ internal sealed class EffectLowering
   }
 
   public static Flush(manager : ManagerClass) : void
-  {mutable lowering;when(instances.TryGetValue(manager,out lowering)) lowering.Flush();}
+  {For(manager).Flush();}
 
   public static HasPending(manager : ManagerClass) : bool
   {
@@ -130,6 +199,19 @@ internal sealed class EffectLowering
 
   EntryName(method : IMethod) : string
   {
+    when(!(method is MethodBuilder))
+    {
+      def inherited=ForeignEntry(method);
+      when(inherited!=null) return inherited.Name;
+    }
+    // The computation uses the same CLR dispatch slot as the source method.
+    // Owner-specific names would turn an override into an unrelated method.
+    match(method)
+    {
+      | source is MethodBuilder when source.OverriddenMethod!=null =>
+        return EntryName(source.OverriddenMethod);
+      | _ => ();
+    }
     mutable hash=0xcbf29ce484222325UL;
     def key=Incremental.Key(method) ?? method.DeclaringType.FullName+"."+method.Name;
     foreach(character in key) hash=unchecked((hash ^ (character :> ulong))*0x100000001b3UL);
@@ -138,7 +220,14 @@ internal sealed class EffectLowering
 
   Declare(plan : EffectMethodPlan) : void
   {
+    when(plan.Entry!=null) return;
     def method=plan.Method;
+    mutable parent : EffectMethodPlan=null;
+    when(method.OverriddenMethod!=null && methods.TryGetValue(method.OverriddenMethod.Header,out parent)
+      && (parent.Effects.Count>0 || parent.HasHandlers || parent.HasCallableCalls))
+      Declare(parent);
+    def parentEntry=if(parent!=null) parent.Entry else
+      if(method.OverriddenMethod!=null) ForeignEntry(method.OverriddenMethod) else null;
     when(method.IsConstructor || method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal))
     {
       Message.Error(method.Location,"this resumable signature needs an effect-aware construction or ref/out boundary");
@@ -150,14 +239,23 @@ internal sealed class EffectLowering
     def arguments=method.Header.Parameters.Map(parameter=>
       <[ parameter: $(parameter.Name : dyn) : $(substitution.Apply(parameter.Type.Fix()) : typed) ]>);
     def name=EntryName(method);
-    unless(owner.LookupMember(name).IsEmpty)
+    when(owner.LookupMember(name).Exists(member=>member.DeclaringType==owner))
     {Message.Error(method.Location,"the generated effect entry collides with an existing member: "+name);return;}
     owner.forced_typarms=parameters;
-    def declaration=if(method.IsStatic)
+    def declaration=if(owner.IsInterface)
+      <[ decl: $(name : dyn)(..$arguments) : Nemerle.effect_runtime.EffectStep; ]>
+      else if(method.HasAbstractBody)
+      <[ decl: public abstract $(name : dyn)(..$arguments) : Nemerle.effect_runtime.EffectStep; ]>
+      else if(method.IsStatic)
       <[ decl: public static $(name : dyn)(..$arguments) : Nemerle.effect_runtime.EffectStep {} ]>
+      else if(parentEntry!=null)
+        <[ decl: public override $(name : dyn)(..$arguments) : Nemerle.effect_runtime.EffectStep {} ]>
+      else if(method.Attributes %&& NemerleModifiers.Virtual)
+        <[ decl: public virtual $(name : dyn)(..$arguments) : Nemerle.effect_runtime.EffectStep {} ]>
       else <[ decl: public $(name : dyn)(..$arguments) : Nemerle.effect_runtime.EffectStep {} ]>;
     declaration.Location=method.Location.AsGenerated();
     plan.Entry=owner.DefineDeferredMember(declaration) :> MethodBuilder;
+    plan.Entry.SourceEffectsTransport=true;
     owner.DoBeforeFinalization(()=>
     {
       def marker=Lookup(["Nemerle","Internal","EffectComputationAttribute"]);
@@ -171,7 +269,8 @@ internal sealed class EffectLowering
       def values : array[object]=array[names : object];
       manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),System.Reflection.Emit.CustomAttributeBuilder(constructor,values));
       def feature=Lookup(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]);
-      foreach(member in if(plan.Resumable) [method,plan.Entry] else [plan.Entry])
+      def callableBoundary=plan.HasCallableCalls && method.ReturnType.Fix() is FixedType.Fun;
+      foreach(member in if(plan.Resumable || callableBoundary) [method,plan.Entry] else [plan.Entry])
         manager.Hierarchy.ClrEmitter.SetAttribute(member.GetMethodBase(),
           manager.AttributeCompiler.MakeEmittedAttribute(feature.SystemType,"NemerleEffects"));
     });
@@ -257,7 +356,7 @@ internal sealed class EffectLowering
     mutable plan;
     mutable entry : IMethod=null;
     if(methods.TryGetValue(method.Header,out plan))
-    {when(plan.Resumable) entry=plan.Entry;}
+    {entry=plan.Entry;}
     else
     {
       entry=ForeignEntry(method);
@@ -304,18 +403,45 @@ internal sealed class EffectLowering
       match(node)
       {
         | TExpr.HandleEffect => second.LowerGenerated(EffectCps(typer,Computation).RunComplete(node,owner),owner)
-        | TExpr.DefFunctionsIn(functions,rest) =>
-          foreach(function in functions)
-            match(function.body)
-            { | FunBody.Typed(child) => function.body=FunBody.Typed(NativeMasks(child,function,typer,second)); | _ => (); }
-          TExpr.DefFunctionsIn(node.Type,functions,NativeMasks(rest,owner,typer,second))
+        | TExpr.DefFunctionsIn =>
+          second.LowerGenerated(EffectCps(typer,Computation).RunComplete(node,owner),owner)
         | _ => null
       })
   }
 
   Flush() : void
   {
-    when(draining || methods.Count==0 || Message.SeenError) return;
+    when(draining || Message.SeenError) return;
+    // Bodyless declarations never enter the body-typing queue. Discover them
+    // through call sites and implementation relationships before propagation.
+    def declarations : SCG.Stack[IMethod]=SCG.Stack();
+    manager.Hierarchy.Iter(owner=>
+      foreach(method is MethodBuilder in owner.GetDirectMembers())
+        when(method.HasAbstractBody && !method.SourceEffectsTransport)
+          declarations.Push(method));
+    foreach(plan in methods.Values)
+    {
+      // A virtual body's current footprint is narrower than the slot's
+      // contract. Calls through that slot must also support future overrides.
+      when(plan.Method.Attributes %&& NemerleModifiers.Virtual && !plan.Method.IsFinal)
+        plan.Effects.UnionWith(Nemerle.Compiler.effect_analysis.EffectAnalysis.DispatchEffects(manager,plan.Method));
+      foreach(parent in plan.Method.InheritedContractMethods) declarations.Push(parent);
+      foreach(reference in plan.References) declarations.Push(reference);
+    }
+    while(declarations.Count>0)
+      match(declarations.Pop())
+      {
+        | method is MethodBuilder when method.HasAbstractBody && !methods.ContainsKey(method.Header) =>
+          def effects=Nemerle.Compiler.effect_analysis.EffectAnalysis.DispatchEffects(manager,method);
+          when(effects.Count>0)
+          {
+            def declaration=EffectMethodPlan(method);
+            declaration.Effects.UnionWith(effects);
+            methods[method.Header]=declaration;scopes[method.Header]=declaration;
+            foreach(parent in method.InheritedContractMethods) declarations.Push(parent);
+          }
+        | _ => ();
+      }
     def plans : SCG.List[EffectMethodPlan]=SCG.List();
     foreach(plan in methods.Values) unless(plan.Lowered) plans.Add(plan);
     when(plans.Count==0) return;
@@ -326,26 +452,69 @@ internal sealed class EffectLowering
       while(changed)
       {
         changed=false;
-        foreach(plan in methods.Values)
+        foreach(plan in scopes.Values)
+        {
+          // Nested resumable functions need computation entries, without
+          // attributing their eventual execution effects to their factory.
+          foreach(child in plan.Children)
+            when(!plan.HasCallableCalls && (child.Effects.Count>0 || child.HasCallableCalls || child.HasHandlers))
+            {plan.HasCallableCalls=true;changed=true;}
           foreach(site in plan.Sites)
           {
             mutable target;
             mutable effects : SCG.HashSet[string]=null;
-            if(methods.TryGetValue(site.Method.Header,out target)) effects=target.Effects;
-            else when(ForeignEntry(site.Method)!=null) _=foreignEffects.TryGetValue(site.Method,out effects);
+            if(scopes.TryGetValue(site.Header,out target)) effects=target.Effects;
+            else when(site.Method!=null && ForeignEntry(site.Method)!=null)
+            {
+              _=foreignEffects.TryGetValue(site.Method,out effects);
+              unless(plan.HasCallableCalls) {plan.HasCallableCalls=true;changed=true;}
+            }
+            when(target!=null && target.HasCallableCalls && !plan.HasCallableCalls)
+            {plan.HasCallableCalls=true;changed=true;}
             when(effects!=null)
               foreach(effect in effects)
                 when(!site.Handled.Contains(effect) && plan.Effects.Add(effect)) changed=true;
           }
+        }
+        // Even a pure override needs the computation slot when the base
+        // method can suspend. Its native wrapper alone cannot implement it.
+        foreach(plan in plans)
+        {
+          foreach(contract in plan.Method.InheritedContractMethods)
+          {
+            mutable parent;
+            when(methods.TryGetValue(contract.Header,out parent)
+              && (parent.Effects.Count>0 || parent.HasHandlers || parent.HasCallableCalls)
+              && !plan.HasCallableCalls)
+            {plan.HasCallableCalls=true;changed=true;}
+            when(!(contract is MethodBuilder) && ForeignEntry(contract)!=null && !plan.HasCallableCalls)
+            {plan.HasCallableCalls=true;changed=true;}
+          }
+        }
       }
       foreach(plan in plans)
       {
         plan.Resumable=plan.Effects.Count>0;
-        when(plan.Resumable || plan.HasHandlers && !plan.Method.IsConstructor) Declare(plan);
+        when(plan.Resumable || (plan.HasHandlers || plan.HasCallableCalls) && !plan.Method.IsConstructor) Declare(plan);
       }
       when(Message.SeenError) return;
       foreach(plan in plans)
+        when(plan.Entry!=null)
+          foreach((owner,contract) in plan.Method.ImplementedMethods)
+          {
+            mutable declaration;
+            def entry=if(methods.TryGetValue(contract.Header,out declaration)) declaration.Entry
+              else ForeignEntry(contract);
+            when(entry!=null)
+              plan.Entry.ImplementedMethods=(owner,entry)::plan.Entry.ImplementedMethods;
+          }
+      foreach(plan in plans)
       {
+        when(plan.Method.HasAbstractBody)
+        {plan.Entry?.Compile();plan.Lowered=true;continue;}
+        mutable previousState=manager.Typing;
+        def previousErrors=plan.State.ErrorCount;
+        def previousWarnings=plan.State.WarningCount;
         manager.UseTypingState(plan.State);
         try
         {
@@ -354,6 +523,7 @@ internal sealed class EffectLowering
             mutable helper=plan.Entry;
             def typer=manager.ComponentsFactory.CreateTyper(helper);
             def second=Typer2(helper.DeclaringType :> TypeBuilder,helper,typer);
+            second.GeneratedReplay=true;
             def cps=EffectCps(typer,Computation);
             foreach(parameter in helper.Header.Parameters)
             {
@@ -363,26 +533,61 @@ internal sealed class EffectLowering
             Nemerle.Collections.NList.Iter2(plan.Method.Header.Parameters,helper.Header.Parameters,
               (source,target)=>cps.BindLocal(source.Declaration,target.Declaration));
             helper.Header.body=FunBody.Typed(cps.Complete(plan.Body,helper.Header));
+            when(Message.SeenError) continue;
             second.Run();
+            when(Message.SeenError) continue;
             def third=Typer3(helper,typer,second);
-            third.ApplySubstitution(plan.Substitution);
+            third.ApplySubstitution(plan.Substitution,plan.Method.Header.TypeParameters);
             third.Run();
+            when(Message.SeenError) continue;
             helper.Compile();
             plan.Method.Header.body=FunBody.Typed(Wrapper(plan));
             plan.Method.Header.closure_vars=[];
             plan.Method.Header.children_funs=[];
             plan.Method.Header.has_1st_class_child=false;
+            foreach(parameter in plan.Method.Header.Parameters)
+              parameter.Declaration.InClosure=false;
           }
-          else when(plan.HasHandlers)
+          else when(plan.HasHandlers || plan.HasCallableCalls)
             plan.Method.Header.body=FunBody.Typed(NativeMasks(plan.Body,plan.Method.Header,plan.Typer,plan.Second));
+          when(Message.SeenError) continue;
           Typer3(plan.Method,plan.Typer,plan.Second).Run();
+          when(Message.SeenError) continue;
           plan.Method.SourceEffectsPending=false;
           plan.Method.CompileAfterTyping();
           plan.Lowered=true;
         }
-        finally {manager.UseTypingState(null);}
+        finally
+        {
+          manager.UseTypingState(previousState);
+          // A parallel method's initial diagnostics were counted at Commit.
+          // Lowering runs later in that same typing state: publish only its
+          // new diagnostics, or errors can leave empty methods in a successful
+          // compilation while the compilation-wide count remains zero.
+          when(previousState : object != plan.State)
+          {
+            previousState.ErrorCount+=plan.State.ErrorCount-previousErrors;
+            previousState.WarningCount+=plan.State.WarningCount-previousWarnings;
+          }
+        }
       }
     }
-    finally {draining=false;}
+    finally
+    {
+      draining=false;
+      unless(Message.SeenError)
+        foreach(obligation in deferredSlots)
+          foreach(slot in obligation.Value)
+            unless(obligation.Key.GetDirectMembers().Exists(member=>
+              match(member)
+              {
+                | entry is MethodBuilder when entry.SourceEffectsTransport =>
+                  entry.Name==slot.Name || entry.ImplementedMethods.Exists(pair=>
+                    pair[1].Name==slot.Name && pair[1].DeclaringType==slot.DeclaringType)
+                | _ => false
+              }))
+              Message.Error(obligation.Key.Location,"the deferred effect computation slot was not implemented: "+slot.Name);
+      deferredSlots.Clear();
+    }
   }
 }

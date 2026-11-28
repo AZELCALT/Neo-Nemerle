@@ -76,6 +76,48 @@ cases = [
     ('owned-field-exclusive-borrow', owned +
      'Run():void {decl box[Owner]:Bundle=Bundle();{decl edit[Writer]:array[int]=box.Values;edit[0]=43;}'
      'System.Console.WriteLine(box.Values[0]);}Run();', '43', None),
+    ('owned-index-exclusive-scalar',
+     'Run():void {decl values[Owner]:array[int]=array[1,2];'
+     '{decl edit[Writer]:int=values[0];edit=42;}'
+     'System.Console.WriteLine(values[0]);}Run();', '42', None),
+    ('owned-index-exclusive-selection',
+     'Run():void {decl values[Owner]:array[int]=array[1,2];mutable index=0;'
+     '{decl edit[Writer]:int=values[index];index=1;edit=42;}'
+     'System.Console.WriteLine(values[0]);System.Console.WriteLine(values[1]);}Run();', '42\n2', None),
+    ('owned-index-exclusive-once',
+     'Run():void {decl values[Owner]:array[int]=array[1];mutable calls=0;'
+     'def Index():int {calls++;0}'
+     '{decl edit[Writer]:int=values[Index()];edit=41;edit=42;}'
+     'System.Console.WriteLine(values[0]);System.Console.WriteLine(calls);}Run();', '42\n1', None),
+    ('owned-index-exclusive-disjoint',
+     'Run():void {decl values[Owner]:array[int]=array[1,2];'
+     '{decl first[Writer]:int=values[0];decl second[Writer]:int=values[1];first=40;second=2;}'
+     'System.Console.WriteLine(values[0]+values[1]);}Run();', '42', None),
+    ('owned-index-exclusive-overlap',
+     'Run():void {decl values[Owner]:array[int]=array[1,2];mutable index=0;'
+     'decl first[Writer]:int=values[index];decl second[Writer]:int=values[0];first=40;second=2;}Run();',
+     None, 'an exclusive borrow is still active'),
+    ('owned-index-exclusive-selection-replace-reject',
+     'Run():void {decl values[Owner]:array[int]=array[1];'
+     'def Index():int {values=array[2];0}'
+     'decl edit[Writer]:int=values[Index()];edit=42;}Run();',
+     None, 'while it is borrowed'),
+    ('owned-index-exclusive-nested',
+     'Run():void {decl values[Owner]:array[array[int]]=array[array[1],array[2]];'
+     '{decl edit[Writer]:array[int]=values[0];edit[0]=42;}'
+     'System.Console.WriteLine(values[0][0]);}Run();', '42', None),
+    ('owned-index-exclusive-published-reject',
+     'class Published {public static mutable Alias:Published;public mutable Value:int;'
+     'public this() {Alias=this;}}'
+     'Run():void {decl values[Owner]:array[Published]=array[Published()];'
+     'decl edit[Writer]:Published=values[0];edit.Value=42;}Run();',
+     None, 'exclusive storage has not been established'),
+    ('owned-index-exclusive-cleanup',
+     'class Resource:System.IDisposable {public static mutable Drops:int;public this() {}'
+     'public Dispose():void {Drops++;}}'
+     'Run():void {decl values[Owner]:array[Resource]=array[Resource()];'
+     '{decl edit[Writer]:Resource=values[0];edit=Resource();System.Console.WriteLine(Resource.Drops);}}'
+     'Run();System.Console.WriteLine(Resource.Drops);', '1\n2', None),
     ('owned-field-exclusive-overlap', owned +
      'Run():void {decl box[Owner]:Bundle=Bundle();decl edit[Writer]:array[int]=box.Values;'
      'System.Console.WriteLine(box.Values[0]);edit[0]=43;}Run();', None, 'an exclusive borrow is still active'),

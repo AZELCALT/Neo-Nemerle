@@ -214,6 +214,36 @@ effects still count. Handling `Ask` does not hide console output performed by
 its clause. Operations performed by a clause are handled by enclosing handlers;
 resuming the suspended body re-enters the deep handler.
 
+## Calls through interfaces and base classes
+
+A handler also surrounds operations performed by the implementation selected
+through an interface or virtual method:
+
+```nemerle
+effect Ask { def ask():int; }
+interface Reader { Read():int \ effect{Ask}; }
+class Derived : Reader
+{
+  public Read():int { perform Ask.ask()+40 }
+}
+ReadThrough(value:Reader):int { value.Read() }
+
+System.Console.WriteLine(
+  handle { ReadThrough(Derived()) }
+  with { Ask.ask(resume) => resume(2) });
+```
+
+```text
+42
+```
+
+The same rule applies to abstract base methods and overrides. An implementation
+may use fewer effects than its inherited contract. Leaving the override
+unannotated inherits that allowance; writing an explicit formula still checks
+that formula against its body. Nemerle libraries preserve the dispatch contract
+for separately compiled implementations. C# entry points still need the ordinary
+wrappers described below.
+
 ## Resuming more than once, or not at all
 
 A resumption can run the rest of the computation more than once:
@@ -263,6 +293,41 @@ resumed branches have their own cleanup activations. A handler is not an
 exception catch block: its clause decides whether and how to continue the
 suspended source computation.
 
+## Keeping a resumption
+
+A handler can save its resumption and call it after the original handler clause
+returns. Each invocation reinstates the handled continuation:
+
+```nemerle
+effect Ask { def ask():int; }
+
+Run():void
+{
+  mutable saved:int->int=value=>value;
+  _=handle { perform Ask.ask()+1 }
+    with { Ask.ask(resume)=>{ saved=resume; 0; } };
+  System.Console.WriteLine(saved(41));
+  System.Console.WriteLine(saved(42));
+}
+Run();
+```
+
+```text
+42
+43
+```
+
+The clause initially returns `0`, abandoning that invocation's branch. Saving
+`resume` keeps the continuation available for later calls. A saved resumption
+retains the handled region; operations outside that region use the handlers
+active at its new call site. Forwarding it through a Nemerle helper preserves
+that behavior.
+
+Resuming does not copy shared user cells or permit duplication of live affine
+bindings. The compiler checks those ownership boundaries separately. General
+returned function values and their library boundaries still have the validation
+limits listed below.
+
 ## Libraries and C# callers
 
 Nemerle libraries preserve effect requirements for Nemerle callers. For C#,
@@ -306,12 +371,25 @@ things even when a library uses all three.
 ## Current boundaries
 
 The source/script paths above, deep calls through separate libraries, and
-ordinary C# wrappers have execution checks. Escaping resumptions and resumable
-local functions still need their callable escape contracts. Resumable
-construction, ref/out signatures and broader virtual/async/iterator dispatch
-have additional implementation or validation work. Ordinary CLR ref/out calls
-are separately supported; this restriction concerns retaining a resumable
-computation across such a boundary.
+ordinary C# wrappers have execution checks. Saved multishot resumptions and
+forwarding through helpers pass in source and scripts. Arithmetic, captured-local
+and native-recursive functions, effectful function values with zero, one or two
+arguments and void results, returned closures, instance receivers and generic
+closures have execution checks. Generic callable DLL consumers also pass with
+the producer source removed; C# can call a closed handler wrapper and rejects
+an unmasked effectful factory.
+
+Resumable virtual, interface and abstract calls pass in source and scripts,
+through DLLs with producer source removed, and with implementations compiled
+separately from their contract DLLs. Those checks include multilevel overrides,
+generic methods and base classes, pure implementations, and rejection of missing
+members. Resumable construction, ref/out signatures and async/iterator
+boundaries also have implementation or validation work. Ordinary CLR ref/out calls
+work outside resumable lowering. Inside a handler-bearing method, validation
+found an invalid-IL regression for a native `out` call; the lvalue-preserving
+correction and source/script tests are staged but not yet validated. This is
+separate from supporting a resumable function whose own signature has `ref/out`
+parameters: retaining that storage across suspension still needs a checked lease.
 
 See [the facilities status](14-language-facilities.md) for the current validation
 record. These boundaries do not require annotations on every ordinary function:
