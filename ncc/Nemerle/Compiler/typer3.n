@@ -153,7 +153,7 @@ using Nemerle.Compiler.Utility;
          }
        for qux typer it will hold [E,F,C,D,A,B]
      */
-    accumulated_typarms : list [StaticTypeVar];
+    mutable accumulated_typarms : list [StaticTypeVar];
     #endregion
 
 
@@ -163,7 +163,14 @@ using Nemerle.Compiler.Utility;
       this (null, meth, pt, pt2);
     }
 
-    internal ApplySubstitution(substitution : Subst) : void {current_subst=substitution;}
+    internal ApplySubstitution(substitution : Subst, sourceParameters : list[StaticTypeVar]) : void
+    {
+      current_subst=substitution;
+      // The retained body still names the source method's parameters. Closure
+      // copying must start from those names, then compose their helper mapping;
+      // otherwise a method parameter can leak into a generated class's base.
+      accumulated_typarms=sourceParameters;
+    }
 
 
     this (parent : Typer3, meth : MethodBuilder, pt : Typer = null, pt2 : Typer2 = null)
@@ -220,6 +227,15 @@ using Nemerle.Compiler.Utility;
       when(owned_closure_state==null) return body;
       def receiver=TExpr.This(local_function_type.GetMemType());
       def state=TExpr.FieldMember(receiver.FixedType().TypeOfMember(owned_closure_state),receiver,owned_closure_state);
+      when(current_local_fun.EffectCallableType!=null)
+      {
+        def runtime=match(Manager.CoreEnv.LookupType(["Nemerle","effect_runtime","EffectComputation"]))
+        { | Some(type) => type | _ => Nemerle.Compiler.UtilMacros.ice("missing effect computation runtime") };
+        def guard=SingleMemberLookup(runtime,"OwnedInvocation") :> IMethod;
+        def signature=FixedType.ConstructFunctionType([state.Type,body.Type],body.Type);
+        return TExpr.Call(body.Type,TExpr.StaticRef(signature,runtime.GetMemType() :> FixedType.Class,guard,[]),
+          [Parm(state),Parm(body)],false);
+      }
       def enter=SingleMemberLookup(owned_closure_state.GetMemType().TypeInfo,"Enter") :> IMethod;
       def disposable=match(Manager.CoreEnv.LookupType(["System","IDisposable"]))
       { | Some(type) => type | _ => Nemerle.Compiler.UtilMacros.ice("missing IDisposable") };
@@ -2673,7 +2689,7 @@ using Nemerle.Compiler.Utility;
     EmitIdentityValue(fn : TFunHeader) : TExpr
     {
       Manager.Stats.FirstClassFunctions++;
-      def fn_mtype = FixedType.ConstructFunctionType (fn).DeepFix ();
+      def fn_mtype = FixedType.ConstructFunctionType(fn).DeepFix();
       def fnty = FunctionType.Make (fn_mtype);
       def (parm_types, ret_type) =
         Option.UnSome (fn_mtype.FunReturnTypeAndParms ());
@@ -2735,7 +2751,7 @@ using Nemerle.Compiler.Utility;
 
       def fix_type (t) { FixType (t, subst) }
 
-      def fn_mtype = FixedType.ConstructFunctionType (fn).DeepFix ();
+      def fn_mtype = (fn.EffectCallableType ?? FixedType.ConstructFunctionType(fn)).DeepFix();
       def fnty = FunctionType.Make (fn_mtype);
       def (parm_types, ret_type) =
         Option.UnSome (fn_mtype.FunReturnTypeAndParms ());
@@ -2769,6 +2785,13 @@ using Nemerle.Compiler.Utility;
       def apply_name        = if (ret_type.Fix () is FixedType.Void) "apply_void" else "apply";
       def lambda_name       = Macros.NewSymbol (fn.Name + "_");
       def lambda_base_type  = fix_type (fnty);
+      def compute_name=Macros.NewSymbol("effect_compute");
+      def call_arguments=formal_parms.Map(parameter => <[ $(parameter.PName : name) ]>);
+      def apply_body=if(fn.EffectCallableType==null) <[ {} ]>
+        else if(ret_type.Fix() is FixedType.Void)
+          <[ Nemerle.effect_runtime.EffectComputation.RunVoid(this.$(compute_name : name)(..$call_arguments)) ]>
+        else <[ Nemerle.effect_runtime.EffectComputation.Run.[ $(fix_type(ret_type) : typed) ](
+          this.$(compute_name : name)(..$call_arguments)) ]>;
 
       //Message.Debug ($"lambda: $lambda_name $new_tp : $lambda_base_type");
 
@@ -2776,20 +2799,23 @@ using Nemerle.Compiler.Utility;
         private sealed class $(lambda_name : name) : $(lambda_base_type : typed)
         {
           public override sealed $(apply_name : dyn) (.. $formal_parms) : $(fix_type (ret_type) : typed)
-          {
-          }
+          { $apply_body }
         }
       ]> else <[ decl:
         private sealed class $(lambda_name : name) : $(lambda_base_type : typed), Nemerle.ownership_runtime.IOwnedClosure
         {
-          public override sealed $(apply_name : dyn) (.. $formal_parms) : $(fix_type(ret_type) : typed) {}
+          public override sealed $(apply_name : dyn) (.. $formal_parms) : $(fix_type(ret_type) : typed) { $apply_body }
         }
       ]>;
       def builder = CurrentType.DefineNestedType(declaration,false);
+      when(fn.EffectCallableType!=null)
+        builder.AddImplementedInterface(<[ Nemerle.effect_runtime.IEffectCallable ]>);
       builder.DisableImplicitConstructor();
       builder.forced_typarms = new_tp;
       builder.is_lambda = true;
       builder.FixupDefinedClass();
+      when(fn.EffectCallableType!=null)
+        (SingleMemberLookup(builder,apply_name) :> MethodBuilder).SourceEffectsTransport=true;
 
       def clo_fields = Hashtable();
 
@@ -2828,7 +2854,31 @@ using Nemerle.Compiler.Utility;
           (false, null)
       };
 
-      def the_method = SingleMemberLookup(builder, apply_name) :> MethodBuilder;
+      def the_method = if(fn.EffectCallableType==null) SingleMemberLookup(builder,apply_name) :> MethodBuilder
+        else
+        {
+          def compute=builder.DefineAndReturn(<[ decl:
+            private $(compute_name : name)(..$formal_parms) : Nemerle.effect_runtime.EffectStep {}
+          ]>) :> MethodBuilder;
+          compute.SourceEffectsTransport=true;
+          mutable index=0;
+          def effect_arguments=parm_types.Map(type=>
+          {
+            def position=index;index++;
+            <[ arguments[$(position : int)] :> $(fix_type(type) : typed) ]>
+          });
+          def arity=parm_types.Length;
+          def dispatch=builder.DefineAndReturn(<[ decl:
+            public InvokeEffect(arguments : array[object]) : Nemerle.effect_runtime.EffectStep
+            {
+              when(arguments==null || arguments.Length != $(arity : int))
+                throw System.ArgumentException("The callable argument count is incorrect.");
+              this.$(compute_name : name)(..$effect_arguments)
+            }
+          ]>) :> MethodBuilder;
+          dispatch.SourceEffectsTransport=true;
+          compute
+        };
 
       the_method.PrepareForEmission(fn, subst);
 

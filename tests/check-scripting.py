@@ -9,6 +9,8 @@ import tempfile
 parser = argparse.ArgumentParser()
 parser.add_argument('--toolchain', type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1] / 'boot/coreclr')
 parser.add_argument('--references', type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1] / 'boot/coreclr' / 'references')
+parser.add_argument('--part', choices=('all', 'embedded', 'cli'), default='all',
+                    help='run embedded API checks, CLI/parity checks, or both (default)')
 args = parser.parse_args()
 here = pathlib.Path(__file__).resolve().parent
 work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-scripting-'))
@@ -23,9 +25,12 @@ response.write_text('\n'.join(['-nologo', '-nostdlib+', '-debug:portable', '-tar
     ['-r:"' + str(p.resolve()) + '"' for p in args.references.glob('*.dll')] +
     ['-r:"' + str(work / name) + '"' for name in ('Nemerle.dll', 'Nemerle.Compiler.dll', 'Nemerle.Scripting.dll')] +
     ['"' + str(here / 'ScriptingChecks.cs') + '"']))
-subprocess.run(['dotnet', str(csc), '@' + str(response)], check=True, timeout=60)
-shutil.copy2(work / 'ncc.runtimeconfig.json', work / 'Checks.runtimeconfig.json')
-subprocess.run(['dotnet', str(work / 'Checks.dll'), str(work)], cwd=work, check=True, timeout=120)
+if args.part != 'cli':
+    subprocess.run(['dotnet', str(csc), '@' + str(response)], check=True, timeout=60)
+    shutil.copy2(work / 'ncc.runtimeconfig.json', work / 'Checks.runtimeconfig.json')
+    subprocess.run(['dotnet', str(work / 'Checks.dll'), str(work)], cwd=work, check=True, timeout=120)
+if args.part == 'embedded':
+    raise SystemExit(0)
 
 source = work / 'cli.n'
 source.write_text('args.Length + 40\n')
