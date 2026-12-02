@@ -57,20 +57,45 @@ The duplicate type-flow diagnostic comes from higher-kind call probing typing
 an ordinary receiver before ordinary member binding types it again. Source 70
 reuses that typed receiver and returns immediately on a receiver error; it does
 not suppress diagnostics globally or weaken the tests. Its paired build is
-active in `out/facilities-integration-build-70.log`. Its compiler builds and
+recorded in `out/facilities-integration-build-70.log`. Its compiler builds and
 passes the exact remaining diagnostic regression in default, serial and script
 modes (`out/facilities-receiver-diagnostics70.log`): one primary error, nonzero
-exit, no cascades. The complete type-flow rerun is active in
-`out/facilities-type-flow70-probe.log`; full suite acceptance remains pending.
+exit, no cascades. Its complete 62-case file/script type-flow rerun passes
+(`out/facilities-type-flow70-probe.log`), but does not include the three new
+qualified-name compatibility cases below. The portable-runtime failure remains
+a separate failed gate.
 
 Source 70 is frozen both as 533 core inputs and as a complete 5,640-file snapshot
 (`out/facilities70-input-sources.json`,
 `out/facilities70-bootstrap-sources.json`). It includes the editor and Nitra
 migrations and the expanded bootstrap gate list: all 14 facility scripts formerly
 omitted from normal bootstrap tests are registered, including separate DLL
-dispatch and field-initializer variants. The full source-70 bootstrap is active in
-`out/facilities-self-bootstrap-70.log`, with the full expanded test selection
-and without updating tracked boot binaries. The earlier immutable snapshot 69 does not include these changes.
+dispatch and field-initializer variants. The full source-70 bootstrap fails in its compiler/runtime stage
+(`out/facilities-self-bootstrap-70.log`), before the expanded tests, without
+updating tracked boot binaries. The earlier immutable snapshot 69 does not include these changes.
+
+Source 70 fixes the duplicated diagnostic, but the paired build and full
+self-bootstrap fail compiling the portable runtime: replacing a parsed receiver
+with a typed node changes qualified `list.Nil` / `list.Cons` lookup when a local
+is also named `list`. The bootstrap failure is in its compiler/runtime stage,
+not a completed Nitra or test run. Both source-70 builds are terminal failures;
+the exact diagnostic checks above remain narrower passing evidence.
+
+Source 71 preserves parsed qualified-name lookup and scopes a saved value
+receiver to binding that call's target. Nested probes save and restore the prior
+scope. Three new file/script cases cover list constructors and a static member
+whose type name also names a value. All three pass on paired 69 as files and
+scripts (`out/facilities-qualified-receiver69-baseline.log`) and fail on probe 70
+(`out/facilities-qualified-receiver70/`). Source 71 is frozen and building in
+`out/facilities-integration-build-71.log` and the complete paired build passes,
+including portable runtime and scripting. All three compatibility cases pass as
+files/scripts on probe 71 (`out/facilities-qualified-receiver71.log`), and the
+single-primary diagnostic passes default/serial/script modes
+(`out/facilities-receiver-diagnostics71.log`). Paired 71 is frozen with 211
+artifact hashes in `out/facilities-candidate-71/`. Its combined 34-suite run is
+active in `out/facilities-acceptance71/`, including the expanded 65-case type-flow
+suite; full current-source bootstrap is active in
+`out/facilities-self-bootstrap-71.log`. These complete-run results are pending.
 
 ## Outstanding work
 
