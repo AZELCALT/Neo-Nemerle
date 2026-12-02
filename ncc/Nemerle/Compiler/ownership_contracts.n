@@ -18,6 +18,8 @@ internal sealed class BorrowedResultBinding
 {
   public Index : int;
   public Checked : bool;
+  public mutable Fields : list[string]=[];
+  public mutable ProjectionResolved : bool;
   public this(index : int, checkedContract : bool) { Index=index; Checked=checkedContract; }
 }
 
@@ -38,6 +40,9 @@ internal sealed class OwnershipContracts
   maskMarker : option[TypeInfo];
   masks : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
   borrowedResults : SCG.Dictionary[IMethod,BorrowedResultBinding]=SCG.Dictionary();
+  resolvingProjections : SCG.HashSet[IMethod]=SCG.HashSet();
+  emittedProjections : SCG.HashSet[IMethod]=SCG.HashSet();
+  projectionBodiesReady : SCG.HashSet[IMethod]=SCG.HashSet();
   ownedResults : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
   contracts : SCG.Dictionary[IMethod,list[OwnershipBinding]]=SCG.Dictionary();
   validated : SCG.HashSet[IMethod]=SCG.HashSet();
@@ -247,6 +252,7 @@ internal sealed class OwnershipContracts
           def handle=method.GetMethodBase();
           mutable parameterIndex : option[int]=None();
           mutable checkedContract=false;
+          mutable projection : list[string]=[];
           when(handle!=null)
             foreach(attribute in handle.GetCustomAttributesData())
               match((attribute.AttributeType.FullName ?? "").Replace('+','.'))
@@ -256,24 +262,159 @@ internal sealed class OwnershipContracts
                 | "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute" when attribute.ConstructorArguments.Count==1 =>
                   match(attribute.ConstructorArguments[0].Value)
                   { | name is string when name=="NemerleOwnership" => checkedContract=true; | _ => (); }
+                | "Nemerle.Internal.BorrowedProjectionAttribute" when attribute.ConstructorArguments.Count==1 =>
+                  match(attribute.ConstructorArguments[0].Value)
+                  {
+                    | fields is SCG.IList[System.Reflection.CustomAttributeTypedArgument] when fields.Count>0 && fields.Count<=64 =>
+                      foreach(field in fields)
+                        match(field.Value)
+                        { | name is string when !System.String.IsNullOrEmpty(name) => projection ::= name;
+                          | _ => Message.Error(method.Location,"invalid borrowed projection metadata"); }
+                      projection=projection.Rev();
+                    | _ => Message.Error(method.Location,"invalid borrowed projection metadata");
+                  }
                 | _ => ();
               }
           match(parameterIndex)
           { | Some(index) => result=BorrowedResultBinding(index,checkedContract); | _ => (); }
+          when(result!=null) result.Fields=projection;
       }
       borrowedResults[method]=result;
       result
     }
   }
 
+  // A projected result keeps its actual CLR value. This expression is a
+  // storage-origin recipe for checking and exclusive writeback, never a copy.
+  public Project(source : TExpr, fields : list[string]) : TExpr
+  {
+    mutable value=source;
+    foreach(name in fields)
+    {
+      def candidates=value.Type.TypeInfo.LookupMember(name).Filter(member=>member is IField && !member.IsStatic);
+      when(candidates.Length!=1) return null;
+      mutable field=candidates.Head :> IField;
+      mutable policy=Nemerle.Compiler.ownership_fields.OwnershipFields.For(manager).Get(field);
+      unless(policy!=null && policy.Mode=="owned" && field.Attributes %&& NemerleModifiers.Public) return null;
+      value=TExpr.FieldMember(value.FixedType().TypeOfMember(field),value,field);
+    }
+    value
+  }
+
+  ResolveProjection(method : IMethod) : void
+  {
+    match(method)
+    {
+      | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod =>
+        ResolveProjection(wrapped.OriginalMethod);return;
+      | _ => ();
+    }
+    mutable result=BorrowedResult(method);
+    when(result==null || !(method is MethodBuilder) || result.Index<0 || result.Index>=method.GetParameters().Length) return;
+    when(result.ProjectionResolved || !result.Fields.IsEmpty) return;
+    manager.CheckShared("borrowed field-origin inference");
+    unless(resolvingProjections.Add(method)) return;
+    try
+    {
+      mutable source=method :> MethodBuilder;
+      unless(projectionBodiesReady.Contains(method))
+      {
+        // The callee's second pass can infer this contract once its first pass
+        // supplies a typed body. Do not hold its inference guard across typing.
+        _=resolvingProjections.Remove(method);
+        mutable previous=manager.Typing;
+        try {source.RunBodyTyper();} finally {manager.UseTypingState(previous);}
+        when(result.ProjectionResolved || !result.Fields.IsEmpty) return;
+        unless(projectionBodiesReady.Contains(method)) return;
+        unless(resolvingProjections.Add(method)) return;
+      }
+      match(source.Header.body)
+      {
+        | FunBody.Typed(body) =>
+          result.ProjectionResolved=true;
+          def plan=CheckResult(body,true);
+          mutable aliases : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
+          mutable assigned : SCG.HashSet[LocalValue]=SCG.HashSet();
+          mutable following : SCG.HashSet[LocalValue]=SCG.HashSet();
+          ExprWalker().Walk(body,info=>
+            match(info.Node)
+            {
+              | _ is PExpr => info.Skip();
+              | TExpr.DefValIn(local,value,_) => aliases[local]=value;
+              | TExpr.Assign(TExpr.LocalRef(local),_) => _=assigned.Add(local);
+              | _ => ();
+            });
+          def fields(value : TExpr) : list[string]
+          {
+            match(Ownership.WithoutThrowingConversion(value))
+            {
+              | TExpr.LocalRef(local) =>
+                mutable initializer;
+                if(!aliases.TryGetValue(local,out initializer)) []
+                else
+                {
+                  when(assigned.Contains(local))
+                  {
+                    mutable policy=Ownership.Policy(local,initializer);
+                    // A checked exclusive binding writes its source cell when
+                    // rebound; an ordinary reassigned alias has no fixed origin.
+                    unless(policy!=null && ["shared","exclusive"].Contains(policy.Mode)) return null;
+                  }
+                  unless(following.Add(local)) return null;
+                  try {fields(initializer)} finally {_=following.Remove(local);}
+                }
+              | TExpr.FieldMember(receiver,field) =>
+                def prefix=fields(receiver);
+                if(prefix==null) null else prefix+[field.Name]
+              | TExpr.Call =>
+                mutable projected=BorrowedSource(value);
+                if(projected==null) null else fields(projected)
+              | _ => null
+            }
+          }
+          mutable selected : list[string]=null;
+          foreach(leaf in plan.Leaves)
+          {
+            def path=fields(leaf);
+            when(path==null || path.IsEmpty) return;
+            when(selected!=null && string.Join("/",selected.ToArray())!=string.Join("/",path.ToArray())) return;
+            selected=path;
+          }
+          when(selected==null) return;
+          mutable parameter=source.Header.Parameters.Nth(result.Index).Declaration;
+          mutable projection=Project(TExpr.LocalRef(parameter.Type,parameter),selected);
+          when(projection==null || !Nemerle.Compiler.type_var.TypeVar.StructuralEquals(projection.Type,method.ReturnType)) return;
+          result.Fields=selected;
+          when(emittedProjections.Add(method)) manager.OnCommit(()=>
+            match(manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowedProjectionAttribute"]))
+            {
+              | Some(marker) =>
+                def ctor=marker.SystemType.GetConstructor(array[typeof(array[string])]);
+                def values : array[object]=array[result.Fields.ToArray() : object];
+                manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),System.Reflection.Emit.CustomAttributeBuilder(ctor,values));
+              | _ => Message.Error(method.Location,"the runtime is missing borrowed projection metadata");
+            });
+        | _ => ();
+      }
+    }
+    finally {_=resolvingProjections.Remove(method);}
+  }
+
   public BorrowedSource(expression : TExpr) : TExpr
   {
     match(Ownership.WithoutThrowingConversion(expression))
     {
-      | TExpr.Call(function,arguments,_) =>
-        def contract=CallBorrowedResult(CalledMethod(function));
+      | TExpr.Call(function,arguments,_) as call =>
+        ResolveProjection(CalledMethod(function));
+        mutable contract=CallBorrowedResult(CalledMethod(function));
         if(contract!=null && contract.Checked && contract.Index>=0 && contract.Index<arguments.Length)
-          arguments.Nth(contract.Index).expr else null
+        {
+          mutable projected=Project(arguments.Nth(contract.Index).expr,contract.Fields);
+          when(projected!=null && !Nemerle.Compiler.type_var.TypeVar.StructuralEquals(projected.Type,call.Type))
+          {Message.Error(call.Location,"invalid borrowed projection result type");return null;}
+          projected
+        }
+        else null
       | _ => null
     }
   }
@@ -284,7 +425,7 @@ internal sealed class OwnershipContracts
     {
       | TExpr.Call(function,_,_) =>
         def method=CalledMethod(function);
-        def contract=CallBorrowedResult(method);
+        mutable contract=CallBorrowedResult(method);
         def parameters=if(method==null) [] else Get(method);
         if(contract!=null && contract.Checked && contract.Index>=0 && contract.Index<parameters.Length)
         {
@@ -348,6 +489,7 @@ internal sealed class OwnershipContracts
             | Try_case.Fault => true
           })
         | TExpr.Throw | TExpr.Goto => true
+        | TExpr.FieldMember when borrowed => plan.Leaves ::= expression; true
         | TExpr.Array | TExpr.Tuple | TExpr.LocalRef => plan.Leaves ::= expression; true
         | TExpr.Call(function,_,_) =>
           def method=CalledMethod(function);
@@ -441,8 +583,28 @@ internal sealed class OwnershipContracts
     parameters.Rev()
   }
 
+  public CompleteProjectionBody(method : MethodBuilder) : void
+  {
+    when(BorrowedResult(method)==null) return;
+    manager.CheckShared("borrowed projection body checking");
+    _=projectionBodiesReady.Add(method);
+    ResolveProjection(method);
+    // Header preparation validates index/mode/CLR shape. Only the resolved
+    // second-pass body can establish the projected result's storage type.
+    lock(validated) _=validated.Remove(method);
+    Validate(method);
+  }
+
   Validate(method : IMethod) : void
   {
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowedProjectionAttribute"]))
+    {
+      | Some(marker) =>
+        unless(method.GetModifiers().FindAttributesWithArgs(marker,manager.CoreEnv).IsEmpty)
+          Message.Error(method.Location,"borrowed projection metadata is generated by the compiler");
+      | _ => ();
+    }
+    when(projectionBodiesReady.Contains(method)) ResolveProjection(method);
     lock(validated) unless(validated.Add(method)) return;
     def policies=Get(method);
     when(policies.Exists(policy=>policy!=null) && (method.DeclaringType.IsDelegate || method.Attributes %&& NemerleModifiers.Extern))
@@ -458,7 +620,7 @@ internal sealed class OwnershipContracts
       }
       index++;
     }
-    def borrowed=BorrowedResult(method);
+    mutable borrowed=BorrowedResult(method);
     when(borrowed!=null)
     {
       def parameters=method.GetParameters();
@@ -469,8 +631,12 @@ internal sealed class OwnershipContracts
         def policy=Get(method).Nth(borrowed.Index);
         unless(policy!=null && (policy.Mode=="shared" || policy.Mode=="exclusive"))
           Message.Error(method.Location,"a borrowed result must name a shared or exclusive parameter");
-        unless(Nemerle.Compiler.type_var.TypeVar.StructuralEquals(parameters.Nth(borrowed.Index).Type,method.ReturnType))
-          Message.Error(method.Location,"a borrowed result must preserve its source parameter's type");
+        when(projectionBodiesReady.Contains(method) || (method :> MethodBuilder).HasAbstractBody)
+        {
+          mutable projected=Project(TExpr.DefaultValue(parameters.Nth(borrowed.Index).Type),borrowed.Fields);
+          unless(projected!=null && Nemerle.Compiler.type_var.TypeVar.StructuralEquals(projected.Type,method.ReturnType))
+            Message.Error(method.Location,"a borrowed result must preserve its source parameter's type");
+        }
       }
       def source=method :> MethodBuilder;
       unless(CanTransfer(method) && !source.HasAsyncBody
@@ -531,10 +697,11 @@ internal sealed class OwnershipContracts
         {
           when(ReturnsOwned(method)!=ReturnsOwned(inherited))
             Message.Error(method.Location,"an implementation must preserve the owned result contract of `" + inherited.Name + "'");
-          def borrowed=BorrowedResult(method);
-          def inheritedBorrowed=BorrowedResult(inherited);
+          mutable borrowed=BorrowedResult(method);
+          mutable inheritedBorrowed=BorrowedResult(inherited);
           when((borrowed==null)!=(inheritedBorrowed==null)
-               || borrowed!=null && inheritedBorrowed!=null && borrowed.Index!=inheritedBorrowed.Index)
+               || borrowed!=null && inheritedBorrowed!=null && (borrowed.Index!=inheritedBorrowed.Index
+                 || string.Join("/",borrowed.Fields.ToArray())!=string.Join("/",inheritedBorrowed.Fields.ToArray())))
             Message.Error(method.Location,"an implementation must preserve the borrowed result contract of `" + inherited.Name + "'");
           when(IsOwnershipMask(method)!=IsOwnershipMask(inherited))
             Message.Error(method.Location,"an implementation must preserve the CLR ownership mask of `" + inherited.Name + "'");

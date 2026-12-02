@@ -2,6 +2,7 @@
 """Execute source effects through virtual, abstract and interface dispatch."""
 import argparse
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ cases = {
 
 }
 cases['pure-interface'] = cases['interface'].replace('perform Ask.ask()+40', '42')
+cases['sealed-interface'] = cases['interface'].replace('class Derived', 'sealed class Derived')
+cases['sealed-pure-interface'] = cases['sealed-interface'].replace('perform Ask.ask()+40', '42')
 cases['pure-abstract'] = cases['abstract'].replace('perform Ask.ask()+40', '42')
 cases['generic-owner'] = 'class Base[T] {public virtual Read(value:T):int \\ effect{Ask} {perform Ask.ask()}} class Derived:Base[int] {public override Read(value:int):int {perform Ask.ask()+40}} ReadThrough(value:Base[int]):int {value.Read(0)} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});'
 p = argparse.ArgumentParser(description=__doc__)
@@ -41,9 +44,10 @@ for name in ([] if a.negative_only else a.case or cases):
         assert separator, name
         implementation = ''
         if a.external_implementation:
-            declarations, derived, implementation = declarations.partition('class Derived')
+            derived = re.search(r'(?:sealed\s+)?class Derived', declarations)
             assert derived, name
-            implementation = derived + implementation
+            implementation = declarations[derived.start():]
+            declarations = declarations[:derived.start()]
         declarations = declarations.replace('class ', 'public class ').replace('interface ', 'public interface ')
         declarations = declarations.replace('ReadThrough(value:', 'public ReadThrough(value:')
         producer = work / 'dispatch_contract.n'

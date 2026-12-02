@@ -320,6 +320,7 @@ internal sealed class OwnershipSelection
   public Captures : SCG.List[LocalValue*TExpr]=SCG.List();
   public Accesses : SCG.Dictionary[TExpr,TExpr]=SCG.Dictionary();
   public mutable Value : TExpr;
+  public mutable Place : TExpr;
 }
 
 internal sealed class OwnershipExit
@@ -465,18 +466,24 @@ internal sealed class OwnershipChecker
     Nemerle.Compiler.ownership_places.OwnershipPlace(source,place.Receiver,path,place.Value,place.Field)
   }
 
-  SelectIndex(local : LocalValue, value : TExpr) : TExpr
+  SelectIndex(local : LocalValue, value : TExpr, invocation : TExpr = null) : TExpr
   {
     mutable selection;
-    when(selections.TryGetValue(local,out selection)) return selection.Value;
+    when(selections.TryGetValue(local,out selection)) return selection.Place;
     selection=OwnershipSelection();
     def capture(expression : TExpr) : TExpr
     {
       def owner=local.DefinedIn;
       def saved=LocalValue(owner,Util.tmpname("ownership_selection"),expression.Location,expression.Type,LocalValue.Kind.Plain(),false);
+      saved.OwnershipEvaluationOrigin=expression;
       saved.Register();saved.UseFrom(owner);
       when(local.InClosure)
-      {saved.InClosure=true;owner.closure_vars ::= saved;foreach(user in local.UsedIn) saved.UseFrom(user);}
+      {
+        saved.InClosure=true;
+        match((owner::owner.GetParents()).Rev().Find(header=>header.closure_vars.Contains(local)))
+        { | Some(holder) => holder.closure_vars ::= saved; | _ => owner.closure_vars ::= saved; }
+        foreach(user in local.UsedIn) saved.UseFrom(user);
+      }
       selection.Captures.Add((saved,expression));
       TExpr.LocalRef(expression.Location,saved.Type,saved)
     }
@@ -498,7 +505,35 @@ internal sealed class OwnershipChecker
         | _ => raw
       }
     }
+    if(invocation!=null)
+    {
+      match(Ownership.WithoutThrowingConversion(invocation))
+      {
+        | TExpr.Call as call =>
+          mutable contract=contracts.CallBorrowedResult(contracts.CalledMethod(call.func));
+          when(call.parms.Exists(argument=>argument.kind!=ParmKind.Normal))
+          {
+            Message.Error(call.Location,"an indexed borrowed-result call with ref/out arguments needs a checked storage-address capture");
+            return value;
+          }
+          def function=match(Ownership.Strip(call.func))
+          {
+            | TExpr.MethodRef(receiver,method,types,nonvirtual) =>
+              TExpr.MethodRef(call.func.Type,capture(receiver),method,types,nonvirtual) : TExpr
+            | _ => call.func
+          };
+          def arguments=call.parms.Map(argument=>Parm(argument.kind,capture(argument.expr),argument.name,argument.required_type));
+          def prepared=TExpr.Call(call.Location,call.Type,function,arguments,call.is_tail);
+          def preserved=call.Walk(_=>prepared);
+          selection.Value=capture(invocation.Walk(node=>if(System.Object.ReferenceEquals(node,call)) preserved else null));
+          selection.Place=contracts.Project(arguments.Nth(contract.Index).expr,contract.Fields);
+          selections[local]=selection;
+          return selection.Place;
+        | _ => Message.Error(invocation.Location,"an indexed borrowed result requires a direct checked call");return value;
+      }
+    }
     selection.Value=select(value);
+    selection.Place=selection.Value;
     selections[local]=selection;
     selection.Value
   }
@@ -961,7 +996,8 @@ internal sealed class OwnershipChecker
         // The typed macro envelope records syntax provenance, not a different
         // storage location. Keep an actual lvalue for rebinding and cleanup.
         when(pathBorrow && policy.Mode=="exclusive")
-          pathAliases[local]=if(IndexedPath(initializer)) SelectIndex(local,initializer) else Ownership.Strip(initializer);
+          pathAliases[local]=if(IndexedPath(initializer)) SelectIndex(local,initializer,
+            if(borrowedSource==null) null else value) else Ownership.Strip(initializer);
         if (policy.Mode == "shared") _ = original.Readers.Add(local);
         else _ = original.Writers.Add(local);
       }
@@ -997,6 +1033,8 @@ internal sealed class OwnershipChecker
   resultSlots : SCG.HashSet[LocalValue]=SCG.HashSet();
   borrowedResultLeaves : SCG.HashSet[TExpr]=SCG.HashSet();
   mutable borrowedResultSource : LocalValue;
+  mutable borrowedResultFields : list[string];
+  mutable borrowedReturnLoan : LocalValue;
 
   Visit(expression : TExpr, acceptOwnedResult : bool = false, ownAggregate : bool = false) : void
   {
@@ -1015,7 +1053,9 @@ internal sealed class OwnershipChecker
         {
           Visit(node,true,!borrowed);
           def returnedSource=if(borrowed && contracts!=null) contracts.BorrowedSource(node) else null;
-          mutable source=Ownership.IdentitySource(if(returnedSource==null) node else returnedSource);
+          mutable returnedPlace=Place(if(returnedSource==null) node else returnedSource);
+          mutable source=if(returnedPlace==null) null else returnedPlace.Root;
+          mutable returnedPath=if(returnedPlace==null) [] else returnedPlace.Path;
           mutable state : OwnershipState=null;
           if(borrowed)
           {
@@ -1024,9 +1064,27 @@ internal sealed class OwnershipChecker
               else if(source!=null && facts.TryGetValue(source,out state)) state.Policy.Mode else null;
             when(borrowedResultSource!=null && borrowedResultSource.BindingOwnership!=null && borrowedResultSource.BindingOwnership.Mode=="exclusive" && returnedMode!="exclusive")
               Message.Error(node.Location,"an exclusive result cannot be returned through a shared borrow");
-            while(source!=null && facts.TryGetValue(source,out state) && state.Source!=null) source=state.Source;
+            while(source!=null && facts.TryGetValue(source,out state) && state.Source!=null)
+            {returnedPath=(state.SourcePath ?? [])+returnedPath;source=state.Source;}
             unless(source!=null && borrowedResultSource!=null && source.Id==borrowedResultSource.Id)
               Message.Error(node.Location,"a borrowed result must refer to its declared source parameter");
+            when(borrowedResultSource!=null)
+            {
+              mutable expected=contracts.Project(TExpr.LocalRef(borrowedResultSource.Type,borrowedResultSource),borrowedResultFields ?? []);
+              mutable expectedPlace=if(expected==null) null else Place(expected);
+              unless(expectedPlace!=null && string.Join("/",expectedPlace.Path.ToArray())==string.Join("/",returnedPath.ToArray()))
+                Message.Error(node.Location,"a borrowed result must preserve its checked field origin");
+              when(borrowedReturnLoan!=null && expectedPlace!=null && source!=null && facts.TryGetValue(source,out state))
+              {
+                // The result value is selected before finally clauses run.
+                // Keep its loan live through those clauses so the selected
+                // origin cannot be replaced on the way out of this method.
+                mutable loan=facts[borrowedReturnLoan];
+                loan.Availability=1;
+                if(loan.Policy.Mode=="exclusive") _=state.Writers.Add(borrowedReturnLoan);
+                else _=state.Readers.Add(borrowedReturnLoan);
+              }
+            }
           }
           else if(MovePlace(Place(node))) ()
           else if(source!=null && facts.TryGetValue(source,out state)) Move(source,node.Location);
@@ -1274,7 +1332,7 @@ internal sealed class OwnershipChecker
             when(!System.Object.ReferenceEquals(node,acceptedCall) && !acceptedResults.Contains(node))
               Message.Error(node.Location,"an owned result must go directly into an owned binding or assignment");
           }
-          def borrowedContract=if(method==null) null else contracts.CallBorrowedResult(method);
+          mutable borrowedContract=if(method==null) null else contracts.CallBorrowedResult(method);
           when(borrowedContract!=null)
           {
             unless(borrowedContract.Checked && contracts.CanTransfer(method) && contracts.BorrowedSource(node)!=null)
@@ -1596,7 +1654,7 @@ internal sealed class OwnershipChecker
     when (exceptions != null) exceptions.Add(CopyFacts());
   }
 
-  public Run(body : TExpr, parameters : list[LocalValue] = null, results : list[TExpr] = null, slots : list[LocalValue] = null, borrowedLeaves : list[TExpr] = null, borrowedSource : LocalValue = null, proveParameters : bool = true, initializingType : TypeInfo = null) : TExpr
+  public Run(body : TExpr, parameters : list[LocalValue] = null, results : list[TExpr] = null, slots : list[LocalValue] = null, borrowedLeaves : list[TExpr] = null, borrowedSource : LocalValue = null, proveParameters : bool = true, initializingType : TypeInfo = null, borrowedFields : list[string] = null) : TExpr
   {
     this.initializingType=initializingType;
     unless(proveParameters) unprovenParameters.UnionWith(parameters ?? []);
@@ -1604,6 +1662,11 @@ internal sealed class OwnershipChecker
     resultSlots.UnionWith(slots ?? []);
     borrowedResultLeaves.UnionWith(borrowedLeaves ?? []);
     borrowedResultSource=borrowedSource;
+    borrowedResultFields=borrowedFields;
+    when(borrowedSource!=null && borrowedSource.BindingOwnership!=null
+      && borrowedFields!=null && !borrowedFields.IsEmpty)
+      borrowedReturnLoan=LocalValue(borrowedSource.DefinedIn,Util.tmpname("borrowed_return_loan"),
+        body.Type,LocalValue.Kind.Plain(),false);
     foreach(parameter in parameters ?? []) policies[parameter]=parameter.BindingOwnership;
     ExprWalker().Walk(body,info =>
       match(info.Node)
@@ -1623,6 +1686,13 @@ internal sealed class OwnershipChecker
       facts.Clear(); aliases.Clear(); pathAliases.Clear(); jumps.Clear(); labels.Clear(); labelScopes.Clear();
       foreach(parameter in parameters ?? [])
         facts[parameter]=OwnershipState(parameter.BindingOwnership,null,parameter.BindingOwnership.Mode=="exclusive" || Ownership.ScalarType(parameter.Type));
+      when(borrowedReturnLoan!=null)
+      {
+        mutable loan=OwnershipState(borrowedResultSource.BindingOwnership,borrowedResultSource,false);
+        mutable selected=Place(contracts.Project(TExpr.LocalRef(borrowedResultSource.Type,borrowedResultSource),borrowedResultFields));
+        loan.SourcePath=selected.Path;loan.Availability=0;
+        facts[borrowedReturnLoan]=loan;
+      }
       reachable = true;
       Visit(body);
       when(reachable) EscapeResult(body);
