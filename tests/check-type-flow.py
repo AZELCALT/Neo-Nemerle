@@ -27,6 +27,25 @@ YES = 'System.Environment.GetCommandLineArgs().Length > 0'   # true, as the comp
 AWAIT = 'await System.Threading.Tasks.Task.Yield();\n'
 # (name, source, expected output, or the text of the expected error)
 cases = [
+    ('variant-array-subtype-join',
+     'using Nemerle.Imperative;public variant Item {public Value:int=42;| Leaf | Marker}'
+     'Run():void {mutable values:array[Item]=array[Item.Leaf()];'
+     'for(mutable i=0;i<values.Length;i++) {mutable item=values[i];'
+     'when(item is Item.Marker) ();System.Console.WriteLine(item.Value);}}Run();', '42', None),
+    ('variant-array-subtype-continue',
+     'using Nemerle.Imperative;public variant Item {public Value:int=42;| Leaf | Marker}'
+     'Run():void {mutable values:array[Item]=array[Item.Leaf(),Item.Marker()];'
+     'for(mutable i=0;i<values.Length;i++) {mutable item=values[i];'
+     'when(item is Item.Marker) continue;System.Console.WriteLine(item.Value);}}Run();', '42', None),
+    ('class-array-subtype-join',
+     'class Parent {public Value:int=42;}class Child:Parent {}'
+     'Run():void {mutable values:array[Parent]=array[Child()];mutable item=values[0];'
+     'when(item is Child) ();System.Console.WriteLine(item.Value);}Run();', '42', None),
+    ('class-array-subtype-continue',
+     'using Nemerle.Imperative;class Parent {public Value:int=42;}class Child:Parent {}'
+     'Run():void {mutable values:array[Parent]=array[Parent(),Child()];'
+     'for(mutable i=0;i<values.Length;i++) {mutable item=values[i];'
+     'when(item is Child) continue;System.Console.WriteLine(item.Value);}}Run();', '42', None),
     # linear: after each assignment, its one type
     ('linear', f'mutable x = 1;\n{W}(x + 1);\nx = "five";\n{W}(x.Length)\n', '2\n4', None),
     ('linear-local', f'Run() : void\n{{\n  mutable x = 1;\n  {W}(x + 1);\n  x = "five";\n  {W}(x.Length)\n}}\nRun()\n', '2\n4', None),
