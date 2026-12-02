@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Checked borrowed results retain their source parameter's owned-field origin."""
+import argparse
+import pathlib
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--toolchain', type=pathlib.Path, required=True)
+parser.add_argument('--case', action='append', default=[])
+args = parser.parse_args()
+tc = args.toolchain.resolve()
+work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-borrowed-projections-'))
+print('Borrowed projection artifacts:', work, flush=True)
+shutil.copy2(tc / 'Nemerle.dll', work / 'Nemerle.dll')
+shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'program.runtimeconfig.json')
+prefix = ('using Nemerle.Imperative;rule Owner {owned;}rule Reader {shared;}rule Writer {exclusive;}'
+          'sealed class Box {public decl Left[Owner]:array[int]=array[40];'
+          'public decl Right[Owner]:array[int]=array[2];}')
+shared = ('[Nemerle.Internal.BorrowedResult(0)] '
+          'ReadLeft(decl box[Reader]:Box):array[int] {box.Left}')
+exclusive = ('[Nemerle.Internal.BorrowedResult(0)] '
+             'WriteLeft(decl box[Writer]:Box):array[int] {box.Left}')
+cases = [
+    ('indexed-input-consuming-argument',
+     'class Resource:System.IDisposable {public static mutable Drops:int=0;'
+     'public Dispose():void {Drops++;}}'
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,decl resource[Owner]:Resource):array[int] {box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];decl resource[Owner]:Resource=Resource();'
+     'mutable index=0;def Next():int {def saved=index;index++;saved}'
+     '{decl view[Writer]:array[int]=WriteLeft(box[Next()],resource);view[0]=42;}'
+     'System.Console.WriteLine(box[0].Left[0]);System.Console.WriteLine(index);'
+     'System.Console.WriteLine(Resource.Drops);', '42\n1\n1', None),
+    ('indexed-input-argument-unwind',
+     'class Resource:System.IDisposable {public static mutable Drops:int=0;'
+     'public Dispose():void {Drops++;}}'
+     'Fail():int {throw System.Exception("argument");0}'
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,decl resource[Owner]:Resource,n:int):array[int] {box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];'
+     '{decl resource[Owner]:Resource=Resource();try {'
+     'decl view[Writer]:array[int]=WriteLeft(box[0],resource,Fail());'
+     '} catch {| _ => ();}}System.Console.WriteLine(Resource.Drops);', '1', None),
+    ('indexed-input-callee-unwind',
+     'class Resource:System.IDisposable {public static mutable Drops:int=0;'
+     'public Dispose():void {Drops++;}}mutable fail=true;'
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,decl resource[Owner]:Resource):array[int] {'
+     'when(fail) throw System.Exception("callee");box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];'
+     '{decl resource[Owner]:Resource=Resource();try {'
+     'decl view[Writer]:array[int]=WriteLeft(box[0],resource);'
+     '} catch {| _ => ();}}System.Console.WriteLine(Resource.Drops);', '1', None),
+    ('indexed-input-call-once',
+     'mutable calls=0;[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box):array[int] {calls++;box.Left}'
+     'decl box[Owner]:array[Box]=array[Box(),Box()];mutable index=0;'
+     'def Next():int {def saved=index;index++;saved}'
+     '{decl view[Writer]:array[int]=WriteLeft(box[Next()]);view[0]=42;}'
+     'System.Console.WriteLine(box[0].Left[0]);System.Console.WriteLine(index);'
+     'System.Console.WriteLine(calls);', '42\n1\n1', None),
+    ('shared-field-alias-result',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'ReadLeft(decl box[Reader]:Box):array[int] {decl view[Reader]:array[int]=box.Left;view}'
+     'decl box[Owner]:Box=Box();{decl view[Reader]:array[int]=ReadLeft(box);'
+     'System.Console.WriteLine(view[0]+2);}', '42', None),
+    ('exclusive-field-alias-result',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box):array[int] {decl view[Writer]:array[int]=box.Left;view}'
+     'decl box[Owner]:Box=Box();{decl view[Writer]:array[int]=WriteLeft(box);view[0]=42;}'
+     'System.Console.WriteLine(box.Left[0]);', '42', None),
+    ('shared-field-result', shared +
+     'decl box[Owner]:Box=Box();{decl view[Reader]:array[int]=ReadLeft(box);'
+     'System.Console.WriteLine(view[0]+2);}box.Left[0]=42;', '42', None),
+    ('exclusive-field-result', exclusive +
+     'decl box[Owner]:Box=Box();{decl view[Writer]:array[int]=WriteLeft(box);view[0]=42;}'
+     'System.Console.WriteLine(box.Left[0]);', '42', None),
+    ('field-result-sibling-access', exclusive +
+     'decl box[Owner]:Box=Box();{decl view[Writer]:array[int]=WriteLeft(box);'
+     'System.Console.WriteLine(view[0]+box.Right[0]);}', '42', None),
+    ('field-result-owner-overlap', exclusive +
+     'decl box[Owner]:Box=Box();decl view[Writer]:array[int]=WriteLeft(box);'
+     '_=box.Left[0];', None, 'exclusive borrow'),
+    ('field-result-readonly', shared +
+     'decl box[Owner]:Box=Box();decl view[Reader]:array[int]=ReadLeft(box);view[0]=42;',
+     None, 'read-only'),
+    ('field-result-finally-replacement',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'ReadLeft(decl box[Writer]:Box):array[int] {try {box.Left} finally {box.Left=array[42];}}',
+     None, 'borrow'),
+    ('field-result-wrong-source',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'ReadLeft(decl first[Reader]:Box,decl second[Reader]:Box):array[int] {second.Left}',
+     None, 'declared source parameter'),
+]
+unknown = set(args.case) - ({row[0] for row in cases} | {'dll-field-result'})
+if unknown:
+    parser.error('unknown cases: ' + ', '.join(sorted(unknown)))
+for name, text, expected, error in cases:
+    if args.case and name not in args.case:
+        continue
+    source = work / 'main.n'
+    declarations, marker, action = text.partition('decl box[Owner]')
+    program = (declarations + 'Run():void {' + marker + action + '}Run();') if marker else text
+    source.write_text(prefix + program + '\n')
+    built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(source), '-launcher-',
+                            '-out:' + str(work / 'program.dll'),
+                            '-target-references:' + str(tc / 'references'), '-no-color'],
+                           capture_output=True, text=True, timeout=180)
+    diagnostic = built.stdout + built.stderr
+    assert 'internal compiler error' not in diagnostic.lower(), diagnostic
+    if error:
+        assert built.returncode != 0 and error in diagnostic, (name, diagnostic)
+    else:
+        assert built.returncode == 0, (name, diagnostic)
+        ran = subprocess.run(['dotnet', str(work / 'program.dll')],
+                             capture_output=True, text=True, timeout=30)
+        assert ran.returncode == 0 and ran.stdout.strip() == expected, (name, ran.stdout, ran.stderr)
+    print('PASS:', name, 'as source', flush=True)
+    script = work / 'main.ns'
+    script.write_text(source.read_text())
+    ran = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), '--no-cache'],
+                         capture_output=True, text=True, timeout=180)
+    diagnostic = ran.stdout + ran.stderr
+    assert 'internal compiler error' not in diagnostic.lower(), diagnostic
+    if error:
+        assert ran.returncode != 0 and error in diagnostic, (name, diagnostic)
+    else:
+        assert ran.returncode == 0 and ran.stdout.strip() == expected, (name, diagnostic)
+    print('PASS:', name, 'as script', flush=True)
+
+if not args.case or 'dll-field-result' in args.case:
+    library_source = work / 'viewlib.n'
+    library_source.write_text(prefix.replace('sealed class Box', 'public sealed class Box')
+                              + shared.replace('ReadLeft(', 'public ReadLeft(', 1)
+                              + exclusive.replace('WriteLeft(', 'public WriteLeft(', 1) + '\n')
+    library = work / 'viewlib.dll'
+    common = ['-launcher-', '-target-references:' + str(tc / 'references'), '-no-color']
+    built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library_source),
+                            '-target:library', '-out:' + str(library), *common],
+                           capture_output=True, text=True, timeout=180)
+    assert built.returncode == 0, built.stdout + built.stderr
+    library_source.rename(work / 'viewlib.source')
+    consumer = work / 'consumer.n'
+    rules = prefix.partition('sealed class Box')[0]
+    consumer.write_text('using viewlib;' + rules +
+                        'Run():void {decl box[Owner]:Box=Box();'
+                        '{decl view[Reader]:array[int]=ReadLeft(box);'
+                        'unless(view[0]==40) throw System.Exception("shared field origin");}'
+                        '{decl view[Writer]:array[int]=WriteLeft(box);view[0]=42;}'
+                        'System.Console.WriteLine(box.Left[0]);}Run();\n')
+    built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(consumer),
+                            '-r:' + str(library), '-out:' + str(work / 'program.dll'), *common],
+                           capture_output=True, text=True, timeout=180)
+    assert built.returncode == 0, built.stdout + built.stderr
+    ran = subprocess.run(['dotnet', str(work / 'program.dll')],
+                         capture_output=True, text=True, timeout=30)
+    assert ran.returncode == 0 and ran.stdout.strip() == '42', ran.stdout + ran.stderr
+    print('PASS: projected shared/exclusive origins through DLL metadata with producer source removed', flush=True)

@@ -32,7 +32,8 @@ cases = [
     ('native-ref-selected-array-slot',
      'effect Ask {def ask():int;} Set(value:ref int,next:int):void {value=next;}'
      'Run():int {mutable values=array[0,0];mutable index=0;'
-     'handle {Set(ref values[index++],perform Ask.ask());values[0]+index}'
+     'def Next():int {def saved=index;index++;saved}'
+     'handle {Set(ref values[Next()],perform Ask.ask());values[0]+index}'
      'with {Ask.ask(resume)=>resume(41)}}System.Console.WriteLine(Run());', '42'),
     ('native-ref-array-bounds-before-effect',
      'effect Ask {def ask():int;} Set(value:ref int,next:int):void {value=next;}'

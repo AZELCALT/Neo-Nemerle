@@ -34,6 +34,7 @@ suites = {
     'field-boundaries': ('check-ownership-fields.py', []),
     'field-access': ('check-field-access.py', []),
     'ownership-contracts': ('check-ownership-contracts.py', []),
+    'borrowed-projections': ('check-borrowed-projections.py', []),
     'ownership-dispatch': ('check-ownership-dispatch.py', []),
     'immutable': ('check-immutable-policies.py', []),
     'snapshots': ('check-snapshots.py', []),

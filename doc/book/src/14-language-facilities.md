@@ -17,6 +17,42 @@ does not manually free its managed object. Partial transfers track the remaining
 fields or tuple components. Escaping closures that capture owned values must
 themselves have an ownership-qualified destination or result.
 
+A checked library function can return a borrow of an owned field. The
+`BorrowedResult(0)` contract ties the result to the first parameter; the compiler
+checks the returned field's origin and keeps that storage borrowed at the caller.
+This example requires the field-origin development checkpoint (62 or later):
+
+```nemerle
+using Nemerle.Imperative;
+rule OwnBag { owned; }
+rule ReadBag { shared; }
+sealed class Bag {
+  public decl Values[OwnBag]:array[int] = array[42];
+}
+
+[Nemerle.Internal.BorrowedResult(0)]
+BorrowValues(decl bag[ReadBag]:Bag):array[int] { bag.Values }
+
+Run():void {
+  decl bag[OwnBag]:Bag = Bag();
+  {
+    decl view[ReadBag]:array[int] = BorrowValues(bag);
+    System.Console.WriteLine(view[0]);
+  }
+  bag.Values[0] = 43;
+}
+Run();
+```
+
+```text
+42
+```
+
+The view is read-only. Its scope ends before the owner writes the field again.
+Exclusive borrowed results use an exclusive parameter and destination instead.
+Direct public owned-field paths have source, script and DLL checks; broader
+origin combinations and escaping borrowed holders remain development work.
+
 `copy` produces a deep immutable snapshot, preserving supported graph sharing
 and cycles. It must reject unsupported resources rather than silently retain
 mutable references. `ref` shares a logical cell; changing a cell's content is
@@ -106,14 +142,17 @@ Each row describes completed checks, not blanket approval of the entire feature.
 
 ## What remains unfinished
 
-The current checkpoint builds paired compilers 54 and 55, but their latest
-closure/native-address/late-diagnostic fixes still need execution checks.
+The current checkpoint builds paired compilers 54 and 55. Compiler 55 passes
+nine targeted owned-closure cases, six native-address cases and late-diagnostic
+checks in source/scripts; broader resource/callable/effect reruns remain pending.
 Compiler 51 passes the complete immutable-policy, snapshot and snapshot-cache
 suites, and the general ownership, ownership-dispatch and field-boundary suites.
 Its composition suite exposes a generated higher-kind effect entry incorrectly
 declared as a new virtual member of a sealed class. Both self-hosted compiler
-stages pass; the complete bootstrap stops in Nitra grammar on a pure-contract
-mismatch. These failures remain open in this checkpoint.
+stages pass; the complete bootstrap stops in Nitra grammar with legacy reference
+bindings triggering unwanted snapshots and secondary contract errors. Explicit
+reference-binding migration is under validation. These failures remain open in
+this checkpoint.
 
 - **Higher-kind integration:** candidate 51 passes the complete pseudo and
   kind-boundary suites, including recursive native/abstract constructors,
