@@ -2,95 +2,96 @@
 
 ## Current verified checkpoint
 
-Review checkpoint: `b88b9f2` (after `f1ff254`). The complete plan is **not done**.
-No tracked bootstrap binaries have been replaced. The evidence below comes from
-separate toolchains; it does not establish final combined acceptance.
+Review checkpoints include `0f0374d`, following `b88b9f2` and `f1ff254`.
+This followup checkpoints typed receiver reuse and tested editor/Nitra reference
+migrations; full type-flow and bootstrap validation remain active.
+The complete plan is **not done** and has not been pushed. No tracked bootstrap
+binaries have been replaced.
 
-| Area | Verified evidence | Evidence location under `out/` |
-| --- | --- | --- |
-| Ownership and policy storage | Full field-access, ownership-contract, partial-move, policy-field, field-boundary, ownership-dispatch and runtime suites pass on paired 51. | `facilities-ownership-acceptance51/` |
-| Resource cleanup | Full resource suite passes on probe 63, including async moves, exceptions, closures and iterator disposal. | `facilities-resources63.log` |
-| Borrowed results | Direct public owned-field origins pass source/script and source-removed DLL checks on probe 62. Identity and shared/exclusive field aliases pass on paired 65. | `facilities-borrowed-projections62.log`, `facilities-identity-alias65.log`, `facilities-projected-alias65.log` |
-| Ownership contract compatibility | Full source/script/DLL/C# ownership-contract suite passes on paired 66, including explicit CLR masks. | `facilities-ownership-contracts66.log` |
-| Synchronization and logical cells | Complete synchronization and nonlocal-reference suites pass on paired 65, including cross-DLL roots, ref-return ordering and runtime-only C# deployment. | `facilities-independent65/` |
-| Immutable snapshots | Complete immutable-policy, snapshot and snapshot-incremental suites pass on paired 51. | `facilities-snapshots51/` |
-| Higher kinds | Access discovery, full pseudo suite, kind boundaries and incremental body/profile invalidation, rejection and recovery pass on paired 51, including source-removed DLL consumption. | `facilities-kinds-snapshots51/`, `facilities-kind-incremental51.log` |
-| Effect dispatch | Composition and complete source, DLL and external-implementation dispatch suites pass on paired 61, including sealed implementations. | `facilities-origin-slot61/` |
-| Callables and effects | Full source-callable, effects and default/serial/script diagnostic suites pass on paired 55. | `facilities-resource-callable55/` |
-| Indexed loans and incremental effects | Fifteen targeted checks pass on paired 51; native-address and late-diagnostic regressions pass on paired 55. | `facilities-indexed-acceptance51/results.json`, `facilities55-targeted-corrected-summary.json` |
-| Book | Both chapter-14 examples pass on probe 62. | `facilities-book-origins62.log` |
-| Self-build | Both full compiler stages, macros, CLI and runtime2 pass for source 51; Nitra grammar fails. This is a partial bootstrap result. | `facilities-self-bootstrap-51-current.log` |
+Paired 69 is frozen in `out/facilities-candidate-69/` with 211 artifact hashes and
+its exact 533-file core input manifest. The combined acceptance run completes
+**33 of 34 suites successfully** (`out/facilities-acceptance69/results.json`).
 
-The stable paired acceptance base remains 55, with 211 artifact hashes and its
-exact core input manifest in `out/facilities-candidate-55/`. Builds 61, 62, 63 and
-65 have complete paired outputs, but have not passed all final acceptance gates.
-A probe combines its named compiler/runtime with older supporting artifacts;
-probe results are explicitly narrower evidence than final paired acceptance.
+| Area | Evidence on paired 69 |
+| --- | --- |
+| Ownership and resources | Ownership, resource cleanup, field boundaries/access, contract compatibility and dispatch pass, including source/script/DLL/C# paths. |
+| Borrowed results | Complete projected-result suite passes: public owned-field origins, aliases, indexed calls, consuming-argument exceptions, ref/out address selection, struct receivers and source-removed DLL consumption. |
+| Immutable snapshots | Immutable policies, snapshots and snapshot-incremental suites pass. |
+| Higher kinds | Runtime, dynamic access discovery, complete pseudo declarations, kind boundaries and incremental body/profile invalidation, rejection and recovery pass. |
+| Synchronization and logical cells | Cell, nonlocal-reference and full synchronization suites pass, including runtime-only DLL/C# boundaries and ref-return evaluation order. |
+| Effects | Effects, source-effect DLLs, callables, source/DLL/external resumable dispatch, composition, formulas, late diagnostics, incremental effects, both freshness variants and callable effect types pass. |
+| Macro zones and scripting | Both complete suites pass, including embedded scripting checks. |
+| Type flow | All cases except exact diagnostic-count checks pass. `result-top-level-unchecked` prints the same primary diagnostic twice in file and script compilation. This is a failing suite, not a passing acceptance result. |
 
-## Work currently staged or running
+Every suite log and command is retained under `out/facilities-acceptance69/`.
+Earlier paired 65's six selected macro/kind/synchronization/nonlocal-cell/effect-type
+suites also all pass (`out/facilities-independent65/results.json`).
 
-- Source 66 preserves indexed borrowed-result calls instead of replacing their
-  initializer with a field read. It keeps argument evaluation and the invocation,
-  separates the returned value from the writeback place, and retains original
-  argument origins for consuming-call ownership transfer. Its compiler builds; all four targeted source/script checks pass on probe 66,
-  including argument and callee exceptions with consuming arguments
-  (`out/facilities-indexed-calls66.log`). The complete supporting-artifact build
-  remains active in `out/facilities-integration-build-66.log`.
-- Source 67 adds managed-address captures for extra `ref`/`out` arguments to those
-  calls. The old compiler reproduces a skipped invocation (`41` instead of `42`)
-  in `out/facilities-indexed-ref65-baseline.log`. All four source/script tests pass on probe 67, covering write-through,
-  argument ordering and selection once (`out/facilities-indexed-address67.log`).
-  Inputs are frozen; the complete paired build passes
-  (`out/facilities-integration-build-67.log`).
-- Source 68 extends checked parameter borrowing to struct instance methods,
-  retaining addressable struct receivers instead of copying their contents.
-  The existing compiler rejects this boundary before execution
-  (`out/facilities-indexed-receiver66-baseline.log`). Local and selected-array
-  receiver tests are staged. Source 68 was frozen but not launched; source 69
-  supersedes it and also resolves inferred outer types before generating runtime
-  flow checks after subtype joins. A reduced Nitra-shaped class/variant regression
-  fails on paired 66 and passes with an explicit annotation
-  (`out/facilities-flow-loop-repro/`). All four flow regressions and both struct-receiver cases now pass in source
-  and scripts on probe 69 (`out/facilities-flow-targeted69.log`,
-  `out/facilities-struct-receiver69.log`). The complete type-flow suite is included
-  in the facilities runner; its full rerun remains pending. Source 69's compiler
-  builds; supporting artifacts remain active in
-  `out/facilities-integration-build-69.log`.
-- Full self-bootstrap 69 is active in `out/facilities-self-bootstrap-69.log`,
-  using an immutable 5,640-file snapshot with core hashes matching source 69.
-  It uses the full test selection, without `--quick`, `--no-comparison` or
-  `--update-boot`. Completion is unproven.
-- Nitra grammar reference bindings use explicit `mutable` where identity is
-  required, preserving the language's deep-copy `def` semantics. The cumulative
-  native recheck against paired 63 passes runtime and DotNetLang, then reports
-  the subtype-flow errors in grammar. After those diagnostics were recorded, the
-  failing run was cancelled (exit 130); the complete self-bootstrap 69 will
-  rebuild Nitra after the reduced source 69 checks passed. Evidence: `out/facilities-nitra63-reference-migration.log` and
-  `out/facilities-scratch/nemerle-nitra-core-yegtu6ts/grammar.log`.
-  Grammar/compiler completion remains unproven.
-- Macro-zone, higher-kind, synchronization, nonlocal-cell and callable-effect-type
-  acceptance on paired 65 is running in `out/facilities-independent65/`.
-  Macro zones, higher-kind access, higher-kind DLL consumption and the complete
-  synchronization and nonlocal-reference suites pass. This includes provider isolation, incremental
-  inputs, runtime-only deployment, cross-DLL reference coordination and C# masks.
-  Callable-effect-type checks remain active.
+Editor source migration against paired 69 passes **97 language-server protocol
+checks** (`out/facilities-editor69-reference-tests.log`). The packaged VSIX passes
+contents and bundled-server initialization checks
+(`out/facilities-editor69-extension-tests-recheck.log`). This checks the package
+without installing it into an IDE. The first corrected build failed while writing
+its default cache outside the sandbox; the approved workspace-cache retry passes
+(`out/facilities-editor69-reference-cache-build.log`). The original 17 reference
+binding migrations and diagnostics are recorded in
+`out/facilities-lsp69-reference-sites.json` and
+`out/facilities-editor69-original-diagnostics.log`.
+
+## Bootstrap and current work
+
+Full self-bootstrap 69 passes both compiler stages, macros, CLI and runtime2,
+then passes Nitra runtime, DotNetLang and grammar. It fails compiling Nitra's
+compiler sources because 19 implementation references request immutable `def`
+snapshots (`out/facilities-self-bootstrap-69.log` and its `logs/nitra.log`).
+This is a partial bootstrap, not a successful full bootstrap.
+
+Those 19 sites in Nitra `Compiler.n` and `Macros.n` now use explicit references;
+tuple reads preserve their referenced components. The audit is
+`out/facilities-nitra69-compiler-reference-sites.json`. Their isolated compiler
+recheck passes (`out/facilities-nitra70-compiler-reference.log`), reusing the
+passed dependency assemblies from the 69 bootstrap. This proves the corrected
+compiler stage against those dependencies, not full integrated grammar acceptance.
+
+The duplicate type-flow diagnostic comes from higher-kind call probing typing
+an ordinary receiver before ordinary member binding types it again. Source 70
+reuses that typed receiver and returns immediately on a receiver error; it does
+not suppress diagnostics globally or weaken the tests. Its paired build is
+active in `out/facilities-integration-build-70.log`. Its compiler builds and
+passes the exact remaining diagnostic regression in default, serial and script
+modes (`out/facilities-receiver-diagnostics70.log`): one primary error, nonzero
+exit, no cascades. The complete type-flow rerun is active in
+`out/facilities-type-flow70-probe.log`; full suite acceptance remains pending.
+
+Source 70 is frozen both as 533 core inputs and as a complete 5,640-file snapshot
+(`out/facilities70-input-sources.json`,
+`out/facilities70-bootstrap-sources.json`). It includes the editor and Nitra
+migrations and the expanded bootstrap gate list: all 14 facility scripts formerly
+omitted from normal bootstrap tests are registered, including separate DLL
+dispatch and field-initializer variants. The full source-70 bootstrap is active in
+`out/facilities-self-bootstrap-70.log`, with the full expanded test selection
+and without updating tracked boot binaries. The earlier immutable snapshot 69 does not include these changes.
 
 ## Outstanding work
 
-Finish indexed borrowed-call validation and broaden borrowed origins beyond
-public owned fields: private/property/indexed-result paths, mixed origins and
-escaping holder lifetime contracts still need implementation or acceptance.
-Complete source resumable construction and ref/out signatures and verify their
-integration with async and iterators. Existing native ref/out calls inside
-handlers are a separate implemented path.
+Validate the source-70 receiver correction and Nitra compiler migration. Complete
+one current full self-bootstrap with the corrected tools and expanded gate list,
+then finish book variants, editor packaging and installer/regression validation
+against its final toolchain. Check the implementation against the complete plan,
+not just the passing test list, before declaring completion or pushing.
 
-Run all source, script, embedded, synchronization, snapshot, kind, macro-zone,
-effect and CLR-mask gates against the final paired toolchain. Complete a current
-full self-bootstrap including Nitra, then editor/LSP/VSIX, book variants and
-installer checks. Only after the entire plan passes should the final commit be
-pushed to `AZELCALT/Neo-Nemerle`.
+Borrowed origins beyond public owned fields (private/property/indexed-result
+paths, mixed origins and escaping holder contracts) and source resumable
+construction/ref-out signatures remain outstanding implementation or acceptance
+areas. Async/iterator effect integration also needs its completion audit. Native
+CLR ref/out calls inside handlers are already a distinct passing path.
 
 ## Investigation history
+
+Everything below records earlier implementation checkpoints. Statements that a
+build is running, a facility is absent or a test is failing describe that earlier
+checkpoint; the current evidence and outstanding work above take precedence.
+
 
 Everything below records earlier implementation checkpoints. Statements that a
 build is running, a facility is absent or a test is failing describe that earlier
