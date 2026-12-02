@@ -20,7 +20,7 @@ themselves have an ownership-qualified destination or result.
 A checked library function can return a borrow of an owned field. The
 `BorrowedResult(0)` contract ties the result to the first parameter; the compiler
 checks the returned field's origin and keeps that storage borrowed at the caller.
-This example requires the field-origin development checkpoint (62 or later):
+Use a development compiler that supports checked borrowed-field results:
 
 ```nemerle
 using Nemerle.Imperative;
@@ -76,9 +76,9 @@ operation declarations, multishot examples and C# wrappers. The
 [macro chapter](09-macros.md#macro-zones) explains how a zone owns its input and
 builds its local AST without a separate grammar declaration.
 
-The intended algebraic-operation syntax is `effect Ask { def ask():int; }`,
+The algebraic-operation syntax is `effect Ask { def ask():int; }`,
 `perform Ask.ask()`, and `handle { ... } with { Ask.ask(resume) => ... }`.
-Handlers are intended to support deep handling and multiple resumptions through
+Handlers support deep handling and multiple resumptions through
 compiler-lowered source calls. Affine or exclusively borrowed values cannot be
 duplicated by a multishot continuation. Arbitrary CLR frames cannot be captured;
 libraries expose ordinary C#-callable wrappers that resolve effects before
@@ -124,88 +124,48 @@ global merely because its assembly exists.
 
 ## What has been checked
 
-These results come from paired development toolchains built from this work.
-Each row describes completed checks, not blanket approval of the entire feature.
+The development toolchains have integration checks for the behavior below.
+These checks establish the listed cases, not that every installed bootstrap
+binary supports this chapter. A complete current-source bootstrap and release
+acceptance remain required.
 
 | Facility | Completed integration checks |
 | --- | --- |
-| Ownership | Earlier toolchains pass general ownership, contract and resource suites, including partial moves, fields, affine delegates, closure returns, exceptions, async and iterators. Candidate 51 passes the complete field-access suite; its resource rerun exposes a closure-storage regression whose correction is building. Earlier passes do not establish current-image acceptance. |
-| Copy and reference | Full snapshot, immutable-policy and local/nonlocal logical-cell suites, including inherited/generic layouts, projected getters in scripts, cycles, sharing and C# read-only boundaries. |
-| Synchronization | Full source/script suite, repeated parallel compilation, CLR ref-return evaluation order, coordination across DLLs, and C# runtime-only deployment. |
-| Callable effects | Complete default-mode callable qualification, effects, formula and incremental suites on candidate 08, including library/C# contracts. Final-image rechecks remain pending. |
-| Source handlers | Source/script checks for deep and multishot handling, arguments, nested handlers, abort, catch/finally, loops and pattern matching; deep calls through two DLLs with producer sources removed; C# wrapper execution with runtime-only deployment and rejection of direct unresolved calls. Virtual/interface/abstract dispatch, pure implementations, generic signatures, DLLs and separately compiled implementations pass on candidate 46. |
-| Combined facilities | Source/script execution of snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helper methods are lowered before CLR finalization. |
-| Higher-kind access | Constructor/partial applications, arrays, reads/writes, properties, method calls, forwarding and polymorphic use in source/scripts; separate DLLs, late-provider discovery and C# wrappers. Candidate 51 passes the full pseudo and kind-boundary suites, plus incremental access-body/profile changes and source-removed DLL execution. |
-| Macro zones | Full zone/provider suite, incremental expansion checks, and saved execution without compiler or macro tooling. |
-| Scripting | Core scripting/embedded integration suite, including source execution, compiled artifacts and runtime-only artifact evaluation; all eleven async/binding parity programs pass on candidate 39. |
-| Module initialization | Plain annotated mutable bindings execute their initializers in statement order, including dependent source/script bindings and shadowed logical-cell references. |
+| Ownership | General ownership, resource cleanup, partial moves, policy fields, affine delegates and escaping owned closures, exceptions, async/iterator cleanup, checked library contracts and C# masks. The earlier closure-storage regression is fixed. |
+| Borrowed results | Public owned-field origins and aliases, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments, struct receivers and source-removed DLL consumers. |
+| Copy and reference | Snapshot and immutable-policy suites, inherited/generic layouts, getters, cycles, sharing, incremental invalidation, local/nonlocal cells and C# read-only boundaries. |
+| Synchronization | Source/script execution, repeated parallel compilation, CLR ref-return ordering, coordination across DLLs and C# runtime-only deployment. |
+| Callable effects | Callable qualification, formulas, inference, generic/field/array storage, library and C# contracts, late diagnostics and incremental invalidation. |
+| Source handlers | Deep and multishot handling, saved/forwarded resumptions, nested handlers, abort, catch/finally, loops, pattern matching, callables and separate libraries. Virtual/interface/abstract dispatch, sealed and pure implementations, generic signatures and separately compiled implementations pass. |
+| Combined facilities | Snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helpers are lowered before CLR finalization. |
+| Higher-kind access | Constructor/partial applications, arrays, reads/writes, properties, calls, forwarding and polymorphism; recursive constructor demands, separate DLLs, late registration, C# wrappers and incremental body/profile changes. |
+| Macro zones | Context-sensitive providers, visibility and hygiene, incremental expansion and saved execution without compiler or macro tooling. |
+| Scripting | Core compiler and embedded-host integration, source/artifact/runtime-only execution, REPL behavior and async/binding parity. |
+| Type flow | Source/script type changes, origin diagnostics, boxing warnings, emitted storage and CLR metadata. Qualified list constructors and static names retain their meaning when a local has the same name. |
 
 ## What remains unfinished
 
-The current checkpoint builds paired compilers 54 and 55. Compiler 55 passes
-nine targeted owned-closure cases, six native-address cases and late-diagnostic
-checks in source/scripts; broader resource/callable/effect reruns remain pending.
-Compiler 51 passes the complete immutable-policy, snapshot and snapshot-cache
-suites, and the general ownership, ownership-dispatch and field-boundary suites.
-Its composition suite exposes a generated higher-kind effect entry incorrectly
-declared as a new virtual member of a sealed class. Both self-hosted compiler
-stages pass; the complete bootstrap stops in Nitra grammar with legacy reference
-bindings triggering unwanted snapshots and secondary contract errors. Explicit
-reference-binding migration is under validation. These failures remain open in
-this checkpoint.
+- **Broader borrowed origins:** public owned-field paths and scoped indexed
+  selections work. Private/property/indexed-result paths, mixed return origins
+  and loans stored in escaping holders still need checked lifetime contracts.
+- **Resumable CLR signatures:** native ref/out calls inside a handler preserve
+  their selected storage. This does not allow an algebraically resumable
+  function to retain its own ref/out parameter across suspension. That boundary
+  still requires a storage lease. General resumable construction is also
+  unfinished; keep effects resolved within ordinary CLR construction boundaries.
+- **Async/iterator effect integration:** ownership cleanup for ordinary async
+  and iterator code has checks. This is not a promise that an algebraic handler
+  can capture and replay arbitrary CLR async or iterator frames; those combined
+  boundaries still need implementation or acceptance.
+- **Cache optimization:** correctness checks include invalidation and recovery.
+  A changed snapshot or access requirement may conservatively retype its caller;
+  the compiler does not promise IL reuse for every generated scheme.
+- **Final acceptance:** the current paired compiler passes the complete 65-case
+  type-flow suite and is running the combined facilities and full self-bootstrap
+  gates. Editor protocol and packaged-server startup checks pass against it.
+  Final bootstrap, installer and book-example variant acceptance are still
+  pending. The source checkpoint does not replace tracked bootstrap binaries.
 
-- **Higher-kind integration:** candidate 51 passes the complete pseudo and
-  kind-boundary suites, including recursive native/abstract constructors,
-  conversions, boxing, DLL consumers and C# wrappers. Incremental checks also
-  verify changed access behavior, rejection of incompatible access profiles,
-  recovery and DLL-only consumption. These checks prove correctness for those
-  cases; they do not promise IL reuse for every generated scheme. Final compiler
-  and bootstrap acceptance is still pending.
-- **Field borrow lifetimes:** scoped shared/exclusive field loans, overlap
-  protection, replacement cleanup, constructor freshness and DLL consumers pass.
-  The full ownership-contract rerun passes on candidate 51, including DLL and
-  ordinary C# mask consumers. Compiler 51 also
-  passes nine indexed-loan source/script cases: selected-slot writeback, indices
-  evaluated once, disjoint/overlapping paths, nested arrays, publication rejection
-  and replacement cleanup. Shared/exclusive field-slot origins and loans stored
-  in escaping objects still need lifetime contracts; the complete paired-51
-  ownership regression run is pending.
-- **Source handler boundaries:** candidate 39 executes saved multishot
-  resumptions, invocation under a caller's outer handler and forwarding through
-  a named helper in both source and scripts. Its callable suite passes returned
-  and generic closures, independent instance receivers, DLL consumers without
-  producer source, and C# handler masks. Candidate 46 passes all three dispatch
-  transports: source, DLLs without producer source, and implementations compiled
-  separately from their contract DLLs. Coverage includes virtual/interface/abstract
-  calls, generic methods/base classes, multilevel overrides and pure implementations.
-  Resumable construction and ref/out signatures need explicit storage and
-  construction boundaries. Async/iterator and broader generic dispatch
-  need additional implementation or validation; ordinary CLR ref/out
-  interoperability is separately supported.
-- **Snapshot cache coverage:** the getter proof fix passes the full snapshot
-  suite. The cached-factory regression now passes by retyping the requesting
-  file while unrelated files may reuse IL. Persisting/replaying snapshot demands
-  would recover that reuse. Candidate 09 also passes discovery of a caller's
-  local derived companion when only the imported library performs the copy,
-  with producer sources removed. Broader subtype combinations still need coverage.
-- **Final acceptance:** rerun the complete default-mode effect qualifications and combined
-  regressions against the final image, then self-bootstrap, validate editor/LSP
-  packaging and compile the book examples. No final self-bootstrap or complete
-  editor acceptance is claimed for this checkpoint.
-
-Candidate 09 is a complete development build of runtime, compiler, macros, CLI
-and scripting. Its generic owned-resource return passes in source and scripts:
-`decl item[Owner]:T` transfers into the returned owned array and its elements
-are disposed on scope exit. An ordinary unconstrained `item:T` is rejected
-because it could alias borrowed mutable data. Runtime checks also cover cycles,
-distinct resources that compare equal, and cleanup of 20,000 elements after a
-child throws. The full dispatch suite passed on candidate 08 before this
-resource-valued case was added; final-image regression acceptance remains open.
-Candidate 10 also completes a source self-build of compiler, macros, CLI,
-runtime and scripting. The isolated candidate 09 scripting acceptance passes
-embedded APIs, source/artifact/runtime-only execution, REPL behavior and eleven
-async/file parity programs. This does not replace final bootstrap acceptance.
-
-Follow-up commits will update this chapter as these items are completed. The
-engineering record in `doc/LANGUAGE-FACILITIES.md` retains intermediate results
-and artifact locations for reproducing individual checks.
+The engineering record in `doc/LANGUAGE-FACILITIES.md` retains exact toolchain
+manifests, results and intermediate failure logs. Read this chapter for language
+usage and that record for the current build's acceptance evidence.

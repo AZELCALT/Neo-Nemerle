@@ -384,12 +384,13 @@ through DLLs with producer source removed, and with implementations compiled
 separately from their contract DLLs. Those checks include multilevel overrides,
 generic methods and base classes, pure implementations, and rejection of missing
 members. Resumable construction, ref/out signatures and async/iterator
-boundaries also have implementation or validation work. Ordinary CLR ref/out calls
-work outside resumable lowering. Inside a handler-bearing method, validation
-found an invalid-IL regression for a native `out` call; the lvalue-preserving
-correction and source/script tests are staged but not yet validated. This is
-separate from supporting a resumable function whose own signature has `ref/out`
-parameters: retaining that storage across suspension still needs a checked lease.
+boundaries also have implementation or validation work. Ordinary CLR ref/out
+calls work inside handler-bearing methods as well as outside resumable lowering.
+Their source/script checks cover write-through, selection once, evaluation order,
+null/bounds failures before later operands, and storage roots. The earlier native
+`out` invalid-IL regression is fixed. This is separate from supporting a resumable
+function whose own signature has `ref/out` parameters: retaining that storage
+across suspension still needs a checked lease.
 
 See [the facilities status](14-language-facilities.md) for the current validation
 record. These boundaries do not require annotations on every ordinary function:
