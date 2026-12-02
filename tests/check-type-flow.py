@@ -27,6 +27,14 @@ YES = 'System.Environment.GetCommandLineArgs().Length > 0'   # true, as the comp
 AWAIT = 'await System.Threading.Tasks.Task.Yield();\n'
 # (name, source, expected output, or the text of the expected error)
 cases = [
+    ('list-name-qualified-empty',
+     'Empty(list:list[int]):list[int] {[]}System.Console.WriteLine(Empty([1]).Length);', '0', None),
+    ('list-name-qualified-cons',
+     'Prepend(list:list[int]):list[int] {1::list}'
+     'System.Console.WriteLine(Prepend([2]).Head);', '1', None),
+    ('qualified-static-with-value-name',
+     'class Sample {public static Value():int {42}}'
+     'Run(Sample:string):void {System.Console.WriteLine(Sample.Value());}Run("name");', '42', None),
     ('variant-array-subtype-join',
      'using Nemerle.Imperative;public variant Item {public Value:int=42;| Leaf | Marker}'
      'Run():void {mutable values:array[Item]=array[Item.Leaf()];'

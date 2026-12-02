@@ -217,6 +217,10 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     mutable flow_out : bool;
     // (the use FlowDispatch made a check of: the value, its types, the use)
     mutable flow_dispatched : LocalValue * list[TypeVar] * PExpr;
+    // Scoped to binding one call target: preserve parsed qualified-name lookup
+    // while reusing the value receiver already typed by access-profile probing.
+    mutable probedMemberExpression : PExpr;
+    mutable probedMemberReceiver : TExpr;
     // (the values bound where a call's result is used, by their names: the calls, which errors name them by)
     internal flow_names : SCG.Dictionary[string, string] = SCG.Dictionary();
     // (where each followed value is given each type, by its key, for the errors that say so: the method's typer's)
@@ -2997,8 +3001,8 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                   | _ =>
                 // XXX this is a proper place to employ some heuristic
                 // for example see if obj is uppercase identifier
-                def tobj = if (messenger.InErrorMode) TryTyping(() => TypeExpr(obj))
-                           else                       TypeExpr(obj);
+                def tobj = if (messenger.InErrorMode) TryTyping(() => MemberReceiver(expression,obj))
+                           else                       MemberReceiver(expression,obj);
 
                 if (IsError(tobj))
                   TypeName(expression, expected)
@@ -3022,7 +3026,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                 def isMember =
                   try
                   {
-                    def tObj = TypeExpr(obj);
+                    def tObj = MemberReceiver(expression,obj);
 
                     if (tObj is TExpr.LocalRef)
                       !IsError(TypeMemberExpr(expression, tObj, name, expected))
@@ -3032,12 +3036,12 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                   finally { solver.PopState(); };
 
                 if (isMember)
-                  TypeMemberExpr(expression, TypeExpr(obj), name, expected);
+                  TypeMemberExpr(expression, MemberReceiver(expression,obj), name, expected);
                 else
                   e
             }
           }
-          else TypeMemberExpr(expression, TypeExpr(obj), name, expected)
+          else TypeMemberExpr(expression, MemberReceiver(expression,obj), name, expected)
 
         | PExpr.Member (_, null) =>
           ReportError (messenger, "expected member");
@@ -5729,6 +5733,13 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       }
     }
 
+    MemberReceiver(expression : PExpr, receiver : PExpr) : TExpr
+    {
+      if(System.Object.ReferenceEquals(expression,probedMemberExpression) && probedMemberReceiver!=null)
+        probedMemberReceiver
+      else TypeExpr(receiver)
+    }
+
     TypeMemberExpr(expr : PExpr, obj : TExpr, name : PT.Splicable.Name, expected : TypeVar) : TExpr
     {
       def mem_name = name.body;
@@ -6723,7 +6734,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     }
 
     TypeCall(callExpr    : PExpr,
-             mutable pfnc : PExpr,
+             pfnc        : PExpr,
              parms       : list [PExpr],
              expected    : TypeVar,
              is_property : bool) : TExpr
@@ -6775,6 +6786,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       }
 
       mutable parameters = parms.Map(compile_parm);
+      mutable receiverForCall : TExpr=null;
 
       unless(is_property)
         match(pfnc)
@@ -6790,10 +6802,9 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,typedReceiver,"call",name.Id,
                 parameters.Map(parameter=>parameter.expr),expected,callExpr.Location);
             }
-            // The profile probe has already typed this receiver. Ordinary
-            // member binding must reuse it, including its macro expansion and
-            // diagnostics, rather than evaluating the parsed receiver again.
-            pfnc=PExpr.Member(pfnc.Location,PExpr.Typed(receiver.Location,typedReceiver),PT.Splicable.Name(name));
+            // Keep the parsed target for qualified static/variant names. Its
+            // value-lookup path reuses this receiver without rerunning macros.
+            receiverForCall=typedReceiver;
           | _ => ();
         }
       
@@ -6895,7 +6906,19 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           | (<[ base ]> as e, _) => GetBaseOverloads(e, is_base = true)
           | (PExpr.TypedType(FixedType.Class(ti, _)), _) => MakeOverloadedNode(null, TypeToConstructor(null, ti), FreshTypeVar())
           | _ =>
-            def ex = TypeExpr (pfnc, FreshTypeVar());
+            mutable previousExpression=probedMemberExpression;
+            mutable previousReceiver=probedMemberReceiver;
+            def ex=try
+            {
+              probedMemberExpression=pfnc;
+              probedMemberReceiver=receiverForCall;
+              TypeExpr(pfnc,FreshTypeVar())
+            }
+            finally
+            {
+              probedMemberExpression=previousExpression;
+              probedMemberReceiver=previousReceiver;
+            };
             match (ex.Type.Hint)
             {
               | Some (FixedType.Class (tc, _)) when tc.IsDelegate => TypeExpr (<[ $(ex : typed).Invoke ]>)
