@@ -10,6 +10,7 @@ import time
 repo = pathlib.Path(__file__).resolve().parents[1]
 suites = {
     'runtime': ('check-language-runtime.py', []),
+    'type-flow': ('check-type-flow.py', []),
     'access-discovery': ('check-generic-access-discovery.py', []),
     'pseudo': ('check-pseudo-declarations.py', []),
     'kind-boundaries': ('check-kind-boundaries.py', []),

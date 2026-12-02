@@ -23,6 +23,44 @@ shared = ('[Nemerle.Internal.BorrowedResult(0)] '
 exclusive = ('[Nemerle.Internal.BorrowedResult(0)] '
              'WriteLeft(decl box[Writer]:Box):array[int] {box.Left}')
 cases = [
+    ('indexed-input-struct-receiver',
+     'struct Counter {public mutable Calls:int;[Nemerle.Internal.BorrowedResult(0)] '
+     'public WriteLeft(decl box[Writer]:Box):array[int] {Calls++;box.Left}}'
+     'decl box[Owner]:array[Box]=array[Box()];mutable counter=Counter();'
+     '{decl view[Writer]:array[int]=counter.WriteLeft(box[0]);view[0]=42;}'
+     'System.Console.WriteLine(box[0].Left[0]);System.Console.WriteLine(counter.Calls);', '42\n1', None),
+    ('indexed-input-selected-struct-receiver',
+     'struct Counter {public mutable Calls:int;[Nemerle.Internal.BorrowedResult(0)] '
+     'public WriteLeft(decl box[Writer]:Box):array[int] {Calls++;box.Left}}'
+     'decl box[Owner]:array[Box]=array[Box()];mutable counters=array[Counter()];'
+     'mutable selections=0;def Next():int {selections++;0}'
+     '{decl view[Writer]:array[int]=counters[Next()].WriteLeft(box[0]);view[0]=42;}'
+     'System.Console.WriteLine(counters[0].Calls);System.Console.WriteLine(selections);', '1\n1', None),
+    ('indexed-input-ref-argument',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,n:ref int):array[int] {n++;box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];mutable count=41;'
+     '{decl view[Writer]:array[int]=WriteLeft(box[0],ref count);view[0]=count;}'
+     'System.Console.WriteLine(box[0].Left[0]);System.Console.WriteLine(count);', '42\n42', None),
+    ('indexed-input-out-argument',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,n:out int):array[int] {n=42;box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];mutable count:int;'
+     '{decl view[Writer]:array[int]=WriteLeft(box[0],out count);view[0]=count;}'
+     'System.Console.WriteLine(box[0].Left[0]);System.Console.WriteLine(count);', '42\n42', None),
+    ('indexed-input-ref-before-argument',
+     'mutable calls=0;Amount():int {calls++;1}'
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,n:ref int,amount:int):array[int] {n+=amount;box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];mutable counts=array[41];'
+     'try {decl view[Writer]:array[int]=WriteLeft(box[0],ref counts[2],Amount());}'
+     'catch {| _ is System.IndexOutOfRangeException => ();}System.Console.WriteLine(calls);', '0', None),
+    ('indexed-input-ref-selected-once',
+     '[Nemerle.Internal.BorrowedResult(0)] '
+     'WriteLeft(decl box[Writer]:Box,n:ref int,amount:int):array[int] {n+=amount;box.Left}'
+     'decl box[Owner]:array[Box]=array[Box()];mutable counts=array[41];mutable original=counts;'
+     '{decl view[Writer]:array[int]=WriteLeft(box[0],ref counts[0],{counts=array[0];1});}'
+     'System.Console.WriteLine(original[0]);System.Console.WriteLine(counts[0]);', '42\n0', None),
     ('indexed-input-consuming-argument',
      'class Resource:System.IDisposable {public static mutable Drops:int=0;'
      'public Dispose():void {Drops++;}}'
