@@ -16,6 +16,7 @@ internal sealed class OwnershipFields
     System.Runtime.CompilerServices.ConditionalWeakTable();
   manager : ManagerClass;
   fields : SCG.Dictionary[IField,OwnershipBinding]=SCG.Dictionary();
+  storageRequests : SCG.HashSet[IField]=SCG.HashSet();
   markedTypes : SCG.HashSet[TypeInfo]=SCG.HashSet();
   private this(manager : ManagerClass) {this.manager=manager;}
   public static For(manager : ManagerClass) : OwnershipFields
@@ -97,5 +98,65 @@ internal sealed class OwnershipFields
     when(type==null) return false;
     type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
       | System.Reflection.BindingFlags.NonPublic).Exists(field=>Get(field)!=null)
+  }
+
+  public ExclusiveStorage(field : IField) : bool
+  {
+    unless(field.IsMutable && !field.IsStatic) return false;
+    if(field.DeclaringType is TypeBuilder) true
+    else try
+    {
+      def handle=field.GetFieldInfo();
+      when(handle==null) return false;
+      def declaringType=handle.DeclaringType;
+      when(declaringType==null) return false;
+      def owner=declaringType :> System.Type;
+      def receiver=if(owner.IsValueType) owner.MakeByRefType() else owner;
+      foreach(operation in ["get","set","ref"])
+      {
+        def candidate=owner.GetMethod(Nemerle.Platform.ClrEmission.OwnershipStorageName(operation,field.Name),
+          System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly);
+        when(candidate==null) return false;
+        def method=candidate :> System.Reflection.MethodInfo;
+        mutable generated=false;
+        foreach(attribute in method.GetCustomAttributesData())
+          when(attribute.AttributeType.FullName=="System.Runtime.CompilerServices.CompilerGeneratedAttribute") generated=true;
+        unless(generated) return false;
+        def parameters=method.GetParameters();
+        unless(parameters.Length==(if(operation=="set") 2 else 1) && parameters[0].ParameterType==receiver) return false;
+        if(operation=="set")
+        {unless(method.ReturnType==typeof(void) && parameters[1].ParameterType==handle.FieldType) return false;}
+        else unless(method.ReturnType==(if(operation=="ref") handle.FieldType.MakeByRefType() else handle.FieldType)) return false;
+      }
+      lock(storageRequests) _=storageRequests.Add(field);
+      true
+    }
+    catch {| _ => false;}
+  }
+
+  public ExportStorage(emitter : Nemerle.Platform.ClrEmission) : void
+  {
+    def selected : SCG.List[IField]=SCG.List();
+    lock(fields)
+      foreach(entry in fields)
+        when(entry.Value!=null && entry.Value.Mode=="owned" && entry.Key.IsMutable && !entry.Key.IsStatic
+          && entry.Key.Attributes %&& NemerleModifiers.Private && entry.Key.DeclaringType is TypeBuilder)
+          selected.Add(entry.Key);
+    lock(storageRequests) selected.AddRange(storageRequests);
+    foreach(field in selected)
+    {
+      // The compiler releases its TypeBuilder handle after finalization. Field
+      // emission handles remain available and retain the actual CLR owner name,
+      // including nested types and generic arity, throughout assembly saving.
+      def handle=field.GetFieldInfo();
+      when(handle!=null)
+        match(handle.DeclaringType)
+        {
+          | owner is System.Type => emitter.OwnershipStorageField(
+              if(field.DeclaringType is TypeBuilder) null else owner.Assembly.FullName,
+              owner.FullName,field.Name,field.DeclaringType.IsValueType);
+          | _ => Message.Error(field.Location,"an ownership storage field needs a declaring CLR type");
+        }
+    }
   }
 }

@@ -50,12 +50,42 @@ Run();
 
 The view is read-only. Its scope ends before the owner writes the field again.
 Exclusive borrowed results use an exclusive parameter and destination instead.
-Shared results may also originate from a private owned field: put the checked
+Shared and exclusive results may also originate from a private owned field: put the checked
 method inside the class so its body can read that field. The compiler records
 the origin for loan checking across libraries; this does not make the field
-accessible to callers. Private shared origins have source, script and
-source-removed DLL checks. Exclusive private-field writeback, broader origin
-combinations and escaping borrowed holders remain development work.
+accessible to callers. Private-field rebinding, native managed-reference calls,
+generic owners and volatile access have source, script and source-removed DLL
+checks. A borrowed result still needs a borrowed destination, even when its
+value is an integer:
+
+```nemerle
+rule OwnCount { owned; }
+rule ReadCount { shared; }
+rule WriteCount { exclusive; }
+sealed class Counter {
+  private decl Value[OwnCount]:int = 41;
+  [Nemerle.Internal.BorrowedResult(0)]
+  public static Borrow(decl counter[WriteCount]:Counter):int { counter.Value }
+  [Nemerle.Internal.BorrowedResult(0)]
+  public static Read(decl counter[ReadCount]:Counter):int { counter.Value }
+}
+Run():void {
+  decl counter[OwnCount]:Counter = Counter();
+  {
+    decl value[WriteCount]:int = Counter.Borrow(counter);
+    _ = System.Threading.Interlocked.Increment(ref value);
+  }
+  decl answer[ReadCount]:int = Counter.Read(counter);
+  System.Console.WriteLine(answer);
+}
+Run();
+```
+
+```text
+42
+```
+
+Broader origin combinations and escaping borrowed holders remain development work.
 
 `copy` produces a deep immutable snapshot, preserving supported graph sharing
 and cycles. It must reject unsupported resources rather than silently retain
@@ -136,7 +166,7 @@ acceptance remain required.
 | Facility | Completed integration checks |
 | --- | --- |
 | Ownership | General ownership, resource cleanup, partial moves, policy fields, affine delegates and escaping owned closures, exceptions, async/iterator cleanup, checked library contracts and C# masks. The earlier closure-storage regression is fixed. |
-| Borrowed results | Public owned-field origins and aliases, private shared-field results, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments, struct receivers and source-removed DLL consumers. |
+| Borrowed results | Public/private owned-field origins and aliases, private rebinding and managed addresses, generic/volatile private storage, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments, struct receivers and source-removed DLL consumers. |
 | Copy and reference | Snapshot and immutable-policy suites, inherited/generic layouts, getters, cycles, sharing, incremental invalidation, local/nonlocal cells and C# read-only boundaries. |
 | Synchronization | Source/script execution, repeated parallel compilation, CLR ref-return ordering, coordination across DLLs and C# runtime-only deployment. |
 | Callable effects | Callable qualification, formulas, inference, generic/field/array storage, library and C# contracts, late diagnostics and incremental invalidation. |
@@ -150,8 +180,8 @@ acceptance remain required.
 ## What remains unfinished
 
 - **Broader borrowed origins:** public owned-field paths and scoped indexed
-  selections and private shared-field results work. Exclusive private-field
-  writeback, property/indexed-result paths, mixed return origins
+  selections and private shared/exclusive field results work.
+  Property/indexed-result paths, mixed return origins
   and loans stored in escaping holders still need checked lifetime contracts.
 - **Resumable CLR signatures:** native ref/out calls inside a handler preserve
   their selected storage. This does not allow an algebraically resumable
