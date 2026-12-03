@@ -22,7 +22,23 @@ shared = ('[Nemerle.Internal.BorrowedResult(0)] '
           'ReadLeft(decl box[Reader]:Box):array[int] {box.Left}')
 exclusive = ('[Nemerle.Internal.BorrowedResult(0)] '
              'WriteLeft(decl box[Writer]:Box):array[int] {box.Left}')
+private_shared = ('sealed class PrivateBox {private decl Data[Owner]:array[int]=array[40];'
+                  '[Nemerle.Internal.BorrowedResult(0)] '
+                  'public static Read(decl box[Reader]:PrivateBox):array[int] {box.Data}}')
 cases = [
+    ('private-shared-field-result', private_shared +
+     'decl box[Owner]:PrivateBox=PrivateBox();'
+     '{decl view[Reader]:array[int]=PrivateBox.Read(box);System.Console.WriteLine(view[0]+2);}',
+     '42', None),
+    ('private-shared-field-readonly', private_shared +
+     'decl box[Owner]:PrivateBox=PrivateBox();'
+     'decl view[Reader]:array[int]=PrivateBox.Read(box);view[0]=42;', None, 'read-only'),
+    ('private-shared-field-owner-overlap', private_shared +
+     'decl box[Owner]:PrivateBox=PrivateBox();'
+     'decl view[Reader]:array[int]=PrivateBox.Read(box);'
+     'decl writer[Writer]:PrivateBox=box;', None, 'borrow'),
+    ('private-field-exclusive-boundary', private_shared.replace('box[Reader]', 'box[Writer]'),
+     None, "preserve its source parameter's type"),
     ('indexed-input-struct-receiver',
      'struct Counter {public mutable Calls:int;[Nemerle.Internal.BorrowedResult(0)] '
      'public WriteLeft(decl box[Writer]:Box):array[int] {Calls++;box.Left}}'
@@ -133,7 +149,7 @@ cases = [
      'ReadLeft(decl first[Reader]:Box,decl second[Reader]:Box):array[int] {second.Left}',
      None, 'declared source parameter'),
 ]
-unknown = set(args.case) - ({row[0] for row in cases} | {'dll-field-result'})
+unknown = set(args.case) - ({row[0] for row in cases} | {'dll-field-result', 'dll-private-shared-field'})
 if unknown:
     parser.error('unknown cases: ' + ', '.join(sorted(unknown)))
 for name, text, expected, error in cases:
@@ -197,3 +213,36 @@ if not args.case or 'dll-field-result' in args.case:
                          capture_output=True, text=True, timeout=30)
     assert ran.returncode == 0 and ran.stdout.strip() == '42', ran.stdout + ran.stderr
     print('PASS: projected shared/exclusive origins through DLL metadata with producer source removed', flush=True)
+
+if not args.case or 'dll-private-shared-field' in args.case:
+    rules = prefix.partition('sealed class Box')[0]
+    producer = work / 'privateview.n'
+    producer.write_text(rules + private_shared.replace('sealed class PrivateBox', 'public sealed class PrivateBox'))
+    library = work / 'privateview.dll'
+    common = ['-launcher-', '-target-references:' + str(tc / 'references'), '-no-color']
+    built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(producer), '-target:library',
+                            '-out:' + str(library), *common], capture_output=True, text=True, timeout=180)
+    assert built.returncode == 0, built.stdout + built.stderr
+    producer.rename(work / 'privateview.source')
+    consumer = work / 'consumer.n'
+    for action, expected, error in [
+        ('System.Console.WriteLine(view[0]+2);', '42', None),
+        ('view[0]=42;', None, 'read-only'),
+        ('decl writer[Writer]:PrivateBox=box;', None, 'borrow'),
+        ('_=box.Data;', None, "no member named `Data'"),
+    ]:
+        consumer.write_text('using privateview;' + rules +
+                            'Run():void {decl box[Owner]:PrivateBox=PrivateBox();'
+                            'decl view[Reader]:array[int]=PrivateBox.Read(box);' + action + '}Run();')
+        built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(consumer), '-r:' + str(library),
+                                '-out:' + str(work / 'program.dll'), *common],
+                               capture_output=True, text=True, timeout=180)
+        diagnostic = built.stdout + built.stderr
+        assert 'internal compiler error' not in diagnostic.lower(), diagnostic
+        if error:
+            assert built.returncode != 0 and error in diagnostic, diagnostic
+        else:
+            assert built.returncode == 0, diagnostic
+            ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+            assert ran.returncode == 0 and ran.stdout.strip() == expected, ran.stdout + ran.stderr
+    print('PASS: private shared origins survive DLL metadata without exposing field access or mutation', flush=True)
