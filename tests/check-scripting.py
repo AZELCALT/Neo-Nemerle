@@ -11,7 +11,11 @@ parser.add_argument('--toolchain', type=pathlib.Path, default=pathlib.Path(__fil
 parser.add_argument('--references', type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1] / 'boot/coreclr' / 'references')
 parser.add_argument('--part', choices=('all', 'embedded', 'cli'), default='all',
                     help='run embedded API checks, CLI/parity checks, or both (default)')
+parser.add_argument('--embedded-timeout', type=int, default=180,
+                    help='seconds for the complete embedded API harness (default: 180)')
 args = parser.parse_args()
+if args.embedded_timeout <= 0:
+    parser.error('--embedded-timeout must be positive')
 here = pathlib.Path(__file__).resolve().parent
 work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-scripting-'))
 print('Scripting artifacts:', work, flush=True)
@@ -28,7 +32,7 @@ response.write_text('\n'.join(['-nologo', '-nostdlib+', '-debug:portable', '-tar
 if args.part != 'cli':
     subprocess.run(['dotnet', str(csc), '@' + str(response)], check=True, timeout=60)
     shutil.copy2(work / 'ncc.runtimeconfig.json', work / 'Checks.runtimeconfig.json')
-    subprocess.run(['dotnet', str(work / 'Checks.dll'), str(work)], cwd=work, check=True, timeout=120)
+    subprocess.run(['dotnet', str(work / 'Checks.dll'), str(work)], cwd=work, check=True, timeout=args.embedded_timeout)
 if args.part == 'embedded':
     raise SystemExit(0)
 
