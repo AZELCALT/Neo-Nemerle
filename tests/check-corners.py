@@ -20,6 +20,10 @@ YES = 'System.Environment.GetCommandLineArgs().Length > 0'   # true, as the comp
 
 # (name, {file: text}, what it prints, or `ERROR:<part of the first error>')
 cases = [
+    ('async-ordinary-block-return-argument', {'main.n':
+     'Identity(value:int):int {value}'
+     'async Invalid():System.Threading.Tasks.Task[int] {finish: {Identity({finish(42);0})}}'},
+     'ERROR:goto (block return?) is not allowed inside expressions'),
     # ---- the flow of values, with what runs it later or again ----
     ('flow-closure-reads-latest', {'main.n': f'''
 mutable x = 1;

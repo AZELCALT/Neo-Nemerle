@@ -105,6 +105,46 @@ Neither the running bootstrap 76 nor the paired-75 matrix validates these later
 corrections. No completion or push is claimed, and tracked bootstrap binaries
 remain unchanged.
 
+## Coroutine storage correction (source 82)
+
+Paired 82 completes the development build and is frozen with 211 artifact hashes
+and its 533-input manifest in `out/facilities-candidate-82/`. Focused compiler
+checks use the same compiler/runtime with source-81 macros (the executable macro
+changes are identical to source 82). All seven gated source/script cases pass:
+receiver selection, preceding call arguments, tuple values, nested script async
+callbacks, captured loops, field assignment selection and array index evaluation
+once. The first six pairs are in `out/facilities-async82-probe.log`; the corrected
+array fixture passes in `out/facilities-async82-array-r3.log`. The earlier array
+fixture incorrectly used `++` as an int-valued expression; Nemerle returns void
+there. Ordinary block returns remain rejected inside call arguments in source,
+script, parallel and incremental modes (`out/facilities-goto82-negative.log`).
+
+The correction keeps late synchronization operands in the existing coroutine,
+leaves the synchronization guard invocation-local, sequences the RHS before
+loading already-selected assignment storage, and puts an implicit script receiver
+in the same display object as its other captures. Raw async spilling no longer
+moves receiver/argument/assignment selections after an await. Aggregate operands
+use transparent temporaries; only compiler-marked suspension exits bypass the
+ordinary expression-context restriction on block returns. User `def` and
+`mutable` binding rules are unchanged.
+
+The complete continuation suite now passes
+(`out/facilities-continuation75-migration-full.log`). The incremental unchanged
+compiler build reuses 120/143 files with equal normalized IL and diagnostics;
+body-edit, spliced-compiler execution and declaration-edit checks remain running.
+The complete native source API suite passes all 52 checks after 840 seconds under
+concurrent load (`out/facilities-native-source73-diagnostic.log`); its old
+300-second aggregate deadline was insufficient. A configurable harness deadline
+allows 1200 seconds for its 19 compiler invocations and 2400 for the dialect
+harness's 41 invocations; the complete dialect diagnostic run is still active.
+No assertions or native-engine checks are disabled.
+
+Full synchronization, book, book-variant and file-module reruns are active on
+probe 82. They are not yet passing gates. The old bootstrap 76 predates these
+corrections, so a current-source full self-bootstrap and final installer/editor
+acceptance are still required. Macro documentation after source 82 changes only
+the description of spilling; its next full snapshot must include that text.
+
 ## Earlier acceptance history (paired 69)
 
 Paired 69 is frozen in `out/facilities-candidate-69/` with 211 artifact hashes and

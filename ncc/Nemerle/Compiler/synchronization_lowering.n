@@ -25,6 +25,9 @@ internal sealed class SynchronizationLowering
   emittedMethod : IMethod;
   mutable guard : LocalValue;
   localArrays : SCG.HashSet[LocalValue]=SCG.HashSet();
+  resumeTargets : SCG.HashSet[int]=SCG.HashSet();
+  persistentOperands : SCG.HashSet[LocalValue]=SCG.HashSet();
+  mutable stateMachine : bool;
 
   public this(manager : ManagerClass, owner : TFunHeader, declaringType : TypeInfo, tailEntry : int, emittedMethod : IMethod)
   {
@@ -61,13 +64,78 @@ internal sealed class SynchronizationLowering
     TExpr.Call(result,function,args.Map(value=>Parm(ParmKind.Normal,value,"",value.Type)),false)
   }
 
+  HasResumeEntry(value : TExpr) : bool
+  {
+    unless(stateMachine) return false;
+    mutable found=false;
+    ExprWalker().Walk(value,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.Label(id,_) when resumeTargets.Contains(id) => found=true;
+        | _ => ();
+      });
+    found
+  }
+
+  // Protection is added after coroutine hoisting. An operand selected before a
+  // resume entry must therefore get storage in the existing machine, rather
+  // than an invocation local that the dispatch bypasses on the next MoveNext.
+  PersistOperands(body : TExpr) : TExpr
+  {
+    when(persistentOperands.Count==0) return body;
+    manager.CheckShared("synchronization coroutine operand storage");
+    def fields : SCG.Dictionary[LocalValue,IField]=SCG.Dictionary();
+    def builder=declaringType :> TypeBuilder;
+    foreach(local in persistentOperands)
+      unless(local.IsManagedPtr || match(local.Type.Hint)
+        { | Some(type) => Nemerle.Compiler.typer.Typer.IsSpanType(type) | _ => false })
+      {
+        def name=Nemerle.Compiler.macros.Macros.NewSymbol("protected_operand");
+        def field=builder.DefineAndReturn(<[ decl: private mutable $(name : name) : $(local.Type : typed); ]>) :> IField;
+        manager.MarkAsAssigned(field); manager.MarkAsUsed(field);
+        fields[local]=field;
+      }
+    when(fields.Count==0) return body;
+    def reference(local : LocalValue) : TExpr
+    {
+      mutable field=fields[local];
+      def receiver=TExpr.This(declaringType.GetMemType());
+      TExpr.FieldMember(local.Type,receiver,field)
+    }
+    def rewrite(value : TExpr) : TExpr
+    {
+      value.Walk(node=>
+        match(node)
+        {
+          | TExpr.LocalRef(local) when fields.ContainsKey(local) => reference(local);
+          | TExpr.Assign(target,expression) when HasResumeEntry(expression) =>
+            // Address() has already selected the receiver and indices in the
+            // persistent operands. Load that selection only after the RHS:
+            // otherwise the emitter itself would spill a field/array receiver
+            // into another ordinary local before the resume entry.
+            def result=NewLocal(expression.Type,"protected_result");
+            TExpr.DefValIn(node.Location,node.Type,result,rewrite(expression),
+              TExpr.Assign(node.Location,node.Type,rewrite(target),Ref(result)));
+          | TExpr.DefValIn(local,initializer,rest) when fields.ContainsKey(local) =>
+            TExpr.Sequence(node.Location,node.Type,
+              TExpr.Assign(manager.InternalType.Void,reference(local),rewrite(initializer)),rewrite(rest));
+          | _ => null;
+        })
+    }
+    rewrite(body)
+  }
+
   Wrap(steps : SCG.List[LocalValue*TExpr], body : TExpr) : TExpr
   {
     mutable result=body;
+    mutable crossesResume=HasResumeEntry(body);
     for(mutable index=steps.Count-1;index>=0;index--)
     {
       mutable selectedStep=steps[index];
       def (local,value)=(selectedStep[0],selectedStep[1]);
+      when(local!=null && crossesResume) _=persistentOperands.Add(local);
+      crossesResume=crossesResume || HasResumeEntry(value);
       result=if(local==null) TExpr.Sequence(result.Type,value,result)
         else TExpr.DefValIn(result.Type,local,value,result);
     }
@@ -523,8 +591,17 @@ internal sealed class SynchronizationLowering
       builder.UpdateEmittedInheritance();
       builder.CreateEmitDeclarations();
     }
+    stateMachine=declaringType is TypeBuilder && !declaringType.LookupMember("<>1__state").IsEmpty;
+    when(stateMachine)
+      ExprWalker().Walk(body,info=>
+        match(info.Node)
+        {
+          | _ is PExpr => info.Skip();
+          | TExpr.Goto(id,_) when id!=tailEntry => _=resumeTargets.Add(id);
+          | _ => ();
+        });
     guard=NewLocal(runtime.GetMemType(),"scope_segment");
-    def result=Rewrite(body);
+    def result=PersistOperands(Rewrite(body));
     owner.uses_try_block=true;
     def attach=if(emittedMethod.GetParameters().Exists(parameter=>parameter.kind!=ParmKind.Normal)
       || declaringType.IsValueType && !emittedMethod.IsConstructor && emittedMethod.Name!=".cctor")

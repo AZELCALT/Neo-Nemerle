@@ -71,6 +71,32 @@ cases = [
     ('exception-release', 'def cell=Cell(); try {Fail(cell);} catch {| _ is System.Exception => ();} def worker=System.Threading.Thread(()=>{def held=System.Threading.Monitor.TryEnter(cell,2000); when(held) System.Threading.Monitor.Exit(cell); System.Console.WriteLine(held);}); worker.Start(); worker.Join();', 'True'),
     ('receiver-once', 'def cell=Cell(); Holder.Get(cell).Value=Calculate(); System.Console.WriteLine(Holder.Calls); System.Console.WriteLine(cell.Value);', '1\n42'),
     ('null-field', 'try {def value=(null:Cell).Value; System.Console.WriteLine(value);} catch {| _ is System.NullReferenceException => System.Console.WriteLine(42);}', '42'),
+    ('awaited-call-receiver', 'def gate=System.Threading.Tasks.TaskCompletionSource.[int]();'
+     'def first=AsyncCallReceiver();first.Value=1;def second=AsyncCallReceiver();second.Value=100;'
+     'def choice=AsyncCallChoice();choice.Current=first;def pending=AwaitedReceiver(gate.Task,choice);'
+     'choice.Current=second;gate.SetResult(41);System.Console.WriteLine(pending.GetAwaiter().GetResult());', '42'),
+    ('awaited-call-argument', 'def gate=System.Threading.Tasks.TaskCompletionSource.[int]();'
+     'def input=Cell();input.Value=1;def pending=AwaitedArgument(gate.Task,input);'
+     'input.Value=100;gate.SetResult(41);System.Console.WriteLine(pending.GetAwaiter().GetResult());', '42'),
+    ('awaited-tuple-value', 'def gate=System.Threading.Tasks.TaskCompletionSource.[int]();'
+     'def input=Cell();input.Value=1;def pending=AwaitedTuple(gate.Task,input);'
+     'input.Value=100;gate.SetResult(41);System.Console.WriteLine(pending.GetAwaiter().GetResult());', '1\n41'),
+    ('awaited-script-this', 'System.Console.WriteLine(NestedAsyncCallbacks(1).GetAwaiter().GetResult());', '6'),
+    ('awaited-captured-loop', 'def gate=System.Threading.Tasks.TaskCompletionSource.[int]();'
+     'def pending=CapturedLoop(10,gate.Task);gate.SetResult(1);'
+     'System.Console.WriteLine(pending.GetAwaiter().GetResult());', '55'),
+    ('awaited-field-selection', 'def gate=System.Threading.Tasks.TaskCompletionSource.[int]();'
+     'def first=Cell();def second=Cell();def choice=AwaitedPicker();choice.Current=first;'
+     'def pending=AwaitedField(gate.Task,choice,first,second);choice.Current=second;gate.SetResult(42);'
+     'System.Console.WriteLine(pending.GetAwaiter().GetResult());', '42\n0'),
+    ('awaited-array-selection', 'def gate=System.Threading.Tasks.TaskCompletionSource.[int]();'
+     'def pending=AwaitedArray(gate.Task);gate.SetResult(42);'
+     'System.Console.WriteLine(pending.GetAwaiter().GetResult());', '42\n0\n1'),
+    ('generic-array-interface', 'mutable values:System.Collections.Generic.IEnumerable[int]=array[20,22];'
+     'mutable total=0;foreach(value in values) total+=value;System.Console.WriteLine(total);', '42'),
+    ('generic-array-iterator', 'def Values():System.Collections.Generic.IEnumerable[int] {'
+     'mutable values:System.Collections.Generic.IEnumerable[int]=array[20,22];foreach(value in values) yield value;}'
+     'mutable total=0;foreach(value in Values()) total+=value;System.Console.WriteLine(total);', '42'),
     ('null-array', 'try {def value=(null:array[int])[0]; System.Console.WriteLine(value);} catch {| _ is System.NullReferenceException => System.Console.WriteLine(42);}', '42'),
     ('bounds', 'try {def value=array[1][2]; System.Console.WriteLine(value);} catch {| _ is System.IndexOutOfRangeException => System.Console.WriteLine(42);}', '42'),
     ('exception-filter-call', 'def cell=Cell(); cell.Value=41; try {throw System.Exception();} catch {| _ when Calculate()==42 => cell.Value=42;} System.Console.WriteLine(cell.Value);', '42'),
@@ -139,10 +165,36 @@ helpers = ('class Counter {public static mutable Value:int=0; public static Work
            'class Incrementer:IIncrementer {public virtual Run(value:ref int):void {value=value+1;} public virtual GenericRun[T](value:ref int,marker:T):void {_=marker; value=value+1;}}\n'
            'class DerivedIncrementer:Incrementer {public override Run(value:ref int):void {value=value+1;} public BaseRun(value:ref int):void {base.Run(ref value);} public override GenericRun[T](value:ref int,marker:T):void {_=marker; value=value+1;}}\n'
            'Fail(value:Cell):void {value.Value=1; throw System.Exception();}\n')
+case_helpers = {
+    'awaited-call-receiver': 'class AsyncCallReceiver {public mutable Value:int;public Add(n:int):int {Value+n}}'
+        'class AsyncCallChoice {public mutable Current:AsyncCallReceiver;}'
+        'async AwaitedReceiver(gate:System.Threading.Tasks.Task[int],choice:AsyncCallChoice):System.Threading.Tasks.Task[int] {'
+        'choice.Current.Add(await gate)}',
+    'awaited-call-argument': 'Combine(first:int,second:int):int {first+second}'
+        'async AwaitedArgument(gate:System.Threading.Tasks.Task[int],input:Cell):System.Threading.Tasks.Task[int] {'
+        'Combine(input.Value,await gate)}',
+    'awaited-tuple-value': 'async AwaitedTuple(gate:System.Threading.Tasks.Task[int],input:Cell):System.Threading.Tasks.Task[string] {'
+        'def pair=(input.Value,await gate);pair[0].ToString()+"\\n"+pair[1].ToString()}',
+    'awaited-script-this': 'async SlowDouble(n:int):System.Threading.Tasks.Task[int] {'
+        'await System.Threading.Tasks.Task.Delay(1);n*2}'
+        'async NestedAsyncCallbacks(n:int):System.Threading.Tasks.Task[int] {'
+        'def total=await System.Threading.Tasks.Task.WhenAll('
+        'System.Threading.Tasks.Task.Run(async ()=>await SlowDouble(n)),SlowDouble(2));'
+        'total[0]+total[1]}',
+    'awaited-captured-loop': 'async CapturedLoop(n:int,gate:System.Threading.Tasks.Task[int]):System.Threading.Tasks.Task[int] {'
+        'mutable total=0;for(mutable i=1;i<=n;i++) {'
+        'def read=()=>i;def value=await gate;total+=read()*value;}total}',
+    'awaited-field-selection': 'class AwaitedPicker {public mutable Current:Cell;}'
+        'async AwaitedField(gate:System.Threading.Tasks.Task[int],choice:AwaitedPicker,first:Cell,second:Cell):System.Threading.Tasks.Task[string] {'
+        'choice.Current.Value=await gate;first.Value.ToString()+"\\n"+second.Value.ToString()}',
+    'awaited-array-selection': 'async AwaitedArray(gate:System.Threading.Tasks.Task[int]):System.Threading.Tasks.Task[string] {'
+        'mutable values=array[0,0];values[Operands.Index()]=await gate;'
+        'values[0].ToString()+"\\n"+values[1].ToString()+"\\n"+Operands.Calls.ToString()}',
+}
 for name, body, expected in cases:
     if a.case and name not in a.case:
         continue
-    source = prelude + helpers + 'Run():void {' + body + '} Run();\n'
+    source = prelude + helpers + case_helpers.get(name, '') + 'Run():void {' + body + '} Run();\n'
     path = work / 'main.n'
     path.write_text(source)
     compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(path), '-out:' + str(work / 'program.dll'),
@@ -167,7 +219,7 @@ for name, body in [
 ]:
     if a.case and name not in a.case:
         continue
-    source = prelude + helpers + 'Run():void {' + body + '} Run();\n'
+    source = prelude + helpers + case_helpers.get(name, '') + 'Run():void {' + body + '} Run();\n'
     for suffix in ('.n', '.ns'):
         path = work / ('rejected' + suffix)
         path.write_text(source)
