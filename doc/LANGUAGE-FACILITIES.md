@@ -1404,3 +1404,35 @@ These results do not yet establish source handler execution or final bootstrap.
 - The user defines atomic-operation intent. Automatic locking protects only scope segments split by calls.
 - Commit and push to AZELCALT/Neo-Nemerle after the complete implementation and validation, as subsequently
   authorized by the user. Replacing tracked bootstrap binaries still requires separate authorization.
+
+## Source-82 wider reruns
+
+The full synchronization suite, all 191 executable book examples and all 375
+script/parallel/incremental book variants pass on probe 82:
+`out/facilities-synchronization82-full-probe.log`,
+`out/facilities-book82-probe.log`, and
+`out/facilities-book-variants82-probe.log`. Each process exits zero.
+
+The native source and dialect API reruns also exit zero: 52 automatic native
+checks in 840 seconds, then 221 dialect checks in 1997 seconds with the configured
+2400-second deadline (`out/facilities-native-source73-diagnostic.log` and
+`out/facilities-native-dialect73-complete-deadline.log`). The first dialect retry
+exceeds 1200 seconds; it is retained as a failed deadline run, not a pass.
+
+File-module execution now gets through the previous async failures, then fails
+binding `config.settings` in its async early-access fixture
+(`out/facilities-file-modules82-probe-r2.log`). Explicitly marking the declaration
+public does not fix lookup (`out/facilities-early82-compile.log`); that speculative
+fixture edit is reverted. The lookup failure still needs correction.
+
+Incremental unchanged-build IL/message equivalence passes, but the subsequent
+body-edit full comparison exceeds its 1200-second compile deadline. It is not a
+completed incremental gate. The compiler-build deadline is now configurable
+(`--compile-timeout`, default 3600 seconds); remaining body-edit, spliced-compiler
+and declaration-edit assertions remain enabled and still require validation.
+
+Full snapshot 83 is frozen in `out/facilities-bootstrap-source-83/` (5641 inputs,
+with `out/facilities83-bootstrap-sources.json`) and its self-bootstrap is active.
+Its executable core matches paired 82; the sole core-input difference is a
+verified documentation-only macro comment. The snapshot predates the later
+incremental deadline adjustment. No tracked boot binaries are replaced.
