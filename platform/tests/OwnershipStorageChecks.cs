@@ -38,7 +38,7 @@ class OwnershipStorageChecks
         return type;
     }
 
-    static MethodDefinition Caller(ModuleDefinition module, TypeReference owner, TypeReference fieldType, bool valueType)
+    static MethodDefinition Caller(ModuleDefinition module, TypeReference owner, TypeReference fieldType, bool valueType, bool isVolatile = false)
     {
         var type = new TypeDefinition("", "Caller", TA.Public | TA.Abstract | TA.Sealed, module.TypeSystem.Object);
         module.Types.Add(type);
@@ -59,11 +59,15 @@ class OwnershipStorageChecks
             il.Emit(OpCodes.Newobj, ctor); il.Emit(OpCodes.Stloc, local);
         }
         il.Emit(valueType ? OpCodes.Ldloca : OpCodes.Ldloc, local);
-        il.Emit(OpCodes.Ldc_I4, 41); il.Emit(OpCodes.Stfld, field);
+        il.Emit(OpCodes.Ldc_I4, 41);
+        if (isVolatile) il.Emit(OpCodes.Volatile);
+        il.Emit(OpCodes.Stfld, field);
         il.Emit(valueType ? OpCodes.Ldloca : OpCodes.Ldloc, local);
+        if (isVolatile) il.Emit(OpCodes.Volatile);
         il.Emit(OpCodes.Ldflda, field); il.Emit(OpCodes.Dup); il.Emit(OpCodes.Ldind_I4);
         il.Emit(OpCodes.Ldc_I4_1); il.Emit(OpCodes.Add); il.Emit(OpCodes.Stind_I4);
         il.Emit(valueType ? OpCodes.Ldloca : OpCodes.Ldloc, local);
+        if (isVolatile) il.Emit(OpCodes.Volatile);
         il.Emit(OpCodes.Ldfld, field); il.Emit(OpCodes.Ret);
         return method;
     }
@@ -96,19 +100,21 @@ class OwnershipStorageChecks
         }
     }
 
-    static void Local(bool valueType, bool generic)
+    static void Local(bool valueType, bool generic, bool isVolatile = false)
     {
-        using (var assembly = Assembly("OwnershipLocal" + valueType + generic))
+        using (var assembly = Assembly("OwnershipLocal" + valueType + generic + isVolatile))
         {
             var module = assembly.MainModule;
             var owner = Owner(module, valueType, generic);
+            if (isVolatile) owner.Fields[0].FieldType = new RequiredModifierType(
+                module.ImportReference(typeof(System.Runtime.CompilerServices.IsVolatile)), owner.Fields[0].FieldType);
             TypeReference receiver = owner;
             if (generic)
             {
                 var instance = new GenericInstanceType(owner);
                 instance.GenericArguments.Add(module.TypeSystem.Int32); receiver = instance;
             }
-            var caller = Caller(module, receiver, owner.Fields[0].FieldType, valueType);
+            var caller = Caller(module, receiver, owner.Fields[0].FieldType, valueType, isVolatile);
             var emission = new ClrEmission();
             emission.OwnershipStorageField(null, owner.FullName, "value", valueType);
             Patch(emission, module);
@@ -116,6 +122,13 @@ class OwnershipStorageChecks
             Check(caller.Body.Instructions.Count(i => i.OpCode == OpCodes.Call &&
                 ((MethodReference)i.Operand).Name.StartsWith("_N_ownership_storage_")) == 3, "missing storage operation");
             Check(owner.Methods.Count(m => m.Name.StartsWith("_N_ownership_storage_")) == 3, "wrong accessor count");
+            if (isVolatile)
+            {
+                Check(!caller.Body.Instructions.Any(i => i.OpCode == OpCodes.Volatile), "volatile prefix remained on a call");
+                Check(owner.Methods.Where(m => m.Name.StartsWith("_N_ownership_storage_")).All(
+                    m => m.Body.Instructions.Any(i => i.OpCode == OpCodes.Volatile) ==
+                        (m.Name != ClrEmission.OwnershipStorageName("ref", "value"))), "storage barrier was lost or put on an address");
+            }
             // A reused type already includes its backend entries. Verify them
             // rather than duplicating methods or trusting a name collision.
             typeof(ClrEmission).GetField("reusePrevious", BindingFlags.Instance | BindingFlags.NonPublic)
@@ -185,6 +198,7 @@ class OwnershipStorageChecks
     static void Main(string[] args)
     {
         Local(false, false); Local(true, false); Local(false, true); Local(true, true);
+        Local(false, false, true); Local(true, false, true);
         Foreign(args[0], false); Foreign(args[0], true);
         IdentityAndReadonly();
         Console.WriteLine("PASS: private ownership storage get/set/ref for classes, structs, generics and separate assemblies");
