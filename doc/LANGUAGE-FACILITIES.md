@@ -20,10 +20,10 @@ scripting and LSP, then fails its editor dependency download inside the sandbox.
 The approved packaging retry and bundled-server initialization test both pass.
 This does not validate the bootstrap's unexecuted full test phase.
 
-Private shared-field return origins are under validation. Source 84 passes eight
-source/script outcomes but fails the source-removed DLL consumer. Source 86
+Private shared-field return origins pass on source 86, including eight
+source/script outcomes and the source-removed DLL consumer. Source 86
 adds a separate imported-field origin lookup that preserves ordinary visibility;
-its frozen build is running. Private exclusive writeback, broader borrowed
+its complete development build exits zero. Private exclusive writeback, broader borrowed
 origins and resumable CLR signature/construction and async/iterator boundaries
 remain incomplete, alongside final current-source acceptance and the push.
 
@@ -1534,3 +1534,19 @@ Node's `spawnSync("dotnet")` is denied with EPERM, not because .NET is missing.
 Source 85 fails to build because the new match uses `ExternalTypeInfo` without
 its enclosing `LibraryReference` type. The corrected fully qualified name is
 frozen in source 86 (`out/facilities86-input-sources.json`); validation is pending.
+
+Source 86 subsequently completes its compiler/macros/CLI/scripting build.
+`out/facilities-private-shared86-targeted.log` exits zero with all eight
+source/script outcomes and all source-removed DLL checks: a shared read succeeds,
+mutation and an overlapping exclusive owner loan fail, and direct field access
+remains rejected. Candidate 86 is frozen with 211 artifact hashes in
+`out/facilities-candidate-86/artifacts.json`. The book now distinguishes supported
+private shared origins from unfinished private exclusive writeback.
+
+The subsequent complete borrowed-projections suite also exits zero on candidate
+86, along with type-flow, runtime and access-discovery, in
+`out/facilities-acceptance86/results.json`. The remaining facilities suites are
+running from full frozen snapshot 87 (5641 inputs,
+`out/facilities87-bootstrap-sources.json`). All 533 core hashes match candidate
+86. Its separate complete self-bootstrap is active in
+`out/facilities-self-bootstrap-87/`; no tracked bootstrap files are replaced.

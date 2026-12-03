@@ -50,8 +50,12 @@ Run();
 
 The view is read-only. Its scope ends before the owner writes the field again.
 Exclusive borrowed results use an exclusive parameter and destination instead.
-Direct public owned-field paths have source, script and DLL checks; broader
-origin combinations and escaping borrowed holders remain development work.
+Shared results may also originate from a private owned field: put the checked
+method inside the class so its body can read that field. The compiler records
+the origin for loan checking across libraries; this does not make the field
+accessible to callers. Private shared origins have source, script and
+source-removed DLL checks. Exclusive private-field writeback, broader origin
+combinations and escaping borrowed holders remain development work.
 
 `copy` produces a deep immutable snapshot, preserving supported graph sharing
 and cycles. It must reject unsupported resources rather than silently retain
@@ -132,7 +136,7 @@ acceptance remain required.
 | Facility | Completed integration checks |
 | --- | --- |
 | Ownership | General ownership, resource cleanup, partial moves, policy fields, affine delegates and escaping owned closures, exceptions, async/iterator cleanup, checked library contracts and C# masks. The earlier closure-storage regression is fixed. |
-| Borrowed results | Public owned-field origins and aliases, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments, struct receivers and source-removed DLL consumers. |
+| Borrowed results | Public owned-field origins and aliases, private shared-field results, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments, struct receivers and source-removed DLL consumers. |
 | Copy and reference | Snapshot and immutable-policy suites, inherited/generic layouts, getters, cycles, sharing, incremental invalidation, local/nonlocal cells and C# read-only boundaries. |
 | Synchronization | Source/script execution, repeated parallel compilation, CLR ref-return ordering, coordination across DLLs and C# runtime-only deployment. |
 | Callable effects | Callable qualification, formulas, inference, generic/field/array storage, library and C# contracts, late diagnostics and incremental invalidation. |
@@ -146,7 +150,8 @@ acceptance remain required.
 ## What remains unfinished
 
 - **Broader borrowed origins:** public owned-field paths and scoped indexed
-  selections work. Private/property/indexed-result paths, mixed return origins
+  selections and private shared-field results work. Exclusive private-field
+  writeback, property/indexed-result paths, mixed return origins
   and loans stored in escaping holders still need checked lifetime contracts.
 - **Resumable CLR signatures:** native ref/out calls inside a handler preserve
   their selected storage. This does not allow an algebraically resumable
