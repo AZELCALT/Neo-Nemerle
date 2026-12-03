@@ -86,12 +86,25 @@ namespace Nemerle.Platform
                 method.Parameters[0].ParameterType.FullName != receiver.FullName ||
                 operation == "set" && method.Parameters[1].ParameterType.FullName != field.FieldType.FullName) return false;
             var body = method.Body.Instructions;
-            if (body.Count != (operation == "set" ? 4 : 3) || body[0].OpCode != OpCodes.Ldarg_0 ||
+            var isVolatile = operation != "ref" && OwnershipVolatile(field.FieldType);
+            if (body.Count != (operation == "set" ? 4 : 3) + (isVolatile ? 1 : 0) || body[0].OpCode != OpCodes.Ldarg_0 ||
                 body[body.Count - 1].OpCode != OpCodes.Ret || operation == "set" && body[1].OpCode != OpCodes.Ldarg_1) return false;
+            if (isVolatile && body[body.Count - 3].OpCode != OpCodes.Volatile) return false;
             var access = body[body.Count - 2];
             var slot = access.Operand as FieldReference;
             return access.OpCode == (operation == "set" ? OpCodes.Stfld : operation == "ref" ? OpCodes.Ldflda : OpCodes.Ldfld) &&
                 slot != null && slot.Name == field.Name && slot.DeclaringType.GetElementType().FullName == field.DeclaringType.FullName;
+        }
+
+        private static bool OwnershipVolatile(TypeReference type)
+        {
+            while (type is RequiredModifierType || type is OptionalModifierType)
+            {
+                var required = type as RequiredModifierType;
+                if (required != null && required.ModifierType.FullName == "System.Runtime.CompilerServices.IsVolatile") return true;
+                type = ((TypeSpecification)type).ElementType;
+            }
+            return false;
         }
 
         private void DefineOwnershipStorage(ModuleDefinition module, TypeDefinition owner, FieldDefinition field)
@@ -119,6 +132,10 @@ namespace Nemerle.Platform
                 var il = method.Body.GetILProcessor();
                 il.Emit(OpCodes.Ldarg_0);
                 if (operation == "set") il.Emit(OpCodes.Ldarg_1);
+                // Taking an address does not load or store the value. The CLR
+                // rejects volatile.ldflda; the native ref consumer supplies the
+                // memory semantics of its own operation (e.g. Interlocked).
+                if (operation != "ref" && OwnershipVolatile(field.FieldType)) il.Emit(OpCodes.Volatile);
                 il.Emit(operation == "set" ? OpCodes.Stfld : operation == "ref" ? OpCodes.Ldflda : OpCodes.Ldfld, slot);
                 il.Emit(OpCodes.Ret);
                 MarkOwnershipStorage(module, owner, method);
@@ -171,6 +188,11 @@ namespace Nemerle.Platform
                             if (operation == "set") entry.Parameters.Add(new ParameterDefinition(field.FieldType));
                             instruction.OpCode = OpCodes.Call;
                             instruction.Operand = entry;
+                            // Keep labels and sequence points on the prefix, but
+                            // perform its barrier inside the accessor. A volatile
+                            // prefix is not a valid prefix of a method call.
+                            if (instruction.Previous != null && instruction.Previous.OpCode == OpCodes.Volatile)
+                                instruction.Previous.OpCode = OpCodes.Nop;
                         }
                     }
                 }
