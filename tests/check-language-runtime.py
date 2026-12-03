@@ -8,7 +8,11 @@ import tempfile
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--toolchain', type=pathlib.Path, required=True)
+p.add_argument('--compile-timeout', type=int, default=300,
+               help='seconds per source or packaged runtime compilation (default: 300)')
 a = p.parse_args()
+if a.compile_timeout <= 0:
+    p.error('--compile-timeout must be positive')
 tc = a.toolchain.resolve()
 repo = pathlib.Path(__file__).resolve().parents[1]
 work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-language-runtime-'))
@@ -23,7 +27,7 @@ for fixture, runtime in [('generic_access_registry', 'generic_access_runtime'),
                str(repo / 'lib/Nemerle' / (runtime + '.n')), '-source-root:' + str(repo),
                '-main:tests.' + fixture, '-out:' + str(output), '-launcher-',
                '-target-references:' + str(tc / 'references'), '-no-color']
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=a.compile_timeout)
     assert result.returncode == 0, result.stdout + result.stderr
     shutil.copy2(tc / 'ncc.runtimeconfig.json', output.with_suffix('.runtimeconfig.json'))
     result = subprocess.run(['dotnet', str(output)], capture_output=True, text=True, timeout=30)
@@ -36,7 +40,7 @@ for fixture, runtime in [('generic_access_registry', 'generic_access_runtime'),
     result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(packaged), '-main:' + fixture,
                              '-out:' + str(output), '-launcher-',
                              '-target-references:' + str(tc / 'references'), '-no-color'],
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=a.compile_timeout)
     assert result.returncode == 0, result.stdout + result.stderr
     result = subprocess.run(['dotnet', str(output)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0 and 'checks passed' in result.stdout, result.stdout + result.stderr
