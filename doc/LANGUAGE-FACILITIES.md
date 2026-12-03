@@ -25,6 +25,37 @@ The complete source-72 paired build passes. Full bootstrap 73 is running from
 frozen inputs with the same core sources and the corrected script fixture;
 its expanded tests and the final requirement audit remain outstanding.
 
+The paired-72 executable book run exposes a script-state regression in
+`11-scripts.md:91`: a masked function increments the shared field, but later
+top-level code prints a stale constructor-local zero. Writer discovery scans
+only top-level functions before masks are flattened. Source 74 stages recursive
+mask-only writer discovery (ordinary nested classes stay separate) and unions
+writes for same-named functions instead of replacing their previous summary.
+`check-script-book-usage.py` now checks the book tally directly and as a relocated
+artifact, plus nested masks, same-named masks and ordinary overloads. The fix is
+frozen in `out/facilities-source-74/`. Its compiler probe passes the complete
+script-book workflow suite (`out/facilities-script-state74-probe.log`), including
+relocated tally artifacts, nested masks and overloads. The standard scripting
+runner reaches its embedded harness 120-second deadline under concurrent builds
+(`out/facilities-scripting74-probe.log`), so it is not a passing full suite.
+A diagnostic-only rerun of the same embedded checks with per-check logging
+completes successfully (`out/facilities-embedded74-trace.log`), including the new
+shared-state assertion. The full paired build is not yet complete.
+The ongoing bootstrap 73 uses the older frozen sources and must not be reported
+as validating this correction.
+
+A separate native-mask audit reproduces rejection of a generic `ref T` setter
+calling a fully handled generic data wrapper
+(`out/facilities-native-generic72-audit/compile.log`). Source 75 stages treating
+opaque generic results as data at a closed boundary, while concrete callable
+results and unknown effect rows retain effect-aware transport. The expanded
+native-boundary suite covers generic setters, transported callable values,
+source-removed DLL forwarding and C# generic setters. Source 75 freezes both
+this change and the source-74 script-state fix; its build is active and the
+new generic behavior is unvalidated. Later worktree tests include these new
+regressions, so the ongoing paired-72 runner may report the known old behavior;
+its earlier passing suites do not validate either staged correction.
+
 ## Earlier acceptance history (paired 69)
 
 Paired 69 is frozen in `out/facilities-candidate-69/` with 211 artifact hashes and
