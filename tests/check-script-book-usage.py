@@ -56,8 +56,11 @@ with tempfile.TemporaryDirectory(prefix='nemerle script book ') as directory:
     answer = example('answer.ns')
     assert run('run', answer).stdout.strip() == '42'
 
+    assert run('run', example('tally.ns')).stdout.strip() == '42\n1'
+
     # Compile does not run the script. Relocating the whole saved set needs neither original source nor child files.
-    for source, expected in [(greet, 'Hello, Ada!'), (example('use_counter.ns'), 'counter ready\n1\n2')]:
+    for source, expected in [(greet, 'Hello, Ada!'), (example('use_counter.ns'), 'counter ready\n1\n2'),
+                             (example('tally.ns'), '42\n1')]:
         artifact = work / (source.stem + '.dll')
         assert run('compile', source, artifact).stdout.strip() == ''
         relocated = work / ('relocated-' + source.stem)
@@ -69,6 +72,23 @@ with tempfile.TemporaryDirectory(prefix='nemerle script book ') as directory:
         if dependencies.exists():
             shutil.copytree(dependencies, relocated / dependencies.name)
         assert run('run-compiled', relocated / artifact.name, '--', 'Ada', cwd=relocated).stdout.strip() == expected
+
+    # Every mask shares the script's field storage, including nested masks and
+    # methods with identical emitted source names that write different fields.
+    for name, text, expected in [
+        ('nested_state', 'mutable value:int=0; mask outer {mask inner {public Bump():void {value++;}}}'
+         'nested_state.outer.inner.Bump(); System.Console.WriteLine(value);', '1'),
+        ('same_name_state', 'mutable first:int=0;mutable second:int=0;'
+         'mask left {public Bump():void {first++;}} mask right {public Bump():void {second++;}}'
+         'same_name_state.left.Bump();same_name_state.right.Bump();'
+         'System.Console.WriteLine(first);System.Console.WriteLine(second);', '1\n1'),
+        ('overloaded_state', 'mutable first:int=0;mutable second:int=0;'
+         'Bump():void {first++;} Bump(n:int):void {second+=n;}'
+         'Bump();Bump(2);System.Console.WriteLine(first);System.Console.WriteLine(second);', '1\n2'),
+    ]:
+        source = work / (name + '.ns')
+        source.write_text(text + '\n')
+        assert run('run', source).stdout.strip() == expected, name
 
     # The transcript itself supplies both the entered commands and expected values.
     repl = chapter.split('## Interactive use: the REPL\n', 1)[1]

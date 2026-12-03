@@ -83,6 +83,7 @@ public static class ScriptingChecks {
   var inc=(Func<int>)a.GetFunction("x.Inc",typeof(Func<int>));
   var dbl=(Func<int>)a.GetFunction("x.math.Double",typeof(Func<int>));
   Check(inc()==4 && dbl()==8 && ((Func<int>)b.GetFunction("x.Inc",typeof(Func<int>)))()==4,"one context per evaluation, shared by masks");
+  Check((int)Eval("mutable count:int=0; mask outer {mask inner {public Bump():void {count++;}}} x.outer.inner.Bump(); count\n").Value==1,"top-level reads observe masked writes in the same instance");
   Check((int)Eval("mask math { Double(n : int) : int { n * 2 } F(Double : int) : int { Double + 1 } }\nx.math.F(4)\n").Value==5,"local shadowing");
   Check((int)Eval("A() : int { 7 }\nx.A()\n").Value==7,"file-qualified root function");
   Check(Eval("null : string\n").Kind==ScriptResultKind.Value && Eval("null : string\n").Value==null,"null value");
