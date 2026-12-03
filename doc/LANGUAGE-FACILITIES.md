@@ -1425,6 +1425,16 @@ binding `config.settings` in its async early-access fixture
 public does not fix lookup (`out/facilities-early82-compile.log`); that speculative
 fixture edit is reverted. The lookup failure still needs correction.
 
+Follow-up: this is a stale fixture, not a source lookup regression. `StateVisible`
+deliberately requires a module import for qualified source state, and the fixture
+also declares that state private. The corrected fixture exports `settings` and
+uses reflection for the first property read, preserving the intentional absence
+of an import so that the waiting guard is actually exercised. Paired 82 produces
+the complete expected seven-line output. A separate importing caller reads and
+writes the same state and produces `config sees loaded`, `loaded`, `changed`.
+The fixture also checks that a non-importing source caller is still rejected.
+The complete file-module rerun remains required.
+
 Incremental unchanged-build IL/message equivalence passes, but the subsequent
 body-edit full comparison exceeds its 1200-second compile deadline. It is not a
 completed incremental gate. The compiler-build deadline is now configurable

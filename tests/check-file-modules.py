@@ -876,7 +876,7 @@ Console.WriteLine(await AsyncInAsync(10))
     source('early/config.n', '''using System;
 using System.Threading.Tasks;
 
-mutable settings : string = null;
+public mutable settings : string = null;
 async Load() : Task[string] { await Task.Delay(50); "loaded" }
 settings = await Load();
 Console.WriteLine("config sees " + Get());
@@ -891,8 +891,10 @@ public Get() : int { 1 }
 ''')
     source('early/main.n', '''using System;
 // its public state is a property that waits too (a field's read could not), as C# and reflection see it
-Console.WriteLine(config.settings);
 def property = typeof(config).GetProperty("settings") :> System.Reflection.PropertyInfo;
+// Qualified source state requires `using config;`, which would initialize it first.
+// Reflection exercises the public property's waiting guard before any import or call.
+Console.WriteLine(property.GetValue(null));
 def noField = object.ReferenceEquals(typeof(config).GetField("settings"), null);
 Console.WriteLine($"$(property != null) $(property.GetValue(null)) $noField");
 Console.WriteLine(config.Get());
@@ -915,6 +917,23 @@ loaded!
 broken failed broken failed
 7''':
         raise RuntimeError('async files called early: got\n' + got)
+    # Source state keeps the usual import requirement, including for async files.
+    source('early/main.n', '''using config;
+System.Console.WriteLine(config.settings);
+config.settings = "changed";
+System.Console.WriteLine(config.Get());
+''')
+    run([runtime, compiler, work / 'early/main.n', work / 'early/config.n',
+         '-source-root:' + str(work / 'early'), '-out:' + str(work / 'early-imported.exe'),
+         '-no-color', *modern_references])
+    shutil.copy2(compiler.with_name('ncc.runtimeconfig.json'), work / 'early-imported.runtimeconfig.json')
+    got = run([runtime, work / 'early-imported.exe']).stdout.strip()
+    if got != 'config sees loaded\nloaded\nchanged':
+        raise RuntimeError('imported async file state: got\n' + got)
+    source('early/main.n', 'System.Console.WriteLine(config.settings);')
+    run([runtime, compiler, work / 'early/main.n', work / 'early/config.n',
+         '-source-root:' + str(work / 'early'), '-out:' + str(work / 'early-no-import.exe'),
+         '-no-color', *modern_references], False, "unbound name `settings' in `config'")
     # top-level state: the inference pass sees the values a `$"..."' string names (they are its locals there too),
     # and an initializer typed on its own (the pass could not settle it) has its overloads resolved before its types
     # are fixed (`x == null' with == overloaded)
