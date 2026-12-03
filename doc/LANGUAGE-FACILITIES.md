@@ -2,8 +2,9 @@
 
 ## Current verified checkpoint
 
-Latest committed checkpoint: `3a981b2` (book coverage), following `7458fda`
-(qualified receiver lookup) and `3bb7bf3` (editor/Nitra migration).
+Latest committed checkpoints include `782d6a6` (embedded harness deadline),
+`4057c15` (generic native masks), `a944477` (script mask state) and `fea7bec`
+(closed native masks), following the qualified receiver and editor/Nitra fixes.
 The complete plan is **not done** and has not been pushed. No tracked bootstrap
 binaries have been replaced.
 
@@ -63,6 +64,46 @@ unknown callback rows and invalid masks remain rejected. Complete paired
 validation is pending. Later worktree tests include these new
 regressions, so the ongoing paired-72 runner may report the known old behavior;
 its earlier passing suites do not validate either staged correction.
+
+## Broader regression audit after paired 75
+
+Commits through `782d6a6` include the closed native masks, generic masks, script
+mask-state correction and configurable embedded deadline. Paired 75 completes
+its development build and is frozen in `out/facilities-candidate-75/`. Its
+acceptance run uses frozen source-76 tests to avoid changing fixtures mid-run.
+The earlier paired-72 run completes 33/35 suites: its two failures reproduce the
+newly added masked-state and open-generic regressions against the old compiler.
+
+Full bootstrap 73 builds both compiler stages, all four Nitra stages, portable
+runtime, scripting, LSP and VSIX, then exposes these broader failures. They are
+not hidden by the passing facility matrix:
+
+| Failing suite | Current evidence and followup |
+| --- | --- |
+| Book | Only the masked-state tally fails; the paired-74 scripting workflow and embedded/CLI suites pass after its correction. |
+| Book variants | Nested async script lambdas select a display object while their implicit script receiver still belongs to the machine. Source 78 stages a common storage owner; not yet validated. |
+| File modules | `Sum` fails after an awaited captured loop. Its IL retains ordinary receiver locals across resume; synchronization creates those locals after coroutine hoisting. Staged persistence and assignment sequencing corrections need a fresh compiler and execution checks. |
+| Grammar regressions | Generic array interface dispatch throws from CLR `GetInterfaceMap`. The corrected runtime passes both array source/script cases and all five upstream grammar fixtures (`out/facilities-grammar77-probe.log`). |
+| Pascal | The front end requests deep snapshots of mutable compiler metadata and saved scope references. Targeted reference migrations pass the front end, grammar, all 31 programs and diagnostic checks (`out/facilities-pascal75-migration.log`). |
+| Corners | Generic swap now uses an ordinary mutable temporary; unchecked Content reports its snapshot boundary. All 11 previously affected source/script/parallel/incremental runs pass on paired 75. |
+| Continuation | The plugin fixture dereferences nullable reflection output without a check. An explicit `MethodInfo` narrowing and path-safe runtime suffix removal pass the isolated failing stage, including a workspace path with spaces (`out/facilities-continuation75-copies-run-r3.log`); the complete suite rerun is pending. |
+| Nitra comparison | 71/72 pass; the definition fixture exceeds its 30-second isolated-worker deadline. A 120-second rerun passes native, side and recovery checks (side wall time 41 seconds). Bootstrap uses that deadline; complete differential rerun remains required. |
+| Incremental | The old test requires all but two compiler files to reuse IL. Qualified contracts intentionally request conservative retyping, including constructor dependents. The updated check retains actual IL reuse, exact IL/message equivalence, execution of the spliced compiler, and full declaration-edit invalidation; its complete rerun remains required. |
+
+Source 77 provides the corrected runtime and richer closure-owner diagnostics.
+Its direct script reproduction is in `out/facilities-async77-audit/compile.log`;
+`out/facilities-async73-sum.il` shows the skipped receiver locals after resumption.
+Source 78 freezes the first combined synchronization/capture corrections. A later
+worktree adjustment also moves the RHS before loading already-selected assignment
+storage, avoiding another invocation-local spill in the IL emitter. That final
+adjustment is not in source 78; source 79 freezes it and is building. The focused
+source-78 test passes the nested script receiver case in source and scripts,
+then reproduces the remaining captured-loop failure with a gated task
+(`out/facilities-async78-probe-r2.log`). The gate guarantees suspension without
+relying on scheduler timing.
+Neither the running bootstrap 76 nor the paired-75 matrix validates these later
+corrections. No completion or push is claimed, and tracked bootstrap binaries
+remain unchanged.
 
 ## Earlier acceptance history (paired 69)
 
