@@ -490,9 +490,11 @@ def dir = Path.Combine(System.AppContext.BaseDirectory, "plugin");
 def plugin = PluginContext(dir).LoadFromAssemblyPath(Path.Combine(dir, "plug.dll"));
 mutable run : MethodInfo = null;
 foreach (t in plugin.GetTypes()) when (run == null) run = t.GetMethod("Run");
-def said = run.Invoke(null, null) :> string;
-def own = said.EndsWith(Path.Combine("plugin", "Nemerle.dll"));
-System.Console.WriteLine(said.Substring(0, said.LastIndexOf(' ')) + (if (own) " (its own Nemerle.dll)" else " (the host's Nemerle.dll)"));
+def said = (run :> MethodInfo).Invoke(null, null) :> string;
+def runtimePath = Path.Combine(dir, "Nemerle.dll");
+def own = said.EndsWith(" " + runtimePath);
+def data = if (own) said.Substring(0, said.Length - runtimePath.Length - 1) else said;
+System.Console.WriteLine(data + (if (own) " (its own Nemerle.dll)" else " (the host's Nemerle.dll)"));
 System.Console.WriteLine("host " + s.Read.[int]("value").ToString());
 ''')
     run([*ncc_command(T), copies / 'host.n', '-source-root:' + str(copies), '-out:' + str(copies / 'host.exe'), '-no-color'])

@@ -261,7 +261,7 @@ when ({YES}) Mode = "on";
 using state;
 def m : string = state.Mode;
 {W}(m)
-'''}, 'ERROR:expected string, got content'),
+'''}, 'ERROR:copy needs an immutable snapshot representation for Nemerle.Scopes.Content'),
 
     # ---- spaces ----
     ('space-scope-and-dial-same-file', {'main.n': '''
@@ -427,7 +427,7 @@ Run(l : list[int], b : bool, m : int) : int {{ match (l) {{ | [] when b => 0 | _
 Run() : string {{
   mutable total = 0;
   def add(x : ref int, by : int) : void {{ x += by; total += by }}
-  def swap[T](a : ref T, b : ref T) : void {{ def t = a; a = b; b = t }}
+  def swap[T](a : ref T, b : ref T) : void {{ mutable t = a; a = b; b = t }}
   def down(x : ref int) : void {{ when (x > 0) {{ x--; down(ref x) }} }}
   def get(x : out int) : void {{ x = 7 }}
   mutable n = 1; add(ref n, 2); add(ref n, 2);
