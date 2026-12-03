@@ -224,7 +224,7 @@ if not a.quick:
     ]
     if not a.no_comparison:
         suites.append(('nitra-comparison', ['check-nitra-comparison.py', '--toolchain', T, '--references', R,
-                                            '--no-benchmarks', '--output', out / 'comparison.json']))
+                                            '--no-benchmarks', '--timeout', '120', '--output', out / 'comparison.json']))
 def run_suite(name, command):
     step(name, [py, tests / command[0], *command[1:]], env={'NITRA_VERIFY': '1'} if name == 'nitra-comparison' else None,
          required=False)
