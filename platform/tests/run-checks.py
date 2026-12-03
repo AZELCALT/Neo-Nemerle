@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='nemerle-emission-') as folder:
     ref_versions = list((dotnet_root / 'packs/Microsoft.NETCore.App.Ref').iterdir())
     references = sorted(ref_versions, key=lambda p: tuple(int(x) for x in p.name.split('.')[:3]))[-1]
     tfm = 'net' + references.name.split('.')[0] + '.0'
-    for driver in ('EmissionChecks', 'AttributeChecks', 'AssemblySessionChecks'):
+    for driver in ('EmissionChecks', 'AttributeChecks', 'AssemblySessionChecks', 'OwnershipStorageChecks'):
         test_sources = sources + [here / (driver + '.cs')]
         mono = output / (driver + '.exe')
         run('mcs', '-r:' + str(cecil), '-out:' + str(mono), *test_sources)
