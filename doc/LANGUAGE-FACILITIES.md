@@ -2,11 +2,30 @@
 
 ## Current verified checkpoint
 
-Review checkpoints include `0f0374d`, following `b88b9f2` and `f1ff254`.
-This followup checkpoints typed receiver reuse and tested editor/Nitra reference
-migrations; full type-flow and bootstrap validation remain active.
+Latest committed checkpoint: `3a981b2` (book coverage), following `7458fda`
+(qualified receiver lookup) and `3bb7bf3` (editor/Nitra migration).
 The complete plan is **not done** and has not been pushed. No tracked bootstrap
 binaries have been replaced.
+
+Paired 71 passes all **34 acceptance suites** in
+`out/facilities-acceptance71/results.json`, including the complete 65-case
+source/script type-flow checks. Its full self-bootstrap passes both compiler
+stages, all four Nitra stages, portable runtime, scripting and LSP. It stops at
+the network-dependent VSIX packaging step; a separately approved packaging retry
+passes, but the normal full bootstrap test phase has not run. The editor passes
+97 protocol checks; VSIX contents/startup and Python book rendering also pass.
+
+Current uncommitted source 72 addresses a closed native effect-mask boundary:
+a function that fully handles an operation and returns ordinary data must remain
+callable from constructors and native ref/out wrappers. Its compiler has built;
+all 11 source/script regressions and DLL/C# checks pass on the paired toolchain
+(`out/facilities-native-effect-boundaries72-paired.log`). Unknown callback rows,
+escaping operations and callable factories must retain effect-aware transport.
+The complete source-72 paired build passes. Full bootstrap 73 is running from
+frozen inputs with the same core sources and the corrected script fixture;
+its expanded tests and the final requirement audit remain outstanding.
+
+## Earlier acceptance history (paired 69)
 
 Paired 69 is frozen in `out/facilities-candidate-69/` with 211 artifact hashes and
 its exact 533-file core input manifest. The combined acceptance run completes
@@ -97,10 +116,35 @@ active in `out/facilities-acceptance71/`, including the expanded 65-case type-fl
 suite; full current-source bootstrap is active in
 `out/facilities-self-bootstrap-71.log`. These complete-run results are pending.
 
+The source-71 completion audit finds a distinct native-mask boundary gap:
+`Set(value:ref int) { value=Answer(); }` is rejected even when `Answer` has a
+checked empty effect contract and closes its handler before returning an int.
+Evidence is in `out/facilities-native-boundary71-audit.log` and the permanent
+fixture baseline `out/facilities-native-effect-boundaries71-baseline.log`.
+
+Source 72 stages closed data-mask recognition through the existing effect
+formula/mask checker. A native-data contract does not propagate a callee's
+internal callable-lowering requirement to its caller, and source CPS calls use
+the ordinary closed wrapper at that boundary. Open/symbolic effects and callable
+factories retain transport. Generic instances use their actual call result type
+while reading the defining contract. No native ref/out storage is captured or
+copied into a resumable frame. A new suite checks source/scripts, aliases,
+generics, named/native masks, DLL-only forwarding, native C# ABI, and rejection
+of genuinely escaping effects or invalid masks. It is registered in both the
+facilities runner and normal bootstrap gates; the staged correction is not yet
+validated.
+
+Full bootstrap 71 passes both compiler stages, all four Nitra stages, portable
+runtime, scripting and LSP builds, then stops at extension dependency download
+blocked by the sandbox. The approved packaging-only retry uses the same frozen
+sources; this remains a partial bootstrap with its normal test phase unrun.
+The separately running paired-71 acceptance is still valuable baseline evidence;
+it does not include the new source-72 native-boundary suite.
+
 ## Outstanding work
 
-Validate the source-70 receiver correction and Nitra compiler migration. Complete
-one current full self-bootstrap with the corrected tools and expanded gate list,
+The receiver correction and integrated Nitra compiler migration pass on source 71.
+Complete one current full self-bootstrap with the expanded gate list,
 then finish book variants, editor packaging and installer/regression validation
 against its final toolchain. Check the implementation against the complete plan,
 not just the passing test list, before declaring completion or pushing.

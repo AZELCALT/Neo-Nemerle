@@ -46,6 +46,7 @@ suites = {
     'effects': ('check-effects.py', []),
     'source-effects-dll': ('check-source-effects-dll.py', []),
     'source-callables': ('check-source-callables.py', []),
+    'native-effect-boundaries': ('check-native-effect-boundaries.py', []),
     'resumable-dispatch': ('check-resumable-dispatch.py', []),
     'resumable-dispatch-dll': ('check-resumable-dispatch.py', ['--dll']),
     'resumable-dispatch-external': ('check-resumable-dispatch.py', ['--dll', '--external-implementation']),

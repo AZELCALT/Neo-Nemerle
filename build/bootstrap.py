@@ -177,6 +177,7 @@ suites = [
     ('effect-diagnostics', ['check-effect-diagnostics.py', '--toolchain', T]),
     ('source-effects-dll', ['check-source-effects-dll.py', '--toolchain', T]),
     ('source-callables', ['check-source-callables.py', '--toolchain', T]),
+    ('native-effect-boundaries', ['check-native-effect-boundaries.py', '--toolchain', T]),
     ('resumable-dispatch', ['check-resumable-dispatch.py', '--toolchain', T]),
     ('resumable-dispatch-dll', ['check-resumable-dispatch.py', '--toolchain', T, '--dll']),
     ('resumable-dispatch-external', ['check-resumable-dispatch.py', '--toolchain', T, '--dll', '--external-implementation']),

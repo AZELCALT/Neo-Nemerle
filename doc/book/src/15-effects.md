@@ -368,6 +368,14 @@ resolves that requirement; no CLR frame has to be captured or replayed. A named
 effect mask, a source handler, and a C#-callable wrapper are three different
 things even when a library uses all three.
 
+A checked wrapper that returns ordinary data after handling its operations can
+also be called from a constructor or a function with native `ref`/`out`
+parameters. Its own native calls retain CLR aliasing: passing the same variable
+to two `ref` parameters still selects the same storage. A named empty mask or a
+closed mask containing ordinary effects such as `IO` can establish this boundary;
+an unknown callback row cannot. A function returning an effectful callable must
+preserve that callable's transport and still needs an appropriate C# wrapper.
+
 ## Current boundaries
 
 The source/script paths above, deep calls through separate libraries, and
