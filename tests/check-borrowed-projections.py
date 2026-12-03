@@ -25,6 +25,16 @@ exclusive = ('[Nemerle.Internal.BorrowedResult(0)] '
 private_shared = ('sealed class PrivateBox {private decl Data[Owner]:array[int]=array[40];'
                   '[Nemerle.Internal.BorrowedResult(0)] '
                   'public static Read(decl box[Reader]:PrivateBox):array[int] {box.Data}}')
+private_exclusive = (private_shared[:-1] + '[Nemerle.Internal.BorrowedResult(0)] '
+                     'public static Write(decl box[Writer]:PrivateBox):array[int] {box.Data}}')
+private_counter = ('sealed class PrivateCounter {private decl Value[Owner]:int=41;'
+                   '[Nemerle.Internal.BorrowedResult(0)] '
+                   'public static Borrow(decl box[Writer]:PrivateCounter):int {box.Value}'
+                   '[Nemerle.Internal.BorrowedResult(0)] '
+                   'public static Read(decl box[Reader]:PrivateCounter):int {box.Value}}')
+private_generic = private_exclusive.replace('PrivateBox', 'GenericPrivate[T]')
+private_volatile_box = private_exclusive.replace('PrivateBox', 'VolatilePrivateBox').replace('private decl', 'private volatile decl')
+private_volatile_counter = private_counter.replace('PrivateCounter', 'VolatilePrivateCounter').replace('private decl', 'private volatile decl')
 cases = [
     ('private-shared-field-result', private_shared +
      'decl box[Owner]:PrivateBox=PrivateBox();'
@@ -37,8 +47,30 @@ cases = [
      'decl box[Owner]:PrivateBox=PrivateBox();'
      'decl view[Reader]:array[int]=PrivateBox.Read(box);'
      'decl writer[Writer]:PrivateBox=box;', None, 'borrow'),
-    ('private-field-exclusive-boundary', private_shared.replace('box[Reader]', 'box[Writer]'),
-     None, "preserve its source parameter's type"),
+    ('private-exclusive-field-result', private_exclusive +
+     'decl box[Owner]:PrivateBox=PrivateBox();'
+     '{decl view[Writer]:array[int]=PrivateBox.Write(box);view[0]=42;}'
+     '{decl view[Reader]:array[int]=PrivateBox.Read(box);System.Console.WriteLine(view[0]);}', '42', None),
+    ('private-exclusive-field-rebind', private_exclusive +
+     'decl box[Owner]:PrivateBox=PrivateBox();'
+     '{decl view[Writer]:array[int]=PrivateBox.Write(box);view=array[42];}'
+     '{decl view[Reader]:array[int]=PrivateBox.Read(box);System.Console.WriteLine(view[0]);}', '42', None),
+    ('private-exclusive-native-address', private_counter +
+     'decl box[Owner]:PrivateCounter=PrivateCounter();'
+     '{decl view[Writer]:int=PrivateCounter.Borrow(box);_=System.Threading.Interlocked.Increment(ref view);}'
+     '{decl read[Reader]:int=PrivateCounter.Read(box);System.Console.WriteLine(read);}', '42', None),
+    ('private-volatile-exclusive-rebind', private_exclusive.replace('private decl', 'private volatile decl') +
+     'decl box[Owner]:PrivateBox=PrivateBox();'
+     '{decl view[Writer]:array[int]=PrivateBox.Write(box);view=array[42];}'
+     '{decl read[Reader]:array[int]=PrivateBox.Read(box);System.Console.WriteLine(read[0]);}', '42', None),
+    ('private-volatile-native-address', private_counter.replace('private decl', 'private volatile decl') +
+     'decl box[Owner]:PrivateCounter=PrivateCounter();'
+     '{decl view[Writer]:int=PrivateCounter.Borrow(box);_=System.Threading.Interlocked.Increment(ref view);}'
+     '{decl read[Reader]:int=PrivateCounter.Read(box);System.Console.WriteLine(read);}', '42', None),
+    ('private-generic-exclusive-rebind', private_generic +
+     'decl box[Owner]:GenericPrivate[int]=GenericPrivate.[int]();'
+     '{decl view[Writer]:array[int]=GenericPrivate.[int].Write(box);view=array[42];}'
+     '{decl read[Reader]:array[int]=GenericPrivate.[int].Read(box);System.Console.WriteLine(read[0]);}', '42', None),
     ('indexed-input-struct-receiver',
      'struct Counter {public mutable Calls:int;[Nemerle.Internal.BorrowedResult(0)] '
      'public WriteLeft(decl box[Writer]:Box):array[int] {Calls++;box.Left}}'
@@ -149,7 +181,7 @@ cases = [
      'ReadLeft(decl first[Reader]:Box,decl second[Reader]:Box):array[int] {second.Left}',
      None, 'declared source parameter'),
 ]
-unknown = set(args.case) - ({row[0] for row in cases} | {'dll-field-result', 'dll-private-shared-field'})
+unknown = set(args.case) - ({row[0] for row in cases} | {'dll-field-result', 'dll-private-shared-field', 'dll-private-exclusive-field'})
 if unknown:
     parser.error('unknown cases: ' + ', '.join(sorted(unknown)))
 for name, text, expected, error in cases:
@@ -246,3 +278,51 @@ if not args.case or 'dll-private-shared-field' in args.case:
             ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
             assert ran.returncode == 0 and ran.stdout.strip() == expected, ran.stdout + ran.stderr
     print('PASS: private shared origins survive DLL metadata without exposing field access or mutation', flush=True)
+
+if not args.case or 'dll-private-exclusive-field' in args.case:
+    rules = prefix.partition('sealed class Box')[0]
+    producer = work / 'privatewrite.n'
+    producer.write_text(rules + private_exclusive.replace('sealed class PrivateBox', 'public sealed class PrivateBox')
+                        + private_counter.replace('sealed class PrivateCounter', 'public sealed class PrivateCounter')
+                        + private_generic.replace('sealed class GenericPrivate', 'public sealed class GenericPrivate')
+                        + private_volatile_box.replace('sealed class VolatilePrivateBox', 'public sealed class VolatilePrivateBox')
+                        + private_volatile_counter.replace('sealed class VolatilePrivateCounter', 'public sealed class VolatilePrivateCounter'))
+    library = work / 'privatewrite.dll'
+    common = ['-launcher-', '-target-references:' + str(tc / 'references'), '-no-color']
+    built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(producer), '-target:library',
+                            '-out:' + str(library), *common], capture_output=True, text=True, timeout=180)
+    assert built.returncode == 0, built.stdout + built.stderr
+    producer.rename(work / 'privatewrite.source')
+    consumer = work / 'consumer.n'
+    for action, expected, error in [
+        ('{decl view[Writer]:array[int]=PrivateBox.Write(box);view=array[42];}'
+         '{decl read[Reader]:array[int]=PrivateBox.Read(box);System.Console.WriteLine(read[0]);}', '42', None),
+        ('decl counter[Owner]:PrivateCounter=PrivateCounter();'
+         '{decl value[Writer]:int=PrivateCounter.Borrow(counter);_=System.Threading.Interlocked.Increment(ref value);}'
+         '{decl read[Reader]:int=PrivateCounter.Read(counter);System.Console.WriteLine(read);}', '42', None),
+        ('decl generic[Owner]:GenericPrivate[int]=GenericPrivate.[int]();'
+         '{decl view[Writer]:array[int]=GenericPrivate.[int].Write(generic);view=array[42];}'
+         '{decl read[Reader]:array[int]=GenericPrivate.[int].Read(generic);System.Console.WriteLine(read[0]);}', '42', None),
+        ('decl volatileBox[Owner]:VolatilePrivateBox=VolatilePrivateBox();'
+         '{decl view[Writer]:array[int]=VolatilePrivateBox.Write(volatileBox);view=array[42];}'
+         '{decl read[Reader]:array[int]=VolatilePrivateBox.Read(volatileBox);System.Console.WriteLine(read[0]);}', '42', None),
+        ('decl counter[Owner]:VolatilePrivateCounter=VolatilePrivateCounter();'
+         '{decl value[Writer]:int=VolatilePrivateCounter.Borrow(counter);_=System.Threading.Interlocked.Increment(ref value);}'
+         '{decl read[Reader]:int=VolatilePrivateCounter.Read(counter);System.Console.WriteLine(read);}', '42', None),
+        ('{decl view[Writer]:array[int]=PrivateBox.Write(box);_=PrivateBox.Read(box);}', None, 'borrow'),
+        ('_=PrivateBox._N_ownership_storage_get_Data(box);', None, 'unbound'),
+    ]:
+        consumer.write_text('using privatewrite;' + rules +
+                            'Run():void {decl box[Owner]:PrivateBox=PrivateBox();' + action + '}Run();')
+        built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(consumer), '-r:' + str(library),
+                                '-out:' + str(work / 'program.dll'), *common],
+                               capture_output=True, text=True, timeout=180)
+        diagnostic = built.stdout + built.stderr
+        assert 'internal compiler error' not in diagnostic.lower(), diagnostic
+        if error:
+            assert built.returncode != 0 and error in diagnostic, diagnostic
+        else:
+            assert built.returncode == 0, diagnostic
+            ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+            assert ran.returncode == 0 and ran.stdout.strip() == expected, ran.stdout + ran.stderr
+    print('PASS: private exclusive rebinding and managed addresses through source-removed DLLs; storage entries stay hidden', flush=True)

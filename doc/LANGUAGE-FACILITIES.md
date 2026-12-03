@@ -3,8 +3,8 @@
 ## Current verified checkpoint
 
 The plan remains incomplete; nothing has been pushed and tracked bootstrap
-binaries remain unchanged. Current commits include `58d1f61` (async-state fixture),
-`a103100` (complete incremental acceptance) and `e801e95` (runtime compile deadline).
+binaries remain unchanged. Current commits include `f636977` (private shared
+origins), `e770142` (private storage backend) and `f1af328` (volatile storage).
 
 Paired 82 completes 34 of 35 facilities suites in
 `out/facilities-acceptance82/results.json`. The sole failure is a compilation
@@ -20,12 +20,14 @@ scripting and LSP, then fails its editor dependency download inside the sandbox.
 The approved packaging retry and bundled-server initialization test both pass.
 This does not validate the bootstrap's unexecuted full test phase.
 
-Private shared-field return origins pass on source 86, including eight
-source/script outcomes and the source-removed DLL consumer. Source 86
-adds a separate imported-field origin lookup that preserves ordinary visibility;
-its complete development build exits zero. Private exclusive writeback, broader borrowed
-origins and resumable CLR signature/construction and async/iterator boundaries
-remain incomplete, alongside final current-source acceptance and the push.
+Candidate 91 passes private shared/exclusive field mutation, rebinding, managed
+addresses, generic owners and volatile storage in source and scripts. Its
+source-removed DLL checks preserve those operations while keeping storage
+entries hidden and rejecting overlapping loans. The three current facilities
+chapter examples and nine script/parallel/incremental variants pass. The complete
+borrowed-projections suite also exits zero. Broader borrowed origins,
+resumable CLR signature/construction and async/iterator boundaries, final
+current-source acceptance and the push remain incomplete.
 
 ## Historical checkpoints 71–75
 
@@ -1550,3 +1552,94 @@ running from full frozen snapshot 87 (5641 inputs,
 `out/facilities87-bootstrap-sources.json`). All 533 core hashes match candidate
 86. Its separate complete self-bootstrap is active in
 `out/facilities-self-bootstrap-87/`; no tracked bootstrap files are replaced.
+
+## Private exclusive storage (source 88, staged)
+
+Private exclusive projections require a real storage address for rebinding and
+native ref/out operands. Source 88 stages backend-generated typed get/set/ref
+entries inside the declaring type, plus a saved-IL rewrite of checked private
+field accesses to those entries. Fields stay private. Imported source lookup
+hides the generated entries; imported ownership contracts verify their generated
+marker, receiver, argument and result signatures before trusting the storage.
+Shared contracts continue to work with older producers that lack these entries.
+
+The complete platform checks pass on Mono and CoreCLR in
+`out/facilities-ownership-storage-platform88-r3.log`. The new runtime checks cover
+class and struct receivers, generic payloads, generic separate assemblies,
+private storage identity, all three get/set/address operations and reuse of
+validated existing entries. An earlier run exposes and fixes a generic member
+reference signature mismatch; its failing log is retained.
+
+Compiler wiring and source/script/source-removed DLL cases are staged together
+for private payload mutation, whole-cell replacement and a scalar loan passed
+by managed reference to Interlocked. These language checks are not yet passing
+evidence. The development build uses 534 frozen inputs (including the new
+platform source) in `out/facilities-source-88/`, with hashes in
+`out/facilities88-input-sources.json`. Source-87 acceptance remains tied to its
+older immutable inputs and cannot validate this extension.
+
+A follow-up uses full assembly identities for external storage registrations,
+so different versions with the same simple name cannot share a slot recipe.
+`out/facilities-ownership-storage-platform89-negative.log` exits zero on Mono and
+CoreCLR, covering version isolation, rejection of readonly storage addresses and
+rejection of tampered reused accessors as well as the earlier runtime cases.
+The source-88 frozen build predates this identity refinement. Compiler wiring
+and end-to-end language validation remain pending.
+
+Source 88 exits with compiler-source errors: the library member filter uses an
+unimported `continue` macro, and the new reflection checks need explicit nullable
+receiver narrowing. Source 89 replaces the former with an ordinary predicate
+and checks/narrows declaring types and methods before accessing them. It also
+contains the full-assembly-identity refinement. Its 534 inputs are frozen in
+`out/facilities-source-89/` with `out/facilities89-input-sources.json`; the
+development build is active. The staged language checks now include generic
+private owners in both source and source-removed DLL consumers.
+
+Volatile storage also needs backend handling: an existing `volatile.` prefix
+cannot remain before a replacement call. Accessors now perform volatile reads
+and writes internally, while the managed-address accessor omits the invalid
+`volatile.ldflda` prefix. The first CoreCLR check rejects that prefix even though
+Mono accepts it. The corrected complete platform checks exit zero on both
+runtimes in `out/facilities-ownership-storage-platform90-volatile-r2.log`;
+the initial failure is retained. Source/script cases for volatile rebinding and
+native address use are staged. This backend-only change preserves the public
+platform API; source 89's frozen build still uses its earlier backend body.
+
+Source 89 completes the development build and is frozen in
+`out/facilities-candidate-89/`. Its first private-exclusive source case fails at
+assembly saving: `ExportStorage` asks for a TypeBuilder that finalization has
+already released (`out/facilities-private-exclusive89-targeted.log`). Source 91
+uses the retained field emission handle's declaring type instead, preserving the
+CLR name and generic arity without extending the compiler builder's lifetime.
+It also includes the tested volatile backend. The 534-input snapshot and active
+development build are recorded in `out/facilities91-input-sources.json` and
+`out/facilities-integration-build-91.log`. No private-exclusive language pass is
+claimed yet. Source 90 is a backend-only probe with the source-89 compiler, not
+an end-to-end correction of the save-time failure.
+
+Source 91 completes its development build and is frozen in
+`out/facilities-candidate-91/` with 211 artifact hashes and its 534 source hashes.
+Private payload mutation and rebinding pass as source and scripts in
+`out/facilities-private-exclusive91-targeted.log`. That run then rejects the
+fixture's direct use of a borrowed scalar read in Console.WriteLine; the fixture
+now gives that read an explicit shared destination rather than changing the
+compiler's borrowing rule. The subsequent complete remaining target run exits
+zero (`out/facilities-private-exclusive91-targeted-r2.log`), including native
+managed addresses, generic owners and volatile storage.
+
+The source-removed DLL checks also exit zero after expansion to volatile fields
+(`out/facilities-private-exclusive91-volatile-dll.log`): ordinary/generic/volatile
+private rebinding and scalar managed-reference calls execute correctly; an
+overlapping loan and direct calls of generated storage entries remain rejected.
+All three current language-facilities chapter examples compile and print their
+documented output (`out/facilities-private91-book.log`). The full borrowed-origin
+suite and chapter script/parallel/incremental variants are running; final
+current-source bootstrap and wider acceptance remain required.
+
+The complete source-91 borrowed-projections suite now exits zero
+(`out/facilities-borrowed91-complete.log`). It retains all earlier indexed
+selection, alias, exception-unwind, readonly/overlap, return-origin and
+source-removed DLL assertions alongside the new private cases. The expanded
+volatile DLL run is separate passing evidence, as that expansion followed this
+full run's start. The updated chapter's nine script/parallel/incremental runs
+also exit zero (`out/facilities-private91-book-variants.log`).
