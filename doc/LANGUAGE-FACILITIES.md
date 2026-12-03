@@ -2,6 +2,33 @@
 
 ## Current verified checkpoint
 
+The plan remains incomplete; nothing has been pushed and tracked bootstrap
+binaries remain unchanged. Current commits include `58d1f61` (async-state fixture),
+`a103100` (complete incremental acceptance) and `e801e95` (runtime compile deadline).
+
+Paired 82 completes 34 of 35 facilities suites in
+`out/facilities-acceptance82/results.json`. The sole failure is a compilation
+deadline; the complete eight-check runtime rerun exits zero in
+`out/facilities-runtime82-complete-deadline.log`. Full file-module and incremental
+acceptance also exit zero. The incremental check proves unchanged/body-edit
+IL and diagnostic equivalence, actual reuse, spliced-compiler execution and
+complete declaration-edit invalidation. The full synchronization suite, 191
+executable book examples and 375 book variants pass on the corresponding probe.
+
+Bootstrap 83 builds both compiler stages, all Nitra stages, portable runtime,
+scripting and LSP, then fails its editor dependency download inside the sandbox.
+The approved packaging retry and bundled-server initialization test both pass.
+This does not validate the bootstrap's unexecuted full test phase.
+
+Private shared-field return origins are under validation. Source 84 passes eight
+source/script outcomes but fails the source-removed DLL consumer. Source 86
+adds a separate imported-field origin lookup that preserves ordinary visibility;
+its frozen build is running. Private exclusive writeback, broader borrowed
+origins and resumable CLR signature/construction and async/iterator boundaries
+remain incomplete, alongside final current-source acceptance and the push.
+
+## Historical checkpoints 71–75
+
 Latest committed checkpoints include `782d6a6` (embedded harness deadline),
 `4057c15` (generic native masks), `a944477` (script mask state) and `fea7bec`
 (closed native masks), following the qualified receiver and editor/Nitra fixes.
@@ -1446,3 +1473,64 @@ with `out/facilities83-bootstrap-sources.json`) and its self-bootstrap is active
 Its executable core matches paired 82; the sole core-input difference is a
 verified documentation-only macro comment. The snapshot predates the later
 incremental deadline adjustment. No tracked boot binaries are replaced.
+
+## Private shared-result origins (source 84, under validation)
+
+Paired 82 rejects a checked shared-result method returning a private owned field:
+`out/facilities-borrowed83-audit/baseline.log`. The return cannot acquire its
+field-origin contract, so both declaration checking and the caller reject it.
+Source 84 allows nonpublic owned-field paths specifically for shared results.
+Those paths are analysis recipes: the method supplies the actual returned value,
+and shared bindings never replace it with a caller-side private-field access.
+Exclusive results retain the public-path requirement because rebinding currently
+emits a storage writeback. Source/script fixtures cover shared reads, rejected
+mutation and an overlapping exclusive owner loan. A source-removed DLL fixture
+also checks that the field stays inaccessible. These checks are staged, not yet
+passing evidence. The 533-input build is frozen in `out/facilities-source-84/`,
+with hashes in `out/facilities84-input-sources.json`.
+
+The corrected complete file-module run is
+`out/facilities-file-modules82-corrected.log`. A fresh complete incremental run,
+including body/declaration edits and spliced-compiler execution, is
+`out/facilities-incremental82-full.log`. Both are still running at this checkpoint.
+
+## Completed source-82 gates and source-85 follow-up
+
+The corrected file-module suite exits zero
+(`out/facilities-file-modules82-corrected.log`). The complete incremental suite
+also exits zero (`out/facilities-incremental82-full.log`): unchanged and body-edit
+builds each reuse 120 of 143 inputs while preserving normalized IL and diagnostics;
+the spliced compiler produces the same runtime; a declaration edit recompiles
+everything. This validates the configurable deadline and conservative reuse
+assertions rather than only the earlier warm-build result.
+
+The 35-suite source-82 facilities run completes with 34 passes. Its sole failure
+is the 120-second deadline while compiling the source effect-runtime fixture,
+not an assertion failure (`out/facilities-acceptance82/runtime.log`). A full runtime
+rerun uses the configurable 300-second compilation deadline; all execution
+assertions retain their 30-second deadline. Its result is still pending.
+
+Full bootstrap 83 builds both compiler stages, all Nitra stages, the portable
+runtime, scripting and LSP, then fails downloading pinned editor dependencies
+inside the sandbox. The separately approved package retry succeeds at
+`out/facilities-editor83-retry/nemerle-0.2.0.vsix`. This does not claim that the
+bootstrap's subsequent test phase ran or passed.
+
+Source 84 builds and passes all eight private-field source/script outcomes,
+including rejection of an overlapping owner loan and private exclusive writeback.
+Its source-removed DLL consumer fails because normal imported member lookup
+deliberately excludes private fields. Source 85 adds a separate ownership-origin
+descriptor lookup on imported types, without populating ordinary member lookup.
+It is frozen in `out/facilities-source-85/` with the 533 hashes in
+`out/facilities85-input-sources.json`; its build and DLL acceptance are pending.
+
+The runtime rerun completes all eight source/packaged checks and exits zero
+(`out/facilities-runtime82-complete-deadline.log`), completing the sole failed
+source-82 facilities gate. The approved editor-package check also exits zero:
+`out/facilities-editor83-package-check-unsandboxed.log` verifies bundled content
+and actual server initialization. Its first sandboxed attempt fails because
+Node's `spawnSync("dotnet")` is denied with EPERM, not because .NET is missing.
+
+Source 85 fails to build because the new match uses `ExternalTypeInfo` without
+its enclosing `LibraryReference` type. The corrected fully qualified name is
+frozen in source 86 (`out/facilities86-input-sources.json`); validation is pending.
