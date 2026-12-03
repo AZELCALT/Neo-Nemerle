@@ -40,7 +40,11 @@ runner reaches its embedded harness 120-second deadline under concurrent builds
 (`out/facilities-scripting74-probe.log`), so it is not a passing full suite.
 A diagnostic-only rerun of the same embedded checks with per-check logging
 completes successfully (`out/facilities-embedded74-trace.log`), including the new
-shared-state assertion. The full paired build is not yet complete.
+shared-state assertion. The trace takes 135 seconds under the concurrent build
+load. The scripting runner now has a configurable `--embedded-timeout` (180
+seconds by default) for its complete API harness; all assertions remain enabled.
+The paired-74 build subsequently completes and is frozen with 211 artifact hashes
+in `out/facilities-candidate-74/`. A default-runner recheck remains required.
 The ongoing bootstrap 73 uses the older frozen sources and must not be reported
 as validating this correction.
 
@@ -51,8 +55,12 @@ opaque generic results as data at a closed boundary, while concrete callable
 results and unknown effect rows retain effect-aware transport. The expanded
 native-boundary suite covers generic setters, transported callable values,
 source-removed DLL forwarding and C# generic setters. Source 75 freezes both
-this change and the source-74 script-state fix; its build is active and the
-new generic behavior is unvalidated. Later worktree tests include these new
+this change and the source-74 script-state fix; its build is active. The compiler probe passes all 13 native-boundary
+source/script cases, source-removed generic DLL consumers and C# generic setters
+(`out/facilities-native-effect-boundaries75-probe.log`). This includes transporting
+an effectful callable through a generic setter and invoking it under a handler;
+unknown callback rows and invalid masks remain rejected. Complete paired
+validation is pending. Later worktree tests include these new
 regressions, so the ongoing paired-72 runner may report the known old behavior;
 its earlier passing suites do not validate either staged correction.
 

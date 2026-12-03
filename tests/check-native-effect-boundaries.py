@@ -35,6 +35,17 @@ cases = [
      r'Answer[T](value:T):T \ effect{} {handle {_=perform Ask.ask();value} with {Ask.ask(resume)=>resume(0)}}' +
      'Set(value:ref int):void {value=Answer(42);}'
      'mutable value=0;Set(ref value);System.Console.WriteLine(value);', '42', None),
+    ('native-ref-open-generic-mask', operation +
+     r'Answer[T](value:T):T \ effect{} {handle {_=perform Ask.ask();value} with {Ask.ask(resume)=>resume(0)}}' +
+     'Set[T](value:ref T,next:T):void {value=Answer(next);}'
+     'mutable value=0;Set(ref value,42);System.Console.WriteLine(value);', '42', None),
+    ('native-ref-generic-callable-value', operation +
+     r'Answer[T](value:T):T \ effect{} {handle {_=perform Ask.ask();value} with {Ask.ask(resume)=>resume(0)}}' +
+     'Set[T](value:ref T,next:T):void {value=Answer(next);}'
+     'Run():int {mutable next:void->int=()=>perform Ask.ask();'
+     'Set(ref next,()=>perform Ask.ask()+1);'
+     'handle {next()} with {Ask.ask(resume)=>resume(41)}}'
+     'System.Console.WriteLine(Run());', '42', None),
     ('native-ref-native-effects', operation +
      r'Answer():int \ effect{IO} {System.Console.WriteLine(41);handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)}}' +
      'Set(value:ref int):void {value=Answer();}'
@@ -106,6 +117,8 @@ if not args.case or 'dll-native-masks' in args.case:
     library_source = folder / 'native_masks.n'
     library_source.write_text('public effect Ask {def ask():int;}' +
                              'public ' + answer +
+                             r'public AnswerGeneric[T](value:T):T \ effect{} {handle {_=perform Ask.ask();value} with {Ask.ask(resume)=>resume(0)}}' +
+                             'public SetGeneric[T](value:ref T,next:T):void {value=AnswerGeneric(next);}'
                              'public Set(value:ref int):void {value=Answer();}'
                              'public Out(value:out int):void {value=Answer();}'
                              'public Aliased(first:ref int,second:ref int):void {first=Answer();second=first+1;}'
@@ -118,19 +131,21 @@ if not args.case or 'dll-native-masks' in args.case:
     consumer = folder / 'consumer.n'
     consumer.write_text('using native_masks;'
                         'Forward(value:ref int):void {value=Answer();}'
-                        'mutable value=0;Forward(ref value);System.Console.WriteLine(value);\n')
+                        'ForwardGeneric[T](value:ref T,next:T):void {value=AnswerGeneric(next);}'
+                        'mutable value=0;Forward(ref value);System.Console.WriteLine(value);'
+                        'ForwardGeneric(ref value,43);System.Console.WriteLine(value);\n')
     built = compile_source(consumer, folder / 'program.dll', '-r:' + str(library))
     assert built.returncode == 0, ('DLL closed-mask forwarding', built.stdout, built.stderr)
     shutil.copy2(tc / 'Nemerle.dll', folder / 'Nemerle.dll')
     shutil.copy2(tc / 'ncc.runtimeconfig.json', folder / 'program.runtimeconfig.json')
     ran = subprocess.run(['dotnet', str(folder / 'program.dll')], capture_output=True, text=True, timeout=30)
-    assert ran.returncode == 0 and ran.stdout.strip() == '42', (ran.stdout, ran.stderr)
+    assert ran.returncode == 0 and ran.stdout.strip() == '42\n43', (ran.stdout, ran.stderr)
     print('PASS: closed mask forwarded through native ref signature with producer source removed', flush=True)
     script = consumer.with_suffix('.ns')
     script.write_text('[assembly: DependsOn("native_masks.dll")]\n' + consumer.read_text())
     ran = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), '--no-cache'],
                          capture_output=True, text=True, timeout=180)
-    assert ran.returncode == 0 and ran.stdout.strip() == '42', (ran.stdout, ran.stderr)
+    assert ran.returncode == 0 and ran.stdout.strip() == '42\n43', (ran.stdout, ran.stderr)
     print('PASS: DLL native ref wrapper as script', flush=True)
     version, sdk_root = subprocess.check_output(['dotnet', '--list-sdks'], text=True).splitlines()[-1].split(' ', 1)
     csc = pathlib.Path(sdk_root.strip('[]')) / version / 'Roslyn/bincore/csc.dll'
@@ -139,7 +154,8 @@ if not args.case or 'dll-native-masks' in args.case:
                       'int value=0;native_masks.Set(ref value);System.Console.WriteLine(value);'
                       'int output;native_masks.Out(out output);System.Console.WriteLine(output);'
                       'native_masks.Aliased(ref value,ref value);System.Console.WriteLine(value);'
-                      'System.Console.WriteLine(new native_masks.Box().Value);}}\n')
+                      'System.Console.WriteLine(new native_masks.Box().Value);'
+                      'string text="before";native_masks.SetGeneric(ref text,"generic");System.Console.WriteLine(text);}}\n')
     command = ['dotnet', str(csc), '-nologo', '-target:exe', '-out:' + str(folder / 'Caller.dll'),
                *['-r:' + str(path) for path in sorted((tc / 'references').glob('*.dll'))],
                '-r:' + str(tc / 'Nemerle.dll'), '-r:' + str(library), str(caller)]
@@ -147,7 +163,7 @@ if not args.case or 'dll-native-masks' in args.case:
     assert built.returncode == 0, ('C# native mask ABI', built.stdout, built.stderr)
     shutil.copy2(tc / 'ncc.runtimeconfig.json', folder / 'Caller.runtimeconfig.json')
     ran = subprocess.run(['dotnet', str(folder / 'Caller.dll')], capture_output=True, text=True, timeout=30)
-    assert ran.returncode == 0 and ran.stdout.strip() == '42\n42\n43\n42', (ran.stdout, ran.stderr)
+    assert ran.returncode == 0 and ran.stdout.strip() == '42\n42\n43\n42\ngeneric', (ran.stdout, ran.stderr)
     print('PASS: C# ref/out, aliased references and construction retain native CLR ABI', flush=True)
     caller.write_text('class Caller {static void Main() {var next=native_masks.Make();}}\n')
     built = subprocess.run(command, capture_output=True, text=True, timeout=120)
