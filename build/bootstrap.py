@@ -177,6 +177,7 @@ suites = [
     ('synchronization', ['check-synchronization.py', '--toolchain', T]),
     ('effect-formulas', ['check-effect-formulas.py', '--toolchain', T]),
     ('effects', ['check-effects.py', '--toolchain', T]),
+    ('effect-coroutines', ['check-effect-coroutines.py', '--toolchain', T]),
     ('effect-types', ['check-effect-types.py', '--toolchain', T]),
     ('effect-diagnostics', ['check-effect-diagnostics.py', '--toolchain', T]),
     ('source-effects-dll', ['check-source-effects-dll.py', '--toolchain', T]),

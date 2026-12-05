@@ -293,6 +293,43 @@ resumed branches have their own cleanup activations. A handler is not an
 exception catch block: its clause decides whether and how to continue the
 suspended source computation.
 
+## Handlers in async functions and iterators
+
+A handled body can contain `await` or `yield`. Awaiting preserves its active
+handlers and the rest of the computation. Each multishot resumption continues
+through its own remaining awaits:
+
+```nemerle
+effect Ask { def ask():int; }
+
+async Answer():System.Threading.Tasks.Task[int]
+{
+  handle {
+    def value=perform Ask.ask();
+    await System.Threading.Tasks.Task.Yield();
+    value+1
+  }
+  with { Ask.ask(resume) => resume(1)+resume(2) }
+}
+
+System.Console.WriteLine(Answer().GetAwaiter().GetResult());
+```
+
+```text
+5
+```
+
+The first resumption finishes with `2`, and the second with `3`. An await whose
+operation is already complete proceeds directly. Exceptions still follow the
+surrounding `catch` and `finally` rules.
+
+In an iterator, `yield` delivers an item to its caller while retaining the
+handler continuation. The next `MoveNext` continues that computation. Disposing
+the iterator runs pending cleanup. Async streams can mix items and awaits;
+use `DisposeAsync` when ending enumeration early. These rules apply to both
+compiled source and scripts. Public CLR entry points still need to resolve
+their algebraic effects within the boundary described below.
+
 ## Keeping a resumption
 
 A handler can save its resumption and call it after the original handler clause
@@ -391,8 +428,10 @@ Resumable virtual, interface and abstract calls pass in source and scripts,
 through DLLs with producer source removed, and with implementations compiled
 separately from their contract DLLs. Those checks include multilevel overrides,
 generic methods and base classes, pure implementations, and rejection of missing
-members. Resumable construction, ref/out signatures and async/iterator
-boundaries also have implementation or validation work. Ordinary CLR ref/out
+members. Handler bodies containing awaits and yields have source/script checks
+for multishot resumes, completed and failed awaits, cleanup, mixed async streams,
+and early disposal. Resumable construction and ref/out signatures still have
+implementation or validation work. Ordinary CLR ref/out
 calls work inside handler-bearing methods as well as outside resumable lowering.
 Their source/script checks cover write-through, selection once, evaluation order,
 null/bounds failures before later operands, and storage roots. The earlier native

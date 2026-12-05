@@ -36,6 +36,7 @@ internal sealed class EffectCps
   resumptions : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
   functions : SCG.Dictionary[LocalValue,TFunHeader]=SCG.Dictionary();
   mutable currentException : TExpr;
+  mutable coroutineCursor : LocalValue;
   resumable : (TExpr.Call * TFunHeader) -> TExpr;
 
   public this(ctx : Typer, resumable : (TExpr.Call * TFunHeader) -> TExpr)
@@ -80,9 +81,13 @@ internal sealed class EffectCps
   {if(IsVoid(value.Type)) TExpr.Sequence(step,value,Call("Result",[])) else Call("Result",[value],[value.Type])}
 
   Frame(owner : TFunHeader, arguments : list[TypeVar], build : (list[TExpr] * TFunHeader) -> TExpr) : TExpr
+  {Callback(owner,arguments,step,build)}
+
+  Callback(owner : TFunHeader, arguments : list[TypeVar], result : TypeVar,
+           build : (list[TExpr] * TFunHeader) -> TExpr) : TExpr
   {
     def parameters=arguments.Map(type=>TParameter(Util.tmpname("effect_argument"),0,type,AttributesAndModifiers(),ParmKind.Normal));
-    def header=TFunHeader(owner.Location,Util.tmpname("effect_continuation"),step,Location.Default,parameters,[],owner.tenv);
+    def header=TFunHeader(owner.Location,Util.tmpname("effect_continuation"),result,Location.Default,parameters,[],owner.tenv);
     def references=parameters.Map(parameter=>
     {
       parameter.decl=LocalValue(header,parameter.Name,parameter.Type,LocalValue.Kind.FunParm(ParmKind.Normal),false);
@@ -182,9 +187,153 @@ internal sealed class EffectCps
 
   public RunComplete(expression : TExpr, owner : TFunHeader) : TExpr
   {
+    mutable suspension=false;
+    _=expression.Walk(node=>{when(node is TExpr.CoroutineSuspend) suspension=true;null});
+    when(suspension) return Coroutine(expression,owner);
     def computation=Complete(expression,owner);
     if(IsVoid(expression.Type)) RuntimeValue("RunVoid",[computation],expression.Type)
     else RuntimeValue("Run",[computation],expression.Type,[expression.Type])
+  }
+
+  AwaitMethod(value : TExpr) : IMethod
+  {
+    match(Nemerle.Compiler.ownership.Ownership.Strip(value))
+    {
+      | call is TExpr.Call =>
+        def method=OwnershipContracts.For(ctx.Manager).CalledMethod(call.func);
+        if(method!=null && method.DeclaringType.FullName=="Nemerle.Async.Machine"
+          && (method.Name=="AwaitUnsafe" || method.Name=="AwaitSafe")) method else null
+      | _ => null
+    }
+  }
+
+  IsDisposing(call : TExpr.Call) : bool
+  {
+    def method=OwnershipContracts.For(ctx.Manager).CalledMethod(call.func);
+    method!=null && method.DeclaringType.FullName=="Nemerle.Async.Machine" && method.Name=="Disposing"
+  }
+
+  ProduceCall(value : TExpr) : TExpr.Call
+  {
+    match(Nemerle.Compiler.ownership.Ownership.Strip(value))
+    {
+      | call is TExpr.Call =>
+        def method=OwnershipContracts.For(ctx.Manager).CalledMethod(call.func);
+        if(method!=null && method.DeclaringType.FullName=="Nemerle.Async.Machine" && method.Name=="Produce") call else null
+      | _ => null
+    }
+  }
+
+  Suspend(value : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    def method=AwaitMethod(value);
+    if(method==null)
+    {
+      def produce=ProduceCall(value);
+      def yielded=if(produce==null) value else produce.parms.Head.expr;
+      Lower(yielded,owner,(item,frame)=>Call("Suspend",[
+        TExpr.TypeConversion(ctx.Manager.InternalType.Object,item,ctx.Manager.InternalType.Object,ConversionKind.Boxing()),
+        Frame(frame,[],(_,last)=>next(Void(),last))]))
+    }
+    else
+    {
+      def call=Nemerle.Compiler.ownership.Ownership.Strip(value) :> TExpr.Call;
+      Address(call.parms.Head.expr,owner,(awaiter,frame)=>
+      {
+        def action=Lookup(["System","Action"]).GetMemType();
+        def register=Callback(frame,[action],ctx.Manager.InternalType.Void,(arguments,_)=>
+        {
+          def name=if(method.Name=="AwaitUnsafe") "RegisterAwaitUnsafe" else "RegisterAwaitSafe";
+          def target=runtime.LookupMember(name).Head :> IMethod;
+          def type=FixedType.ConstructFunctionType([FixedType.Ref(awaiter.Type),action],ctx.Manager.InternalType.Void);
+          TExpr.Call(ctx.Manager.InternalType.Void,
+            TExpr.StaticRef(type,runtime.GetMemType() :> FixedType.Class,target,[awaiter.Type]),
+            [Parm(ParmKind.Ref,awaiter,"",FixedType.Ref(awaiter.Type)),Parm(arguments.Head)],false)
+        });
+        Call("SuspendAwait",[register,Frame(frame,[],(_,last)=>next(Void(),last))])
+      })
+    }
+  }
+
+  Coroutine(expression : TExpr, owner : TFunHeader) : TExpr
+  {
+    mutable waiting : TExpr.CoroutineSuspend=null;
+    mutable yielding : TExpr.CoroutineSuspend=null;
+    _=expression.Walk(node=>
+    {
+      match(node)
+      {
+        | suspend is TExpr.CoroutineSuspend =>
+          if(AwaitMethod(suspend.value)!=null) {when(waiting==null) waiting=suspend;}
+          else {when(yielding==null) yielding=suspend;}
+        | _ => ();
+      }
+      null
+    });
+    def cursorType=Lookup(["Nemerle","effect_runtime","EffectCoroutine"]).GetMemType();
+    def cursorClass=cursorType.Fix() :> FixedType.Class;
+    def cursor=Local(owner,cursorType);
+    def member(name : string) : TExpr
+    {
+      def field=cursorClass.tycon.LookupMember(name).Head :> IField;
+      TExpr.FieldMember(field.GetMemType(),Ref(cursor),field)
+    }
+    def invoke(name : string, result : TypeVar) : TExpr
+    {
+      def method=cursorClass.tycon.LookupMember(name).Head :> IMethod;
+      TExpr.Call(result,TExpr.MethodRef(FixedType.ConstructFunctionType([],result),Ref(cursor),method,[],false),[],false)
+    }
+    def header=TFunHeader(expression.Location,Util.tmpname("effect_coroutine"),ctx.Manager.InternalType.Void,
+      Location.Default,[],[],owner.tenv);
+    def functionType=FixedType.ConstructFunctionType(header);
+    def loop=LocalValue(owner,header.Name,functionType,LocalValue.Kind.Function(header,owner::owner.GetParents()),false);
+    header.decl=loop;loop.UseFrom(owner);loop.UseFrom(header);cursor.UseFrom(header);
+    def again() : TExpr {TExpr.Call(ctx.Manager.InternalType.Void,TExpr.LocalFunRef(functionType,loop,[]),[],false)}
+    mutable item : TExpr=Void();
+    when(yielding!=null)
+    {
+      def produce=ProduceCall(yielding.value);
+      def type=if(produce==null) yielding.value.Type else produce.parms.Head.expr.Type;
+      def value=TExpr.TypeConversion(type,member("Current"),type,ConversionKind.DownCast(false));
+      def selected=if(produce==null) value else TExpr.Call(produce.Type,produce.func,[Parm(value)],false);
+      item=TExpr.CoroutineSuspend(ctx.Manager.InternalType.Void,yielding.destination,selected);
+    }
+    when(waiting!=null)
+    {
+      def awaiterType=Lookup(["Nemerle","effect_runtime","EffectCoroutineAwaiter"]).GetMemType();
+      def awaiter=Local(header,awaiterType);
+      def method=AwaitMethod(waiting.value);
+      def from=method.DeclaringType.GetMemType() :> FixedType.Class;
+      def signature=FixedType.ConstructFunctionType([FixedType.Ref(awaiterType)],ctx.Manager.InternalType.Object);
+      def schedule=TExpr.Call(ctx.Manager.InternalType.Object,TExpr.StaticRef(signature,from,method,[awaiterType]),
+        [Parm(ParmKind.Ref,Ref(awaiter),"",FixedType.Ref(awaiterType))],false);
+      def suspend=TExpr.DefValIn(ctx.Manager.InternalType.Void,awaiter,
+        TExpr.TypeConversion(awaiterType,member("Current"),awaiterType,ConversionKind.DownCast(false)),
+        TExpr.CoroutineSuspend(ctx.Manager.InternalType.Void,waiting.destination,schedule));
+      item=if(yielding==null) suspend else TExpr.If(ctx.Manager.InternalType.Void,
+        member("CurrentIsAwait"),suspend,item,Location.Default,Location.Default);
+    }
+    mutable moving=invoke("MoveNext",ctx.Manager.InternalType.Boolean);
+    when(yielding!=null && ProduceCall(yielding.value)!=null)
+    {
+      def machine=Lookup(["Nemerle","Async","Machine"]);
+      def method=machine.LookupMember("Disposing").Head :> IMethod;
+      def query=TExpr.Call(ctx.Manager.InternalType.Boolean,
+        TExpr.StaticRef(FixedType.ConstructFunctionType([],ctx.Manager.InternalType.Boolean),
+          machine.GetMemType() :> FixedType.Class,method,[]),[],false);
+      moving=TExpr.Sequence(ctx.Manager.InternalType.Boolean,
+        TExpr.Assign(ctx.Manager.InternalType.Void,member("Disposing"),query),moving);
+    }
+    header.body=FunBody.Typed(TExpr.If(ctx.Manager.InternalType.Void,moving,
+      TExpr.Sequence(ctx.Manager.InternalType.Void,item,again()),Void(),Location.Default,Location.Default));
+    def result=if(IsVoid(expression.Type)) Void() else
+      TExpr.TypeConversion(expression.Type,member("Result"),expression.Type,ConversionKind.DownCast(false));
+    def body=TExpr.DefFunctionsIn(expression.Type,[header],TExpr.Sequence(expression.Type,again(),result));
+    mutable previous=coroutineCursor;
+    coroutineCursor=cursor;
+    def computation=try {Complete(expression,owner)} finally {coroutineCursor=previous;};
+    TExpr.DefValIn(expression.Type,cursor,RuntimeValue("Coroutine",[computation],cursorType),
+      TExpr.TryFinally(expression.Type,body,invoke("Dispose",ctx.Manager.InternalType.Void)))
   }
 
   Jump(declaration : LocalValue, scope : LocalValue=null) : TExpr
@@ -292,6 +441,7 @@ internal sealed class EffectCps
         if(locals.TryGetValue(local,out declaration))
         {declaration.UseFrom(owner);Native(TExpr.LocalFunRef(expression.Type,declaration,types),owner,next)}
         else {local.UseFrom(owner);Native(expression,owner,next)}
+      | TExpr.CoroutineSuspend(_,value) => Suspend(value,owner,next)
       | TExpr.This | TExpr.Base | TExpr.Literal | TExpr.TypeOf | TExpr.DefaultValue
       | TExpr.StaticRef | TExpr.OpCode | TExpr.MethodOf | TExpr.CtorOf | TExpr.FieldOf => Native(expression,owner,next)
       | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => Lower(inner,owner,next)
@@ -459,6 +609,7 @@ internal sealed class EffectCps
                   | TExpr.StaticRef(_, _ is IMethod, _) | TExpr.MethodRef | TExpr.OpCode => ();
                   | _ => requires=true;
                 }
+              | TExpr.CoroutineSuspend => requires=true;
               | TExpr.LocalRef(local) when resumptions.ContainsKey(local) => requires=true;
               | _ => ();
             }
@@ -624,7 +775,8 @@ internal sealed class EffectCps
 
   Assign(target : TExpr, value : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
   {
-    when(IsVoid(target.Type)) return Lower(value,owner,next);
+    def targetType=match(target) { | TExpr.LocalRef(local) => local.Type | _ => target.Type };
+    when(IsVoid(targetType)) return Lower(value,owner,next);
     def store(address : TExpr, frame : TFunHeader) : TExpr
     {Lower(value,frame,(newValue,last)=>Native(TExpr.Assign(ctx.Manager.InternalType.Void,address,newValue),last,next))}
     match(target)
@@ -643,6 +795,14 @@ internal sealed class EffectCps
 
   Invoke(call : TExpr.Call, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr, tail : bool=false) : TExpr
   {
+    when(coroutineCursor!=null && IsDisposing(call))
+    {
+      coroutineCursor.UseFrom(owner);
+      def type=coroutineCursor.Type.Fix() :> FixedType.Class;
+      def field=type.tycon.LookupMember("Disposing").Head :> IField;
+      return Native(TExpr.FieldMember(ctx.Manager.InternalType.Boolean,Ref(coroutineCursor),field),owner,next);
+    }
+
     def checkCaptures() : void
     {
       foreach(binding in call.SourceAffineBindings)
