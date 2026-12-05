@@ -206,6 +206,7 @@ acceptance remain required.
 | Synchronization | Source/script execution, repeated parallel compilation, CLR ref-return ordering, multicast callbacks with per-callback storage protection and readonly returns, coordination across DLLs and C# runtime-only deployment. |
 | Callable effects | Callable qualification, formulas, inference, generic/field/array storage, library and C# contracts, late diagnostics and incremental invalidation. |
 | Source handlers | Deep and multishot handling, saved/forwarded resumptions, nested handlers, abort, catch/finally, loops, pattern matching, callables and separate libraries. Virtual/interface/abstract dispatch, sealed and pure implementations, generic signatures and separately compiled implementations pass. |
+| Coroutine handlers | Handler continuations across awaits and yields, multishot awaits, completed/failed awaits, iterator cleanup, mixed async streams and early disposal; source/script execution. |
 | Combined facilities | Snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helpers are lowered before CLR finalization. |
 | Higher-kind access | Constructor/partial applications, arrays, reads/writes, properties, calls, forwarding and polymorphism; recursive constructor demands, separate DLLs, late registration, C# wrappers and incremental body/profile changes. |
 | Macro zones | Context-sensitive providers, visibility and hygiene, incremental expansion and saved execution without compiler or macro tooling. |
@@ -223,10 +224,10 @@ acceptance remain required.
   function to retain its own ref/out parameter across suspension. That boundary
   still requires a storage lease. General resumable construction is also
   unfinished; keep effects resolved within ordinary CLR construction boundaries.
-- **Async/iterator effect integration:** ownership cleanup for ordinary async
-  and iterator code has checks. This is not a promise that an algebraic handler
-  can capture and replay arbitrary CLR async or iterator frames; those combined
-  boundaries still need implementation or acceptance.
+- **CLR coroutine boundaries:** handlers within compiler-owned async and iterator
+  bodies preserve their explicit continuations across suspension. Capturing and
+  replaying arbitrary CLR async or iterator frames remains outside this model;
+  keep algebraic effects resolved at public CLR entry points.
 - **Cache optimization:** correctness checks include invalidation and recovery.
   A changed snapshot or access requirement may conservatively retype its caller;
   the compiler does not promise IL reuse for every generated scheme.

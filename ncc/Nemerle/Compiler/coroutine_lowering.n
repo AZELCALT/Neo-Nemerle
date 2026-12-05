@@ -1,0 +1,77 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+// Resolve owned logical destinations once the effect pass has finished. A
+// removed suspension contributes neither a native state nor a dispatch case.
+internal sealed class CoroutineLowering
+{
+  manager : ManagerClass;
+  labels : SCG.Dictionary[CoroutineDestination,int]=SCG.Dictionary();
+  destinations : SCG.Dictionary[TFunHeader,SCG.List[CoroutineDestination]]=SCG.Dictionary();
+  this(manager : ManagerClass) {this.manager=manager;}
+
+  public static Resolve(manager : ManagerClass, body : TExpr) : TExpr
+  {CoroutineLowering(manager).Run(body)}
+
+  Run(body : TExpr) : TExpr
+  {
+    def lowered=body.Walk(node=>
+      match(node)
+      {
+        | TExpr.CoroutineSuspend(destination,value) =>
+          mutable id;
+          unless(labels.TryGetValue(destination,out id))
+          {
+            id=manager.GetNewId("YieldLabel");labels[destination]=id;
+            mutable owned;
+            unless(destinations.TryGetValue(destination.Owner,out owned))
+            {owned=SCG.List();destinations[destination.Owner]=owned;}
+            owned.Add(destination);
+            unless(destination.IsItem) lock(manager.YieldLabels) _=manager.YieldLabels.Add(id);
+          }
+          destination.Native.Walk(part=>
+            match(part)
+            {
+              | TExpr.CoroutineValue => value
+              | TExpr.Label(old,rest) when old == -destination.Ordinal => TExpr.Label(part.Location,part.Type,id,rest)
+              | _ => null
+            })
+        | _ => null
+      });
+    lowered.Walk(node=>
+      match(node)
+      {
+        | TExpr.DefFunctionsIn(functions,_) =>
+          foreach(function in functions)
+            when(function.IsCoroutineBody)
+              function.body=FunBody.Typed(Dispatch(function.TypedBody,function));
+          null
+        | _ => null
+      })
+  }
+
+  Dispatch(body : TExpr, owner : TFunHeader) : TExpr
+  {
+    body.Walk(node=>
+      match(node)
+      {
+        | TExpr.DefFunctionsIn => node
+        | TExpr.Match(value,cases) when node.IsResumeDispatch =>
+          mutable owned;
+          def entries=if(destinations.TryGetValue(owner,out owned))
+            Nemerle.Collections.NList.FromArray(owned.ToArray()).Map(destination=>Match_case(
+              [(Pattern.Literal(manager.InternalType.Int32,Literal.FromInt(destination.Ordinal)),
+                TExpr.TrueLiteral(manager),[])],TExpr.Goto(node.Type,labels[destination],1),false))
+            else [];
+          def result=TExpr.Match(node.Location,node.Type,value,entries+cases);
+          result.IsResumeDispatch=true;
+          result
+        | _ => null
+      })
+  }
+}

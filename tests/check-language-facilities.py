@@ -47,6 +47,8 @@ suites = {
     'source-effects-dll': ('check-source-effects-dll.py', []),
     'source-callables': ('check-source-callables.py', []),
     'native-effect-boundaries': ('check-native-effect-boundaries.py', []),
+    'effect-coroutines': ('check-effect-coroutines.py', []),
+    'debugger': ('check-debugger.py', []),
     'resumable-dispatch': ('check-resumable-dispatch.py', []),
     'resumable-dispatch-dll': ('check-resumable-dispatch.py', ['--dll']),
     'resumable-dispatch-external': ('check-resumable-dispatch.py', ['--dll', '--external-implementation']),
