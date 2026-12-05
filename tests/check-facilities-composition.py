@@ -18,6 +18,28 @@ snapshot = ('effect Ask {def ask():int;} class Data {public mutable Value:int=41
             'Answer():int {def value=Data();def image=copy value;'
             'handle {perform Ask.ask()+image.Value} with {Ask.ask(resume)=>')
 cases = [
+    ('async-local-handler',
+     'effect Ask {def ask():int;}'
+     'async Run():System.Threading.Tasks.Task[int] {'
+     'await System.Threading.Tasks.Task.Yield();'
+     'handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(41)}}'
+     'System.Console.WriteLine(Run().GetAwaiter().GetResult());', '42'),
+    ('iterator-local-handler',
+     'effect Ask {def ask():int;}'
+     'Values():System.Collections.Generic.IEnumerable[int] {'
+     'yield (handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)});yield 43;}'
+     'foreach(value in Values()) System.Console.WriteLine(value);', '42\n43'),
+    ('async-closed-handler',
+     'effect Ask {def ask():int;}'
+     'Answer():int {handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)}}'
+     'async Run():System.Threading.Tasks.Task[int] {'
+     'await System.Threading.Tasks.Task.Yield();Answer()}'
+     'System.Console.WriteLine(Run().GetAwaiter().GetResult());', '42'),
+    ('iterator-closed-handler',
+     'effect Ask {def ask():int;}'
+     'Answer():int {handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)}}'
+     'Values():System.Collections.Generic.IEnumerable[int] {yield Answer();yield Answer()+1;}'
+     'foreach(value in Values()) System.Console.WriteLine(value);', '42\n43'),
     ('snapshot-handler', snapshot + 'resume(1)}} System.Console.WriteLine(Answer());', '42'),
     ('snapshot-multishot', snapshot + 'resume(0)+resume(1)}} System.Console.WriteLine(Answer());', '83'),
     ('higher-kind-handler',

@@ -28,6 +28,19 @@ class BuildToolingChecks(unittest.TestCase):
         exec(compile(tree, str(source), 'exec'), namespace)
         return namespace
 
+    def test_bootstrap_cleanup_ignores_filesystem_root(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        cleanup = Mock()
+        root = pathlib.Path.cwd().anchor
+        ns = self.bootstrap_functions(dict(pathlib=pathlib, shutil=SimpleNamespace(rmtree=cleanup), sys=sys,
+            scratch=[root], out=pathlib.Path.cwd(), boot=pathlib.Path.cwd(), refs=pathlib.Path.cwd(),
+            failures=[], a=SimpleNamespace(update_boot=False, build_only=True), toolchain=pathlib.Path.cwd()))
+        with self.assertRaises(SystemExit) as result:
+            ns['finish']()
+        self.assertEqual(result.exception.code, 0)
+        cleanup.assert_not_called()
+
     def test_bootstrap_preserves_caller_paths_in_tmp(self):
         import shutil
         from types import SimpleNamespace

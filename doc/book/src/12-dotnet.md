@@ -87,6 +87,12 @@ The rest of what C#'s metadata says beyond the types is kept too:
   That works when its values are members of their names. Otherwise call it: `p.Deconstruct(out a, out b)`.
 - `with` copies a record or a struct with some members changed: `def moved = point with { X = 5 }`.
 
+A multicast delegate returning `ref` or `ref readonly` evaluates its arguments once
+and calls its callbacks in order. Only the last callback's returned reference is
+used; earlier returned references are discarded without reading their values.
+Each callback receives the synchronization protection for the passed storage.
+A `ref readonly` result remains read-only, including through a multicast delegate.
+
 ### Extension members
 
 An extension is not a member of the type it extends, so Nemerle reaches it with the extension dot `.:` — `text.:Shout()`

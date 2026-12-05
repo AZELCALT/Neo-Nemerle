@@ -21,7 +21,11 @@ from tooling import net10_csc, net10_runtime
 p = argparse.ArgumentParser()
 p.add_argument('--toolchain', type=pathlib.Path, required=True)
 p.add_argument('--references', type=pathlib.Path, required=True)
+p.add_argument('--compile-timeout', type=float, default=1200,
+               help='Seconds allowed for each complete runtime/compiler compile (default: 1200)')
 a = p.parse_args()
+if a.compile_timeout <= 0:
+    p.error('--compile-timeout must be positive')
 T, R = a.toolchain.resolve(), a.references.resolve()
 repo = pathlib.Path(__file__).resolve().parents[1]
 work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-parallel-typing-'))
@@ -77,7 +81,7 @@ def normalized(text):
 def build(name, args, extra, label):
     out = work / label; out.mkdir(exist_ok=True)
     r = subprocess.run(['dotnet', str(T / 'ncc.exe'), *args, '-out:' + str(out / (name + '.dll')), *extra],
-                       cwd=repo, capture_output=True, text=True, timeout=1200)
+                       cwd=repo, capture_output=True, text=True, timeout=a.compile_timeout)
     if r.returncode: raise SystemExit('FAILED: %s did not compile (%s)\n%s' % (name, label, (r.stdout + r.stderr)[-3000:]))
     printed = subprocess.run(['dotnet', str(dump), str(out / (name + '.dll'))], capture_output=True, text=True, check=True).stdout
     (out / (name + '.txt')).write_text(printed)

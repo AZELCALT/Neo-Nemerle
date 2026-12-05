@@ -424,6 +424,52 @@ internal sealed class SynchronizationLowering
     else { foreach(step in steps) addressSteps.Add(step); invoke }
   }
 
+  DelegateAddressCall(call : TExpr.Call, function : TExpr.MethodRef, arguments : list[Parm],
+                      storage : TExpr, steps : SCG.List[LocalValue*TExpr],
+                      addressSteps : SCG.List[LocalValue*TExpr]) : TExpr
+  {
+    // Discard earlier targets' addresses without loading through them. Keep
+    // the final Invoke as a direct address-producing call, rather than a
+    // value result or a managed-pointer phi across the loop.
+    def getTargets=RuntimeCall("Delegates",[Box(storage)]);
+    def targets=NewLocal(getTargets.Type,"delegate_address_targets");
+    steps.Add((targets,getTargets));
+    def index=NewLocal(manager.InternalType.Int32,"delegate_address_index",true);
+    steps.Add((index,TExpr.Literal(manager.InternalType.Int32,Literal.FromInt(0))));
+    def nextIndex() : TExpr
+    { Intrinsic("+.s",manager.InternalType.Int32,
+        [Ref(index),TExpr.Literal(manager.InternalType.Int32,Literal.FromInt(1))]) }
+    def next=RuntimeCall("DelegateAt",[Ref(targets),Ref(index)]);
+    def target=NewLocal(next.Type,"delegate_address_target");
+    def invoke(receiver : TExpr) : TExpr.Call
+    {
+      def typed=TExpr.TypeConversion(storage.Type,receiver,storage.Type,ConversionKind.DownCast(false));
+      TExpr.Call(call.Location,call.Type,
+        TExpr.MethodRef(function.Type,typed,function.meth,function.type_parms,function.notvirtual),arguments,false)
+    }
+    def iterationSteps : SCG.List[LocalValue*TExpr]=SCG.List();
+    def earlier=Call(invoke(Ref(target)),true,iterationSteps);
+    def ignored=NewLocal(call.Type,"discarded_delegate_address");
+    ignored.IsManagedPtr=true;
+    ignored.NeverClosurise=true;
+    def iteration=Wrap(iterationSteps,
+      TExpr.DefValIn(manager.InternalType.Void,ignored,earlier,RuntimeCall("EndCall")));
+    def label=manager.GetNewId();
+    def increment=TExpr.Assign(manager.InternalType.Void,Ref(index),nextIndex());
+    def again=TExpr.Sequence(manager.InternalType.Void,increment,TExpr.Goto(manager.InternalType.Void,label,1));
+    def body=TExpr.DefValIn(manager.InternalType.Void,target,next,
+      TExpr.Sequence(manager.InternalType.Void,iteration,again));
+    def following=RuntimeCall("DelegateAt",[Ref(targets),nextIndex()]);
+    def condition=Intrinsic("!=",manager.InternalType.Boolean,
+      [following,TExpr.Literal(following.Type,Literal.Null())]);
+    steps.Add((null,TExpr.Label(manager.InternalType.Void,label,
+      TExpr.If(manager.InternalType.Void,condition,body,Void(),Location.Default,Location.Default))));
+    def last=NewLocal(next.Type,"delegate_last_address_target");
+    steps.Add((last,RuntimeCall("DelegateAt",[Ref(targets),Ref(index)])));
+    foreach(step in steps) addressSteps.Add(step);
+    Call(invoke(Ref(last)),true,addressSteps)
+  }
+
   Call(call : TExpr.Call, singleDelegate : bool=false, addressSteps : SCG.List[LocalValue*TExpr]=null) : TExpr
   {
     def method=CalledMethod(call.func);
@@ -472,9 +518,25 @@ internal sealed class SynchronizationLowering
       // throwing call leaves the caller ready for its catch/finally accesses.
       // In particular this must not introduce EH regions inside CLR filters.
       steps.Add((null,RuntimeCall("Resume")));
-      when(addressSteps==null && !singleDelegate && method!=null && method.Name=="Invoke" && method.DeclaringType.IsDelegate
+      when(!singleDelegate && method!=null && method.Name=="Invoke" && method.DeclaringType.IsDelegate
            && call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal))
-        return DelegateCall(call,function :> TExpr.MethodRef,arguments,storage,steps);
+      {
+        when(ReturnsReference(method))
+        {
+          when(addressSteps!=null)
+            return DelegateAddressCall(call,function :> TExpr.MethodRef,arguments,storage,steps,addressSteps);
+          // Value use still discards earlier addresses without dereferencing
+          // them; load only through the final returned reference.
+          def valueSteps : SCG.List[LocalValue*TExpr]=SCG.List();
+          def resultCall=DelegateAddressCall(call,function :> TExpr.MethodRef,arguments,storage,steps,valueSteps);
+          def result=NewLocal(call.Type,"delegate_value_address");
+          result.IsManagedPtr=true;
+          result.NeverClosurise=true;
+          return Wrap(valueSteps,TExpr.DefValIn(call.Type,result,resultCall,
+            TExpr.Sequence(call.Type,RuntimeCall("EndCall"),Ref(result))));
+        }
+        when(addressSteps==null) return DelegateCall(call,function :> TExpr.MethodRef,arguments,storage,steps);
+      }
       if(method!=null && (indirectReceiver || call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal)))
       {
         def token=match(call.func)

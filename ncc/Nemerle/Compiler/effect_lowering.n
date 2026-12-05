@@ -43,6 +43,7 @@ internal class EffectScopePlan
   public Children : SCG.List[EffectScopePlan]=SCG.List();
   public mutable HasHandlers : bool;
   public mutable HasCallableCalls : bool;
+  public mutable IsCoroutineBody : bool;
 }
 
 internal sealed class EffectMethodPlan : EffectScopePlan
@@ -121,6 +122,7 @@ internal sealed class EffectLowering
       def plan=EffectMethodPlan(typer,second);
       plan.Method.SourceEffectsPending=true;
       lowering.scopes[plan.Method.Header]=plan;
+      def resumptions : SCG.HashSet[LocalValue]=SCG.HashSet();
       def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan) : void
       {
         _=body.Walk(node=>
@@ -133,7 +135,16 @@ internal sealed class EffectLowering
               foreach(clause in clauses) _=nested.Add(clause.Operation.EffectIdentity);
               scan(body,nested,scope);
               // A clause executes under the enclosing handlers.
-              foreach(clause in clauses) scan(clause.Header.TypedBody,handled,scope);
+              foreach(clause in clauses)
+              {
+                // A direct resume is already represented by this handler's
+                // computation. It is not an unknown caller-supplied callback
+                // that forces all callers of a closed handler into CPS.
+                def resume=clause.Header.Parameters.Last.Declaration;
+                def added=resumptions.Add(resume);
+                try {scan(clause.Header.TypedBody,handled,scope);}
+                finally {when(added) _=resumptions.Remove(resume);}
+              }
               return node;
             | TExpr.DefFunctionsIn(functions,rest) =>
               foreach(function in functions)
@@ -141,7 +152,8 @@ internal sealed class EffectLowering
                 mutable child;
                 unless(lowering.scopes.TryGetValue(function,out child))
                 {
-                  child=EffectScopePlan();lowering.scopes[function]=child;
+                  child=EffectScopePlan();child.IsCoroutineBody=function.IsCoroutineBody;
+                  lowering.scopes[function]=child;
                   when(function.TypedBody!=null) scan(function.TypedBody,SCG.HashSet(),child);
                 }
                 scope.Children.Add(child);
@@ -153,6 +165,7 @@ internal sealed class EffectLowering
               match(Ownership.Strip(call.func))
               {
                 | TExpr.StaticRef(_, _ is IMethod, _) | TExpr.MethodRef | TExpr.OpCode | TExpr.LocalFunRef => ();
+                | TExpr.LocalRef(local) when resumptions.Contains(local) => ();
                 | _ => scope.HasCallableCalls=true;
               }
               when(call.SourceEffectOperation!=null && !handled.Contains(call.SourceEffectOperation.EffectIdentity))
@@ -413,6 +426,14 @@ internal sealed class EffectLowering
       match(node)
       {
         | TExpr.HandleEffect => second.LowerGenerated(EffectCps(typer,Computation).RunComplete(node,owner),owner)
+        | TExpr.DefFunctionsIn(functions,rest) when functions.Exists(function=>function.IsCoroutineBody) =>
+          // State-machine dispatch jumps belong to the CLR coroutine. Closed
+          // handlers inside its segments lower in place; the dispatch itself
+          // must never become an algebraic continuation.
+          foreach(function in functions)
+            when(function.IsCoroutineBody)
+              function.body=FunBody.Typed(NativeMasks(function.TypedBody,function,typer,second));
+          TExpr.DefFunctionsIn(node.Type,functions,NativeMasks(rest,owner,typer,second))
         | TExpr.DefFunctionsIn =>
           second.LowerGenerated(EffectCps(typer,Computation).RunComplete(node,owner),owner)
         | _ => null
@@ -467,8 +488,13 @@ internal sealed class EffectLowering
           // Nested resumable functions need computation entries, without
           // attributing their eventual execution effects to their factory.
           foreach(child in plan.Children)
-            when(!plan.HasCallableCalls && (child.Effects.Count>0 || child.HasCallableCalls || child.HasHandlers))
+          {
+            when(child.IsCoroutineBody && child.HasHandlers && !plan.HasHandlers)
+            {plan.HasHandlers=true;changed=true;}
+            when(!plan.HasCallableCalls && (child.Effects.Count>0 || child.HasCallableCalls
+              || child.HasHandlers && !child.IsCoroutineBody))
             {plan.HasCallableCalls=true;changed=true;}
+          }
           foreach(site in plan.Sites)
           {
             mutable target;
@@ -506,7 +532,9 @@ internal sealed class EffectLowering
       foreach(plan in plans)
       {
         plan.Resumable=plan.Effects.Count>0;
-        when(plan.Resumable || (plan.HasHandlers || plan.HasCallableCalls) && !plan.Method.IsConstructor) Declare(plan);
+        def nativeCoroutine=plan.Method.Header.yield_type!=null && !plan.Resumable && !plan.HasCallableCalls;
+        when(!nativeCoroutine && (plan.Resumable || (plan.HasHandlers || plan.HasCallableCalls) && !plan.Method.IsConstructor))
+          Declare(plan);
       }
       when(Message.SeenError) return;
       foreach(plan in plans)

@@ -79,6 +79,10 @@ def step(name, command, env=None, required=True):
 def finish():
     for path in set(scratch):
         path = pathlib.Path(path)
+        # Only logs' /tmp children are disposable. A caller or test can supply
+        # a path under another TMPDIR; walking its parents never reaches /tmp.
+        if pathlib.Path('/tmp') not in path.parents:
+            continue
         while path.parent != pathlib.Path('/tmp'): path = path.parent
         # Build logs can mention the caller's own --output/--boot paths.
         # Those are not disposable scratch directories, even under /tmp.

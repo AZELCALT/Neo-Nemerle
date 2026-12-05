@@ -296,6 +296,109 @@ if not a.case or 'clr-ref-return-order' in a.case:
     assert run.returncode == 0 and run.stdout.strip() == expected, (run.stdout, run.stderr)
     print('PASS: CLR ref-return evaluation order and reference stores as script', flush=True)
 
+if not a.case or 'clr-ref-return-multicast' in a.case:
+    # These CLR masks use the same public handoff/guard protocol as emitted
+    # Nemerle methods. Inspect the selected array monitor deterministically;
+    # a single-target control distinguishes handoff loss from fixture errors.
+    version, root = subprocess.check_output(['dotnet', '--list-sdks'], text=True).splitlines()[-1].split(' ', 1)
+    csc = pathlib.Path(root.strip('[]')) / version / 'Roslyn/bincore/csc.dll'
+    fixture = work / 'RefCallbacks.cs'
+    fixture.write_text('''using System; using System.Reflection; using System.Threading;
+using Segment=Nemerle.synchronization_runtime.SynchronizationSegment;
+public delegate ref int RefGetter(ref int value);
+public delegate ref readonly int ReadGetter(ref int value);
+public static class RefCallbacks {
+ public static object Root; public static string Seen=""; public static int Calls, AmountCalls;
+ public static Segment Enter(MethodBase method) {
+  var segment=new Segment(); segment.Attach(method); segment.TouchIndirect();
+  Seen+=Monitor.IsEntered(Root)?"1":"0"; return segment;
+ }
+ public static ref int First(ref int value) {using(var segment=Enter(MethodBase.GetCurrentMethod())) {return ref value;}}
+ public static ref int Last(ref int value) {using(var segment=Enter(MethodBase.GetCurrentMethod())) {return ref value;}}
+ public static ref int NullFirst(ref int value) {
+  using(var segment=Enter(MethodBase.GetCurrentMethod())) {return ref System.Runtime.CompilerServices.Unsafe.NullRef<int>();}
+ }
+ public static ref int ThrowFirst(ref int value) {
+  using(var segment=Enter(MethodBase.GetCurrentMethod())) {throw new InvalidOperationException("stop");}
+ }
+ public static ref readonly int ReadFirst(ref int value) {
+  using(var segment=Enter(MethodBase.GetCurrentMethod())) {return ref System.Runtime.CompilerServices.Unsafe.NullRef<int>();}
+ }
+ public static ref readonly int ReadLast(ref int value) {
+  using(var segment=Enter(MethodBase.GetCurrentMethod())) {return ref value;}
+ }
+ public static ReadGetter MakeReadonly() {return (ReadGetter)Delegate.Combine(new ReadGetter(ReadFirst),new ReadGetter(ReadLast));}
+ public sealed class Instance {
+  public ref int Read(ref int value) {using(var segment=Enter(MethodBase.GetCurrentMethod())) {return ref value;}}
+ }
+ public static RefGetter Make(int mode) {
+  RefGetter first=First, last=Last;
+  if(mode==0) return first;
+  if(mode==2) first=NullFirst;
+  if(mode==3) first=ThrowFirst;
+  if(mode==4) return (RefGetter)Delegate.Combine(first,first,last);
+  if(mode==5) {first=new Instance().Read; last=new Instance().Read;}
+  return (RefGetter)Delegate.Combine(first,last);
+ }
+}''')
+    compiled = subprocess.run(['dotnet', str(csc), '-nologo', '-target:library',
+                               '-out:' + str(work / 'RefCallbacks.dll'), '-r:' + str(work / 'Nemerle.dll'),
+                               *['-r:' + str(ref) for ref in sorted((tc / 'references').glob('*.dll'))], str(fixture)],
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    fixture.rename(work / 'RefCallbacks.source')
+    source = ('using Nemerle.Imperative;'
+              'RefIndex():int {RefCallbacks.Calls++;0}'
+              'RefAmount():int {RefCallbacks.AmountCalls++;1}'
+              'RefAdd(value:ref int,amount:int):void {value=value+amount;}'
+              'Run(mode:int):void {mutable values=array[41];RefCallbacks.Root=values;RefCallbacks.Seen="";'
+              'RefCallbacks.Calls=0;RefCallbacks.AmountCalls=0;mutable callback=RefCallbacks.Make(mode);'
+              'try {RefAdd(ref callback(ref values[RefIndex()]),RefAmount());}'
+              'catch {| _ is System.InvalidOperationException => values[0]=42;}'
+              'System.Console.WriteLine(values[0]);System.Console.WriteLine(RefCallbacks.Seen);'
+              'System.Console.WriteLine(RefCallbacks.Calls);System.Console.WriteLine(RefCallbacks.AmountCalls);}'
+              'ReadRun(mode:int):void {mutable values=array[41];RefCallbacks.Root=values;RefCallbacks.Seen="";'
+              'RefCallbacks.Calls=0;mutable callback=RefCallbacks.Make(mode);mutable value=0;'
+              'try {value=callback(ref values[RefIndex()]);}catch {| _ is System.InvalidOperationException => value=41;}'
+              'System.Console.WriteLine(value);System.Console.WriteLine(RefCallbacks.Seen);System.Console.WriteLine(RefCallbacks.Calls);}'
+              'ReadonlyRun():void {mutable values=array[41];RefCallbacks.Root=values;RefCallbacks.Seen="";'
+              'RefCallbacks.Calls=0;mutable callback=RefCallbacks.MakeReadonly();mutable value=callback(ref values[RefIndex()]);'
+              'System.Console.WriteLine(value);System.Console.WriteLine(RefCallbacks.Seen);System.Console.WriteLine(RefCallbacks.Calls);}'
+              'Run(0);Run(1);Run(2);Run(3);Run(4);Run(5);'
+              'ReadRun(0);ReadRun(1);ReadRun(2);ReadRun(3);ReadRun(4);ReadRun(5);ReadonlyRun();')
+    expected = '\n'.join('42\n' + seen + '\n1\n' + ('0' if mode == 3 else '1')
+                         for mode, seen in enumerate(['1', '11', '11', '1', '111', '11']))
+    expected += '\n' + '\n'.join('41\n' + seen + '\n1' for seen in ['1', '11', '11', '1', '111', '11'])
+    expected += '\n41\n11\n1'
+    path = work / 'ref_multicast.n'
+    path.write_text(source)
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(path), '-r:' + str(work / 'RefCallbacks.dll'),
+                               '-out:' + str(work / 'program.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0 and run.stdout.strip() == expected, (run.returncode, run.stdout, run.stderr)
+    print('PASS: ref-return multicast roots reach each target; only the last address is used; operands and throws preserve CLR order', flush=True)
+    script = work / 'ref_multicast.ns'
+    script.write_text('[assembly: DependsOn("RefCallbacks.dll")]\n' + source)
+    run = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), '--no-cache'],
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0 and run.stdout.strip() == expected, (run.returncode, run.stdout, run.stderr)
+    print('PASS: ref-return multicast handoffs and selected addresses as script', flush=True)
+    rejected = 'mutable value=41;mutable callback=RefCallbacks.MakeReadonly();callback(ref value)=42;'
+    path.write_text(rejected)
+    compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(path), '-r:' + str(work / 'RefCallbacks.dll'),
+                               '-out:' + str(work / 'readonly_rejected.dll'), '-launcher-',
+                               '-target-references:' + str(tc / 'references'), '-no-color'],
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode != 0 and 'needed a writable location' in compiled.stdout + compiled.stderr, compiled.stdout + compiled.stderr
+    script.write_text('[assembly: DependsOn("RefCallbacks.dll")]\n' + rejected)
+    run = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), '--no-cache'],
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode != 0 and 'needed a writable location' in run.stdout + run.stderr, run.stdout + run.stderr
+    print('PASS: source and script still reject writes through readonly callback returns', flush=True)
+
 if not a.case or 'clr-interop' in a.case:
     library = work / 'sync_library.n'
     library.write_text('using Nemerle.Imperative;\n'
