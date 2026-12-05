@@ -5,6 +5,25 @@ using Nemerle.Imperative;
 // remain shared; compiler ownership checking decides whether reuse is permitted.
 public abstract class EffectStep {}
 
+// A coroutine suspension keeps its explicit continuation and handler stack.
+// The native coroutine owns scheduling; the effect runner never blocks a thread.
+public sealed class EffectCoroutineYield : EffectStep
+{
+  public Value : object;
+  public Next : void -> EffectStep;
+  public this(value : object, next : void -> EffectStep) {Value=value;Next=next;}
+}
+
+public sealed class EffectCoroutineAwaiter : System.Runtime.CompilerServices.ICriticalNotifyCompletion
+{
+  register : System.Action -> void;
+  public this(register : System.Action -> void) {this.register=register;}
+  public IsCompleted : bool {get {false}}
+  public GetResult() : void {}
+  public OnCompleted(next : System.Action) : void {register(next);}
+  public UnsafeOnCompleted(next : System.Action) : void {register(next);}
+}
+
 // A compiler-lowered call returns a delayed step instead of recursively
 // constructing the callee's computation on the CLR stack.
 public abstract class EffectDelay : EffectStep
@@ -143,6 +162,14 @@ public module EffectComputation
       EffectFinally(computation,()=>{lease.Dispose();Result()})
     })
   }
+  public Coroutine(computation : EffectStep) : EffectCoroutine {EffectCoroutine(computation,null)}
+  public Suspend(value : object, next : void -> EffectStep) : EffectStep {EffectCoroutineYield(value,next)}
+  public SuspendAwait(register : System.Action -> void, next : void -> EffectStep) : EffectStep
+  {EffectCoroutineYield(EffectCoroutineAwaiter(register),next)}
+  public RegisterAwaitSafe[A](awaiter : ref A, next : System.Action) : void
+    where A : System.Runtime.CompilerServices.INotifyCompletion {awaiter.OnCompleted(next);}
+  public RegisterAwaitUnsafe[A](awaiter : ref A, next : System.Action) : void
+    where A : System.Runtime.CompilerServices.ICriticalNotifyCompletion {awaiter.UnsafeOnCompleted(next);}
   public Delay(next : void -> EffectStep) : EffectStep {EffectFunctionDelay(next)}
   public Result[T](value : T) : EffectStep {EffectResult(value : object)}
   public Result() : EffectStep {EffectResult(null)}
@@ -477,16 +504,25 @@ internal sealed class HandledContinuation : EffectContinuation
   }
 }
 
-public module EffectRunner
+public sealed class EffectCoroutine : System.IDisposable
 {
-  public Run(step : EffectStep, handlers : EffectHandlerFrame) : object
+  mutable current : EffectStep;
+  mutable stack : EffectStackFrame;
+  mutable done : bool;
+  public mutable Current : object;
+  public mutable Result : object;
+  public this(step : EffectStep, handlers : EffectHandlerFrame)
   {
-    mutable current : EffectStep = step;
-    mutable stack : EffectStackFrame = null;
+    current=step;
     def initial : System.Collections.Generic.Stack[EffectHandler] = System.Collections.Generic.Stack();
     mutable context : EffectHandlerFrame = handlers;
     while (context != null) { initial.Push(context.Handler); context = context.Parent; }
     while (initial.Count > 0) stack = EffectStackFrame(null, initial.Pop(), stack);
+  }
+  public MoveNext() : bool
+  {
+    when(done) return false;
+    Current=null;
     mutable escaping : System.Runtime.ExceptionServices.ExceptionDispatchInfo=null;
     while (escaping==null)
     {
@@ -494,9 +530,13 @@ public module EffectRunner
       {
         match (current)
         {
+        | suspended is EffectCoroutineYield =>
+          current=EffectFunctionDelay(suspended.Next);
+          Current=suspended.Value;
+          return true;
         | delayed is EffectDelay => current=delayed.Next();
         | result is EffectResult =>
-          if (stack == null) return result.Value;
+          if (stack == null) {Result=result.Value;done=true;current=null;return false;}
           else
           {
             mutable frame = stack;
@@ -597,7 +637,32 @@ public module EffectRunner
           current=EffectUnwind(error);
       }
     }
+    done=true;current=null;
     escaping.Throw();
-    null
+    false
+  }
+  public Dispose() : void
+  {
+    unless(done)
+    {
+      done=true;current=null;Current=null;
+      mutable captured=stack;stack=null;
+      _=EffectRunner.Run(EffectAbortCleanup(captured,null),null);
+    }
+  }
+}
+
+public module EffectRunner
+{
+  public Run(step : EffectStep, handlers : EffectHandlerFrame) : object
+  {
+    def cursor=EffectCoroutine(step,handlers);
+    try
+    {
+      when(cursor.MoveNext())
+        throw System.InvalidOperationException("A coroutine suspension requires a coroutine caller.");
+      cursor.Result
+    }
+    finally {cursor.Dispose();}
   }
 }
