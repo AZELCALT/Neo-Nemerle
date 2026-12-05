@@ -87,6 +87,41 @@ Run();
 
 Broader origin combinations and escaping borrowed holders remain development work.
 
+A simple property getter can carry the same field origin without a handwritten
+`BorrowedResult` annotation. Use a development compiler with checked getter-origin
+support, as described in the implementation status document.
+
+```nemerle
+using Nemerle.Imperative;
+rule OwnItems { owned; }
+rule ReadItems { shared; }
+sealed class Items {
+  private decl Data[OwnItems]:array[int] = array[40, 2];
+  public Values:array[int] { get { Data } }
+}
+Run():void {
+  decl items[OwnItems]:Items = Items();
+  {
+    decl view[ReadItems]:array[int] = items.Values;
+    System.Console.WriteLine(view[0] + view[1]);
+  }
+}
+Run();
+```
+
+```text
+42
+```
+
+The compiler checks a closed, parameterless getter whose complete body is an
+owned-field path. The getter still executes normally. Its result keeps the
+receiver's access permissions: a shared receiver cannot produce an exclusive
+borrow, and an array result cannot escape into an ordinary mutable binding.
+The compiler exports the checked origin for separate library consumers without
+exposing the private field. Getters with side effects, type-changing casts or
+open virtual dispatch do not receive this proof. Other computed properties
+need a separately supported ownership contract.
+
 `copy` produces a deep immutable snapshot, preserving supported graph sharing
 and cycles. It must reject unsupported resources rather than silently retain
 mutable references. `ref` shares a logical cell; changing a cell's content is
@@ -166,9 +201,9 @@ acceptance remain required.
 | Facility | Completed integration checks |
 | --- | --- |
 | Ownership | General ownership, resource cleanup, partial moves, policy fields, affine delegates and escaping owned closures, exceptions, async/iterator cleanup, checked library contracts and C# masks. The earlier closure-storage regression is fixed. |
-| Borrowed results | Public/private owned-field origins and aliases, private rebinding and managed addresses, generic/volatile private storage, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments, struct receivers and source-removed DLL consumers. |
+| Borrowed results | Public/private owned-field origins and aliases, checked simple getters in source and source-removed DLLs, private rebinding and managed addresses, generic/volatile private storage, selected array inputs, index evaluation once, consuming-argument exceptions, native ref/out arguments and struct receivers. |
 | Copy and reference | Snapshot and immutable-policy suites, inherited/generic layouts, getters, cycles, sharing, incremental invalidation, local/nonlocal cells and C# read-only boundaries. |
-| Synchronization | Source/script execution, repeated parallel compilation, CLR ref-return ordering, coordination across DLLs and C# runtime-only deployment. |
+| Synchronization | Source/script execution, repeated parallel compilation, CLR ref-return ordering, multicast callbacks with per-callback storage protection and readonly returns, coordination across DLLs and C# runtime-only deployment. |
 | Callable effects | Callable qualification, formulas, inference, generic/field/array storage, library and C# contracts, late diagnostics and incremental invalidation. |
 | Source handlers | Deep and multishot handling, saved/forwarded resumptions, nested handlers, abort, catch/finally, loops, pattern matching, callables and separate libraries. Virtual/interface/abstract dispatch, sealed and pure implementations, generic signatures and separately compiled implementations pass. |
 | Combined facilities | Snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helpers are lowered before CLR finalization. |
@@ -179,9 +214,9 @@ acceptance remain required.
 
 ## What remains unfinished
 
-- **Broader borrowed origins:** public owned-field paths and scoped indexed
-  selections and private shared/exclusive field results work.
-  Property/indexed-result paths, mixed return origins
+- **Broader borrowed origins:** public owned-field paths, scoped indexed
+  selections, private shared/exclusive field results and checked simple getters work.
+  Indexed-result paths, mixed return origins
   and loans stored in escaping holders still need checked lifetime contracts.
 - **Resumable CLR signatures:** native ref/out calls inside a handler preserve
   their selected storage. This does not allow an algebraically resumable

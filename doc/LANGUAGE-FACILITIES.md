@@ -2,23 +2,89 @@
 
 ## Current verified checkpoint
 
-The plan remains incomplete; nothing has been pushed and tracked bootstrap
-binaries remain unchanged. Current commits include `f636977` (private shared
-origins), `e770142` (private storage backend) and `f1af328` (volatile storage).
+### Commit checkpoint after source-102 build
 
-Paired 82 completes 34 of 35 facilities suites in
-`out/facilities-acceptance82/results.json`. The sole failure is a compilation
-deadline; the complete eight-check runtime rerun exits zero in
-`out/facilities-runtime82-complete-deadline.log`. Full file-module and incremental
-acceptance also exit zero. The incremental check proves unchanged/body-edit
+Source 102 completes its paired development compiler, macros, CLI and scripting
+build (`out/facilities-integration-build-102.log`). Its new composition tests
+are running in `out/facilities-composition102.log`. The subsequent source-103
+coroutine-body changes remain unbuilt and unvalidated at this checkpoint.
+They are included as work in progress, not as passing implementation evidence.
+
+The source-98 83-gate acceptance continuation has terminated nonzero. Its
+remaining failures include a book-script variant's 120-second timeout,
+debugger-visible `_N_protected_operand_...` temporaries in an async frame,
+installer dependency downloads blocked by sandbox DNS, and the extension's
+runtime discovery/startup check reporting no .NET 10 runtime. The debugger
+visibility failure is a concrete outstanding regression. The other failures
+need controlled rechecks; they are not established compiler semantic failures.
+Original logs and earlier rechecks remain in
+`out/facilities-bootstrap98-acceptance/`. Full acceptance is not green and
+the language-facilities plan remains incomplete. No tracked bootstrap binary
+has been replaced.
+
+Latest source-101 evidence: the complete paired synchronization, borrowed
+projection (90 outcomes), C# interop, reverse interop and composition suites
+pass. The complete scripting suite also passes its recorded deadline recheck;
+the initial timeout and successful recheck are both retained. Both compiler
+stages of full bootstrap 101 pass, followed by 193 executable book examples,
+381 book variants, 129 cast checks and the Nitra differential comparison.
+Its remaining acceptance gates are still running. These results do not prove
+completion of the remaining boundary audit or authorize a completion claim.
+
+The coroutine boundary audit now has concrete source/script failures on paired
+101 (`out/facilities-coroutine101-controls.log`): async and iterator methods
+calling an inferred closed handler, and methods containing a local handler,
+are rejected with an enclosing-continuation-label diagnostic. Ordinary async
+control cases and calls through an explicit closed effect mask pass. Source
+102 stages recognition of direct handler resumptions during call-graph
+collection, with async/iterator composition regressions; its isolated paired
+build is active. This correction is not yet execution-validated and does not
+claim to implement arbitrary CLR frame capture.
+
+Source 103 separately stages native lowering of closed handlers inside
+compiler-marked coroutine bodies. It retains CLR dispatch jumps and lowers
+the handled computation within its segment, with source/script composition
+cases for a handler after `await` and a handler used as an iterator item.
+Its 5643 tracked inputs are frozen in `out/facilities103-sources.json`; it has
+not yet been built or executed. Source 102's earlier isolated build remains
+live and unchanged.
+
+The source-98 build-tooling gate exposes an independent orchestration bug:
+cleanup walks parents forever for a scratch path outside `/tmp`. A worktree
+guard now ignores paths outside that disposable root; all 15 tooling checks
+pass with workspace `TMPDIR`, including a new filesystem-root regression.
+The original 7200-second timeout remains preserved alongside the source-fix
+recheck in `out/facilities-bootstrap98-acceptance/rechecks.json`. Frozen
+bootstraps retain their original inputs and do not contain this correction.
+
+Source-101 parallel-typing acceptance passes the complete runtime IL/metadata
+comparison, then its parallel compiler compile exceeds the fixed 1200-second
+deadline (`out/facilities-self-bootstrap-101/logs/parallel-typing.log`). This
+does not establish an assembly mismatch. The current test adds an explicit
+`--compile-timeout` option while preserving its 1200-second default and all
+comparison checks. A full longer-deadline compiler comparison remains required;
+no successful recheck is claimed yet.
+
+The plan remains incomplete; nothing has been pushed and tracked bootstrap
+binaries remain unchanged. Current commits include `0911c84` (private exclusive
+storage), `e770142` (private storage backend) and `f1af328` (volatile storage).
+
+Candidate 91 passes all 35 facilities suites in
+`out/facilities-acceptance91/results.json`, including scripting, native masks,
+private storage and the complete effect/kind/ownership matrices. Candidate 86
+also completes all 35 suites. Earlier full file-module and incremental
+acceptance on candidate 82 exit zero. The incremental check proves unchanged/body-edit
 IL and diagnostic equivalence, actual reuse, spliced-compiler execution and
 complete declaration-edit invalidation. The full synchronization suite, 191
 executable book examples and 375 book variants pass on the corresponding probe.
 
-Bootstrap 83 builds both compiler stages, all Nitra stages, portable runtime,
-scripting and LSP, then fails its editor dependency download inside the sandbox.
-The approved packaging retry and bundled-server initialization test both pass.
-This does not validate the bootstrap's unexecuted full test phase.
+Full bootstrap 92 passes both compiler stages, all Nitra stages, portable
+runtime, scripting, LSP and VSIX builds, all 192 book examples, all 378 book
+variants and 129 source/script/indentation cast checks. The remaining acceptance
+gates are still running. Its frozen core matches
+committed candidate 91 and does not include the new getter-origin work. Earlier
+bootstrap 83's approved editor packaging retry and bundled-server initialization
+test both pass; those do not replace current-toolchain editor acceptance.
 
 Candidate 91 passes private shared/exclusive field mutation, rebinding, managed
 addresses, generic owners and volatile storage in source and scripts. Its
@@ -28,6 +94,115 @@ chapter examples and nine script/parallel/incremental variants pass. The complet
 borrowed-projections suite also exits zero. Broader borrowed origins,
 resumable CLR signature/construction and async/iterator boundaries, final
 current-source acceptance and the push remain incomplete.
+
+Paired candidate 98 passes all 90 borrowed-projection outcomes, including the
+30 getter source/script checks and all four DLL scenarios. Its nested-name
+metadata correction passes the unchanged incremental producer/source-removed
+consumer case. The four facilities-chapter examples and all 12 script/parallel/
+incremental variants also pass on this paired toolchain.
+
+Full source-98 bootstrap passes both compiler stages, all Nitra stages, portable
+runtime, scripting and LSP builds. Editor packaging initially fails at a sandbox
+dependency download; its approved network retry passes. The complete bootstrap
+83-gate test list is now running against that built image without restarting or
+overwriting it (`out/facilities-bootstrap98-acceptance/`). Its acceptance source
+snapshot matches all 534 compiler/build/runtime inputs and includes the new book
+example and a Nitra fixture reference-binding migration. Final acceptance and
+the overall plan remain incomplete.
+
+Early acceptance rechecks are retained separately in `rechecks.json`, preserving
+the original failed logs. All 62 project checks pass outside the sandbox after
+its NuGet mutex restriction; 23 target checks pass on a network-enabled retry
+(Android references remain unavailable and .NET 8 execution lacks a runtime).
+The PowerShell installer-policy gate, initially unavailable, passes with a
+verified portable runtime, including CodeDOM repair and failed-upgrade
+preservation. The 65 type-flow cases also pass in the main acceptance run.
+
+The original synchronization plan explicitly calls for auditing ref-returning
+multicast delegates separately. That audit now has a deterministic failing
+probe on paired 98: a single CLR callback receives its array root, but two
+callbacks report `01` instead of `11`
+(`out/facilities-multicast-ref-return-baseline/run.log`). The expanded probe
+also reproduces a null-reference crash when an earlier callback returns a null
+managed reference and the multicast result is used as a value; CLR semantics
+discard that earlier address without loading through it.
+
+Source 100 stages typed per-target handoffs for this combined path. Earlier
+addresses are captured only in nonescaping managed-pointer locals and discarded;
+the last invocation remains a direct address-producing call, with a value load
+only when the source needs a value. No new runtime API or manual memory release
+is introduced. The staged source/script regression covers single/multiple
+targets, earlier null references, exceptions, evaluation once, instance targets
+and readonly results. Its 534 frozen inputs are in
+`out/facilities100-input-sources.json`; the paired build is active in
+`out/facilities-integration-build-100.log`. Source 99 retains the earlier
+address-only correction for comparison. Its source-built compiler passes both
+focused source/script address tests using paired-98 support
+(`out/facilities-multicast99-preflight.log`), including all six callback modes.
+The complete paired builds and the combined source-100 value/readonly tests
+remain pending.
+The source-98 acceptance run remains a baseline, not final proof for source 100.
+
+Source 100's isolated source execution prints the expected results for all
+twelve writable callback scenarios before the final readonly-return scenario
+fails (`out/facilities-multicast100-preflight.log`); script execution has not
+been reached in that run. Emitted IL shows
+`ldobj int32` before a store to an `int32&` temporary: T4 requests a writable
+source address even for an internal capture of a readonly returned reference.
+Source 101 adds a separate internal managed-reference capture request, retaining
+the original source lvalue/writability checks. The regression additionally
+requires source and script writes through readonly callback returns to fail.
+Its 534 inputs are frozen in `out/facilities101-input-sources.json`; the paired
+build is running in `out/facilities-integration-build-101.log`. The readonly
+correction and combined final tests are not yet execution-validated.
+
+Source 101's compiler stage subsequently builds. Its isolated image using
+paired-98 support passes all thirteen address/value/readonly callback modes
+as source and script, plus both readonly-write rejection checks
+(`out/facilities-multicast101-preflight.log`). Complete paired execution and
+the broader synchronization/CLR interop suites are still pending. A new full
+5643-input bootstrap snapshot matches all 534 source-101 core hashes and is
+running in `out/facilities-self-bootstrap-101.log`, with portable PowerShell
+and approved dependency-download access. No tracked bootstrap binary is changed.
+
+Paired candidate 101 subsequently passes the complete focused source/script
+callback test, including all thirteen modes and both readonly-write rejections
+(`out/facilities-multicast101-targeted.log`). The full synchronization, C# and
+reverse interop, composition, scripting and borrowed-projection suites are now
+running together against that immutable image in `out/facilities-regression101/`.
+The source-101 full bootstrap remains active separately.
+
+The paired-101 C# interop, reverse interop and composition suites pass. Its
+combined scripting suite stops at the complete embedded harness's 180-second
+deadline before CLI checks begin (`out/facilities-regression101/scripting.log`).
+An unchanged full-suite rerun with the existing configurable 600-second harness
+deadline records elapsed time in `out/facilities-scripting101-deadline-probe.log`.
+That probe is still active; no compiler regression or timeout-default change is
+claimed from the deadline alone. Full synchronization and borrowed projections
+are also still running in the regression matrix.
+
+The unchanged full scripting rerun completes successfully in 411.22 seconds,
+including embedded APIs, CLI/parity, imports, and artifact execution without the
+compiler/macros/SDK. Its configured embedded deadline is 600 seconds. The
+original 180-second timeout remains in the regression logs; the successful
+recheck is recorded in `out/facilities-regression101/rechecks.json`. No compiler
+or timeout-default change was made to obtain this result.
+
+Paired candidate 101 also completes all 90 borrowed-projection outcomes
+(`out/facilities-regression101/borrowed-projections.log`). Together with the
+successful scripting recheck, five of its six regression suites have passing
+evidence; the complete synchronization suite remains active. The source-98
+83-gate reference run has passed 26 gates, including ownership fields, with
+its early environment rechecks retained separately.
+
+The full paired-101 synchronization suite subsequently passes, including all
+ordinary cases, ref-return multicast/readonly checks, cross-DLL root coordination
+and C# runtime-only masks (`out/facilities-regression101/synchronization.log`).
+All six regression suites now have passing evidence after applying the recorded
+successful scripting deadline recheck. The original matrix exit remains nonzero
+because its initial timeout is preserved; `results.json` plus `rechecks.json`
+provide the complete record. Full bootstrap acceptance and the original-plan
+completion audit are still pending.
 
 ## Historical checkpoints 71–75
 
@@ -298,8 +473,9 @@ then finish book variants, editor packaging and installer/regression validation
 against its final toolchain. Check the implementation against the complete plan,
 not just the passing test list, before declaring completion or pushing.
 
-Borrowed origins beyond public owned fields (private/property/indexed-result
-paths, mixed origins and escaping holder contracts) and source resumable
+Private owned-field origins and checked simple getters now pass shared and
+exclusive source/DLL checks, including incremental metadata reuse. Indexed-result
+paths, mixed origins and escaping holder contracts, and source resumable
 construction/ref-out signatures remain outstanding implementation or acceptance
 areas. Async/iterator effect integration also needs its completion audit. Native
 CLR ref/out calls inside handlers are already a distinct passing path.
@@ -860,6 +1036,13 @@ an unannotated source method's apparent purity.
 
 ## Implemented and exercised
 
+This section records historical implementation stages. Statements below such
+as "not implemented" describe those stages, not the current compiler. Use
+[Current verified checkpoint](#current-verified-checkpoint) and
+[Outstanding work](#outstanding-work) for current status. In particular,
+candidate 91 passes compiler-derived access discovery, higher kinds, source
+handlers, callable effect types and separate-compilation tests.
+
 - `pseudo T,U;` binds ordinary type parameters on the next function/type, including local functions. It normalizes
   to the existing parameter-list AST before declaration classification. Concrete names elsewhere are unaffected.
 - `<{ ... }>` has distinct lexer markers and supports expression/statement block scope and file/member declaration
@@ -1306,6 +1489,11 @@ cache records fall back to source compilation. A generated method with 2,000 cal
 
 ## Remaining implementation
 
+Historical combined-implementation staging follows. This heading is retained
+for existing references; it is not the current remaining-work checklist.
+Candidate 91's 35 passing suites supersede the unbuilt/unvalidated statements
+below. The current outstanding work is listed near the start of this document.
+
 Constructor-application staging now includes a transactional kind solver wired
 to overload rollback, application binding for pseudo constructors, native
 constructor witnesses outside user generic classes, and a curried CLR carrier.
@@ -1643,3 +1831,147 @@ source-removed DLL assertions alongside the new private cases. The expanded
 volatile DLL run is separate passing evidence, as that expansion followed this
 full run's start. The updated chapter's nine script/parallel/incremental runs
 also exit zero (`out/facilities-private91-book-variants.log`).
+
+## Checked property origins (source 93, staged)
+
+Candidate 91 rejects a checked borrowed-result function whose body reads
+`box.Items`, even when that getter only returns an owned field
+(`out/facilities-property93-audit/baseline.log`). Source 93 stages a getter-origin
+contract derived only from a closed, parameterless getter whose entire typed
+body is an owned-field path. The call still executes normally. Side effects,
+open virtual dispatch and arbitrary getter computations do not receive this
+proof. The metadata is compiler-derived and transports field origins through
+DLLs without exposing fields or changing the CLR signature.
+
+Checker integration preserves readonly source permissions, checks the selected
+field path rather than all sibling storage, and captures indexed receivers once.
+Unqualified escapes remain rejected, while immutable snapshots keep their normal
+copy behavior. Source/script cases and source-removed DLL consumers are staged
+together, including producers that never call their own getters from a borrowed
+wrapper. None of these new cases is yet passing evidence.
+
+The runtime marker, compiler and tests are under validation using 534 frozen
+core inputs in `out/facilities-source-93/`, with hashes in
+`out/facilities93-input-sources.json`. The development build is active in
+`out/facilities-integration-build-93.log`. Full bootstrap 92 is separately live
+from the previous committed 5643-input snapshot; it cannot validate this new
+property-origin extension.
+
+A source review identifies an additional origin requirement: an inherited
+getter must resolve its path through its declaring type, not a derived receiver
+that might hide a field with the same name. The worktree now qualifies that
+receiver explicitly, and excludes type-changing casts from the simple getter
+proof. Two staged cases cover inherited hidden-field separation and rejection
+of cast-dependent getter paths. The ordinary inherited fixture independently
+compiles and prints 42 on candidate 91
+(`out/facilities-property93-audit/inherited/syntax.log`); its checked getter loan
+still requires the new compiler. These corrections postdate frozen source 93
+and are not validated by its ongoing build.
+
+Source 93 subsequently exits with an optional-list snapshot error at the local
+captured by the getter metadata callback. That local now uses an ordinary
+reference binding; it does not change `def` behavior. Source 94 freezes that
+correction together with the inherited-receiver and cast-path checks in
+`out/facilities94-input-sources.json` (534 core inputs). Its development build
+is active in `out/facilities-integration-build-94.log`, reusing the successfully
+built new runtime from the cache. Property-origin execution remains unverified.
+
+Source 94 subsequently builds runtime/compiler/macros/CLI/scripting successfully.
+Its first inherited-getter and basic shared-getter execution cases fail: getter
+origin inference rejects the method return block retained by T2. The typed-tree
+dump in `out/facilities-getters94-tree.log` shows that block enclosing only
+`this.Data`; T3 removes it later. Source 95 unwraps that block while retaining
+the strict field-path matcher, which still rejects jumps, calls and side effects.
+Its 534 frozen inputs are recorded in `out/facilities95-input-sources.json`.
+The build is running in `out/facilities-integration-build-95.log`; this correction
+has not yet passed execution validation.
+
+A subsequent source review also corrects the forced-typing path: the getter
+inference recursion guard must be released while its body typer runs, so the
+completion callback can cache the proof before T3 rewrites the body. The caller
+then consumes that cached proof rather than inspecting the post-lowering body.
+This follows the existing borrowed-result inference protocol. A forward-wrapper
+test is staged with the other getter cases. This correction postdates frozen
+source 95 and still needs its own build and execution validation.
+
+Source 96 freezes the forced-typing correction in 534 core inputs
+(`out/facilities96-input-sources.json`), with the complete borrowed-projection
+test separately frozen and hashed in `out/facilities96-test-sources.json`.
+Its development build is active in `out/facilities-integration-build-96.log`.
+Meanwhile all four rejection fixtures (cast-dependent path, side effects,
+open virtual dispatch and forged metadata) pass as both source and scripts on
+candidate 94 (`out/facilities-getters94-negative-fixtures.log`). Those eight
+checks establish fixture validity, not successful getter-origin inference.
+
+After source 95's compiler stage completes, an isolated diagnostic image combines
+that compiler with candidate 94 support (`out/facilities-getter95-preflight/`).
+Both inherited and basic shared getter cases still fail in
+`out/facilities-getter95-preflight.log` and
+`out/facilities-getter95-preflight-basic.log`. This is not paired acceptance;
+it shows that unwrapping the return block alone does not resolve inference.
+The source-96 forced-typing correction and complete paired checks remain needed.
+
+Source 95's complete paired build subsequently succeeds, but its targeted
+getter run fails the inherited case (`out/facilities-getters95-targeted.log`).
+Source 96's compiler stage also builds; its isolated diagnostic inherited case
+still fails. A diagnostic-only IL-instrumented copy of that compiler records
+the actual receiver shape in `out/facilities-getter96-trace/run.log`:
+`_N_closurised_this_ptr.Data`. T2 has replaced the `This` node with a local of
+the distinguished `ClosurisedThisPointer` kind. The matcher did not accept
+that root, although the existing snapshot getter checker already does.
+Source 97 accepts exactly that local kind as `this`; ordinary local aliases
+remain outside the field-path proof. Its 534 core inputs and the complete test
+are frozen in `out/facilities97-input-sources.json` and
+`out/facilities97-test-sources.json`. The build is active in
+`out/facilities-integration-build-97.log`, based on paired candidate 95.
+The instrumented image is only a diagnostic artifact, not acceptance evidence
+or a replacement for any tracked binary. Getter execution remains unverified.
+
+The borrowed-projection runner now collects independent source, script and DLL
+failures rather than stopping at the first assertion. Original semantic
+assertions and timeouts are retained; any collected failure still makes the
+suite exit nonzero. A mixed run on paired candidate 95 records the known basic
+getter failure twice, then passes both side-effect rejection variants and both
+private shared-field variants (`out/facilities-borrowed-harness-collection.log`).
+The updated runner is separately frozen in
+`out/facilities-getters97-expanded-tests/inputs.json`; the test snapshot already
+queued with source 97 remains unchanged.
+
+Paired candidate 96 completes its build and fails the first inherited case in
+the original frozen suite (`out/facilities-borrowed96-complete.log`). Running
+all getter cases with the collecting runner produces 31 reported outcomes:
+10 pass and 21 fail (`out/facilities-getters96-collected-baseline.log`). The
+failures include both source/script variants of origin-dependent operations
+and the source-removed DLL consumer; these are outcomes sharing the missing
+receiver proof, not 21 independently established compiler defects. Snapshot
+copies and the four strict rejection scenarios pass. The DLL producer's second
+build actually reuses its one file (`getter-build-2.log` in the printed artifact
+directory). The CLR incremental backend preserves derived method attributes
+via `AddReusedAttributes`; the new getter metadata still needs execution proof
+after a successful initial inference.
+
+Source 97's compiler stage builds. Its isolated diagnostic image passes all 30
+source/script getter checks (`out/facilities-getter97-preflight.log`), including
+inheritance, forward typing, exclusive writeback, sibling loans, selected-once
+indices, snapshots and strict rejections. Its DLL consumer fails. Inspection
+of the reused producer DLL confirms that both getter-origin attributes survive
+incremental reuse; the imported-reader comparison omitted the nested-type-name
+normalization already used by the other ownership metadata readers. Nemerle
+emits the attribute under `Nemerle.Internal+BorrowedGetterProjectionAttribute`.
+Source 98 normalizes `+` to `.` before matching, and freezes the collecting
+runner with its 534 core inputs in `out/facilities98-input-sources.json` and
+`out/facilities98-test-sources.json`. Its paired development build is running
+in `out/facilities-integration-build-98.log`. A separate diagnostic constant
+comparison patch checks that interpretation without modifying frozen inputs
+or any tracked binary; it does not replace source-built validation.
+
+The diagnostic metadata-comparison image passes the complete source-removed
+getter DLL scenario (`out/facilities-getter98-metadata-preflight.log`), including
+the unchanged incremental producer and all six positive/negative consumers.
+Source 98 still needs its own paired execution proof. A full 5643-input snapshot
+of source 98 is also running the complete bootstrap in
+`out/facilities-self-bootstrap-98.log`; its 534 core hashes match the development
+build inputs exactly (`out/facilities98-bootstrap-sources.json`). The book now
+includes a complete simple-getter borrow example and explicitly marks this
+support as under development. That documentation update postdates the full
+bootstrap snapshot and will be checked separately against the final toolchain.
