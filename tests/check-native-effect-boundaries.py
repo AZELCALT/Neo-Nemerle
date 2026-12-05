@@ -69,6 +69,16 @@ cases = [
     ('invalid-mask-rejected', operation +
      r'Answer():int \ effect{} {System.Console.WriteLine(0);handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)}}' +
      'Set(value:ref int):void {value=Answer();}', None, 'does not match inferred'),
+    ('native-span-control',
+     'Change(value:ref System.Span[int]):void {value[0]=42;}'
+     'Run():int {mutable value=System.Span.[int](array[0]);Change(ref value);value[0]}'
+     'System.Console.WriteLine(Run());', '42', None),
+    ('resumable-span-rejected', operation +
+     'Change(value:ref System.Span[int]):void {_=perform Ask.ask();value[0]=42;}',
+     None, 'stack-only (byref-like) parameter cannot cross a resumable effect boundary'),
+    ('resumable-span-value-rejected', operation +
+     'Change(value:System.Span[int]):void {_=perform Ask.ask();value[0]=42;}',
+     None, 'stack-only (byref-like) parameter cannot cross a resumable effect boundary'),
 ]
 unknown = set(args.case) - ({row[0] for row in cases} | {'dll-native-masks'})
 if unknown:
