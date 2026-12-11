@@ -42,6 +42,7 @@ suites = {
     'snapshot-incremental': ('check-snapshot-incremental.py', []),
     'cells': ('check-cell-references.py', []),
     'nonlocal-cells': ('check-nonlocal-references.py', []),
+    'thread-contracts': ('check-thread-contracts.py', []),
     'synchronization': ('check-synchronization.py', []),
     'effects': ('check-effects.py', []),
     'source-effects-dll': ('check-source-effects-dll.py', []),
