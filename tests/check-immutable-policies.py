@@ -31,21 +31,21 @@ cases = [
     ('concrete-immutable-struct-copy-receiver', 'struct Native {public Value:int;public this(value:int) {Value=value;}public Reset():void {this=Native(43);}}Run():void {mutable value=Native(42);def saved:Native=copy value;saved.Reset();}Run();', None, 'immutable'),
     ('concrete-immutable-inherited-copy', 'class Parent {public Value:int=42;} sealed class Child:Parent {} Run():void {mutable value=Child();def saved:Child=copy value;System.Console.WriteLine(saved.Value);}Run();', '42', None),
     ('concrete-immutable-native-copy', 'Run():void {mutable value=Data(42);def saved:Data=copy value;System.Console.WriteLine(saved.Value);}Run();', '42', None),
-    ('generic-immutable-proof', 'Read[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read.[int](42));', '42', None),
-    ('generic-immutable-data', 'Read[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read.[Data](Data(42)).Value);', '42', None),
-    ('generic-immutable-inference', 'Read[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read(42));', '42', None),
-    ('generic-immutable-reference-method', 'Read[T](value:T):bool where T:class,Frozen {decl frozen[Frozen]:T=value; frozen.GetType()==typeof(Data)} System.Console.WriteLine(Read.[Data](Data(42)));', 'True', None),
-    ('generic-immutable-forwarding', 'Read[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} Forward[U](value:U):U where U:Frozen {Read.[U](value)} System.Console.WriteLine(Forward.[int](42));', '42', None),
-    ('generic-immutable-mutable-argument', 'Read[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} _=Read.[MutableData](MutableData());', None, 'immutable'),
-    ('generic-immutable-array-argument', 'Read[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} _=Read.[array[int]](array[42]);', None, 'immutable'),
-    ('generic-immutable-unproven-parameter', 'Read[T](value:T):T {decl frozen[Frozen]:T=value; frozen} _=Read.[int](42);', None, 'provably immutable'),
+    ('generic-immutable-proof', 'Read[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read.[int](42));', '42', None),
+    ('generic-immutable-data', 'Read[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read.[Data](Data(42)).Value);', '42', None),
+    ('generic-immutable-inference', 'Read[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read(42));', '42', None),
+    ('generic-immutable-reference-method', 'Read[T](value:T):bool where T:class,Frozen {let frozen[Frozen]:T=value; frozen.GetType()==typeof(Data)} System.Console.WriteLine(Read.[Data](Data(42)));', 'True', None),
+    ('generic-immutable-forwarding', 'Read[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} Forward[U](value:U):U where U:Frozen {Read.[U](value)} System.Console.WriteLine(Forward.[int](42));', '42', None),
+    ('generic-immutable-mutable-argument', 'Read[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} _=Read.[MutableData](MutableData());', None, 'immutable'),
+    ('generic-immutable-array-argument', 'Read[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} _=Read.[array[int]](array[42]);', None, 'immutable'),
+    ('generic-immutable-unproven-parameter', 'Read[T](value:T):T {let frozen[Frozen]:T=value; frozen} _=Read.[int](42);', None, 'provably immutable'),
     ('generic-immutable-unproven-forwarding', 'Read[T](value:T):T where T:Frozen {value} Forward[U](value:U):U {Read.[U](value)} _=Forward.[int](42);', None, 'immutable'),
-    ('generic-immutable-class', 'sealed class FrozenBox[T] where T:Frozen {public Value:T; public this(value:T) {Value=value;}} Run():void {decl box[Frozen]:FrozenBox[int]=FrozenBox.[int](42); System.Console.WriteLine(box.Value);} Run();', '42', None),
+    ('generic-immutable-class', 'sealed class FrozenBox[T] where T:Frozen {public Value:T; public this(value:T) {Value=value;}} Run():void {let box[Frozen]:FrozenBox[int]=FrozenBox.[int](42); System.Console.WriteLine(box.Value);} Run();', '42', None),
     ('generic-immutable-class-mutable-argument', 'sealed class FrozenBox[T] where T:Frozen {public Value:T; public this(value:T) {Value=value;}} _=FrozenBox.[MutableData](MutableData());', None, 'immutable'),
     ('generic-owned-rule-is-not-a-type-bound', 'Read[T](value:T):T where T:Owner {value} _=Read.[int](42);', None, 'only an immutable rule'),
     ('generic-immutable-override-strengthening', 'class Base {public virtual Read[T](value:T):T {value}} class Bad:Base {public override Read[T](value:T):T where T:Frozen {value}} _=Bad();', None, 'inherited from the base method'),
-    ('generic-immutable-override-inherits', 'class Base {public virtual Read[T](value:T):T where T:Frozen {value}} class Derived:Base {public override Read[T](value:T):T {decl frozen[Frozen]:T=value; frozen}} System.Console.WriteLine(Derived().Read.[int](42));', '42', None),
-    ('generic-immutable-pseudo', 'pseudo T; Read(value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read(42));', '42', None),
+    ('generic-immutable-override-inherits', 'class Base {public virtual Read[T](value:T):T where T:Frozen {value}} class Derived:Base {public override Read[T](value:T):T {let frozen[Frozen]:T=value; frozen}} System.Console.WriteLine(Derived().Read.[int](42));', '42', None),
+    ('generic-immutable-pseudo', 'pseudo T; Read(value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen} System.Console.WriteLine(Read(42));', '42', None),
     ('generic-immutable-def-copy', 'Read[T](value:T):T where T:Frozen {mutable cell:T=value; def saved:T=cell; saved} System.Console.WriteLine(Read.[int](42));', '42', None),
     ('generic-immutable-explicit-copy', 'Read[T](value:T):T where T:Frozen {mutable cell:T=value; def saved:T=copy cell; saved} System.Console.WriteLine(Read.[Data](Data(42)).Value);', '42', None),
     ('generic-immutable-copy-retains-value', 'Read[T](value:T,other:T):T where T:Frozen {mutable cell:T=value; def saved:T=cell; cell=other; saved} System.Console.WriteLine(Read.[int](42,43));', '42', None),
@@ -57,36 +57,36 @@ cases = [
     ('runtime-native-copy-rejects-array', 'try {_=Nemerle.snapshot_runtime.CopyObject.[array[int],array[int]](array[42]);} catch {| _ is System.NotSupportedException=>System.Console.WriteLine(42);}', '42', None),
     ('runtime-native-copy-rejects-mutable-data', 'try {_=Nemerle.snapshot_runtime.CopyObject.[MutableData,MutableData](MutableData());} catch {| _ is System.NotSupportedException=>System.Console.WriteLine(42);}', '42', None),
     ('generic-immutable-reserved-metadata', '[Nemerle.Internal.ImmutableGenericConstraint("1|0")] Read[T](value:T):T {value} _=Read.[int](42);', None, 'metadata is generated by the compiler'),
-    ('scalar', 'Run():void { decl x[Frozen]:int=42; System.Console.WriteLine(x); } Run();', '42', None),
-    ('scalar-copy', 'Run():void { mutable source=42; decl x[Frozen]:int=source; source=43; System.Console.WriteLine(x); } Run();', '42', None),
-    ('rebind', 'Run():void { decl x[Frozen]:int=42; x=43; } Run();', None, 'immutable binding is read-only'),
-    ('uninitialized', 'Run():void { decl x[Frozen]:int; } Run();', None, 'requires an initializer'),
-    ('ref-write', 'Change(x:ref int):void {x=43;} Run():void { decl x[Frozen]:int=42; Change(ref x); } Run();', None, 'read-only'),
-    ('readonly-data', 'Run():void { decl x[Frozen]:Data=Data(42); System.Console.WriteLine(x.Value); System.Console.WriteLine(x.GetType()==typeof(Data)); } Run();', '42\nTrue', None),
-    ('mutable-data', 'Run():void { decl x[Frozen]:MutableData=MutableData(); } Run();', None, 'provably immutable'),
-    ('readonly-array-field', 'Run():void { decl x[Frozen]:HiddenArray=HiddenArray(); } Run();', None, 'provably immutable'),
-    ('generic-data', 'Run():void { decl x[Frozen]:Box[Data]=Box(Data(42)); System.Console.WriteLine(x.Value.Value); } Run();', '42', None),
-    ('generic-mutable', 'Run():void { decl x[Frozen]:Box[MutableData]=Box(MutableData()); } Run();', None, 'provably immutable'),
-    ('array', 'Run():void { decl x[Frozen]:array[int]=array[42]; } Run();', None, 'provably immutable'),
-    ('snapshot', 'Run():void { mutable source=array[42]; def snapshot=copy source; decl x[Frozen]:Nemerle.snapshot_runtime.FrozenArray[int]=snapshot; source[0]=43; System.Console.WriteLine(x[0]); } Run();', '42', None),
-    ('ordinary-alias', 'Run():void { decl x[Frozen]:Data=Data(42); def y:Data=x; System.Console.WriteLine(y.Value); System.Console.WriteLine(x.Value); } Run();', '42\n42', None),
-    ('escaped-closure', 'Make():void->int { decl x[Frozen]:Data=Data(42); fun() {x.Value} } def f=Make(); System.Console.WriteLine(f());', '42', None),
-    ('closure-rebind', 'Make():void->int { decl x[Frozen]:int=42; fun() {x=43; x} } def f=Make(); System.Console.WriteLine(f());', None, 'read-only'),
-    ('closure-ref-write', 'Change(x:ref int):void {x=43;} Make():void->int { decl x[Frozen]:int=42; fun() {Change(ref x); x} } def f=Make(); System.Console.WriteLine(f());', None, 'read-only'),
-    ('ordinary-return', 'Make():Data { decl x[Frozen]:Data=Data(42); x } System.Console.WriteLine(Make().Value);', '42', None),
-    ('ordinary-call', 'Read(value:Data):int { value.Value } Run():void { decl x[Frozen]:Data=Data(42); System.Console.WriteLine(Read(x)); } Run();', '42', None),
-    ('parameter', 'Read(decl value[Frozen]:Data):int {value.Value} System.Console.WriteLine(Read(Data(42)));', '42', None),
-    ('parameter-mutable', 'Read(decl value[Frozen]:MutableData):int {value.Value} System.Console.WriteLine(Read(MutableData()));', None, 'provably immutable'),
-    ('parameter-rebind', 'Read(decl value[Frozen]:int):int {value=43; value} System.Console.WriteLine(Read(42));', None, 'read-only'),
-    ('exclusive-rejected', 'Run():void { decl x[Frozen]:int=42; decl y[Writer]:int=x; y=43; } Run();', None, 'read-only'),
-    ('resource-rejected', 'sealed class Resource:System.IDisposable { public Dispose():void {} } Run():void { decl x[Frozen]:Resource=Resource(); } Run();', None, 'provably immutable'),
-    ('polymorphic-rejected', 'class Base { public Value:int=42; } class Derived:Base {public mutable Other:int=1;} Run():void {decl x[Frozen]:Base=Derived();} Run();', None, 'provably immutable'),
-    ('inherited-readonly', 'class Base {private Value:int=42; public Read():int {Value}} sealed class Derived:Base {} Run():void {decl x[Frozen]:Derived=Derived(); System.Console.WriteLine(x.Read());} Run();', '42', None),
-    ('inherited-mutable', 'class Base {private mutable Value:int=42;} sealed class Derived:Base {} Run():void {decl x[Frozen]:Derived=Derived();} Run();', None, 'provably immutable'),
-    ('inherited-generic', 'class Base[T] {public Value:T; public this(value:T) {Value=value;}} sealed class Derived[T]:Base[T] {public this(value:T) {base(value);}} Run():void {decl x[Frozen]:Derived[Data]=Derived(Data(42)); System.Console.WriteLine(x.Value.Value);} Run();', '42', None),
-    ('inherited-generic-mutable', 'class Base[T] {public Value:T; public this(value:T) {Value=value;}} sealed class Derived[T]:Base[T] {public this(value:T) {base(value);}} Run():void {decl x[Frozen]:Derived[MutableData]=Derived(MutableData());} Run();', None, 'provably immutable'),
-    ('native-handle-rejected', 'Run():void {decl x[Frozen]:System.IntPtr=System.IntPtr.Zero;} Run();', None, 'provably immutable'),
-    ('readonly-struct', 'struct DataValue { public Value:int; public this(value:int) {Value=value;} } Run():void {decl x[Frozen]:DataValue=DataValue(42); System.Console.WriteLine(x.Value);} Run();', '42', None),
+    ('scalar', 'Run():void { let x[Frozen]:int=42; System.Console.WriteLine(x); } Run();', '42', None),
+    ('scalar-copy', 'Run():void { mutable source=42; let x[Frozen]:int=source; source=43; System.Console.WriteLine(x); } Run();', '42', None),
+    ('rebind', 'Run():void { let x[Frozen]:int=42; x=43; } Run();', None, 'immutable binding is read-only'),
+    ('uninitialized', 'Run():void { let x[Frozen]:int; } Run();', None, 'requires an initializer'),
+    ('ref-write', 'Change(x:ref int):void {x=43;} Run():void { let x[Frozen]:int=42; Change(ref x); } Run();', None, 'read-only'),
+    ('readonly-data', 'Run():void { let x[Frozen]:Data=Data(42); System.Console.WriteLine(x.Value); System.Console.WriteLine(x.GetType()==typeof(Data)); } Run();', '42\nTrue', None),
+    ('mutable-data', 'Run():void { let x[Frozen]:MutableData=MutableData(); } Run();', None, 'provably immutable'),
+    ('readonly-array-field', 'Run():void { let x[Frozen]:HiddenArray=HiddenArray(); } Run();', None, 'provably immutable'),
+    ('generic-data', 'Run():void { let x[Frozen]:Box[Data]=Box(Data(42)); System.Console.WriteLine(x.Value.Value); } Run();', '42', None),
+    ('generic-mutable', 'Run():void { let x[Frozen]:Box[MutableData]=Box(MutableData()); } Run();', None, 'provably immutable'),
+    ('array', 'Run():void { let x[Frozen]:array[int]=array[42]; } Run();', None, 'provably immutable'),
+    ('snapshot', 'Run():void { mutable source=array[42]; def snapshot=copy source; let x[Frozen]:Nemerle.snapshot_runtime.FrozenArray[int]=snapshot; source[0]=43; System.Console.WriteLine(x[0]); } Run();', '42', None),
+    ('ordinary-alias', 'Run():void { let x[Frozen]:Data=Data(42); def y:Data=x; System.Console.WriteLine(y.Value); System.Console.WriteLine(x.Value); } Run();', '42\n42', None),
+    ('escaped-closure', 'Make():void->int { let x[Frozen]:Data=Data(42); fun() {x.Value} } def f=Make(); System.Console.WriteLine(f());', '42', None),
+    ('closure-rebind', 'Make():void->int { let x[Frozen]:int=42; fun() {x=43; x} } def f=Make(); System.Console.WriteLine(f());', None, 'read-only'),
+    ('closure-ref-write', 'Change(x:ref int):void {x=43;} Make():void->int { let x[Frozen]:int=42; fun() {Change(ref x); x} } def f=Make(); System.Console.WriteLine(f());', None, 'read-only'),
+    ('ordinary-return', 'Make():Data { let x[Frozen]:Data=Data(42); x } System.Console.WriteLine(Make().Value);', '42', None),
+    ('ordinary-call', 'Read(value:Data):int { value.Value } Run():void { let x[Frozen]:Data=Data(42); System.Console.WriteLine(Read(x)); } Run();', '42', None),
+    ('parameter', 'Read(value[Frozen]:Data):int {value.Value} System.Console.WriteLine(Read(Data(42)));', '42', None),
+    ('parameter-mutable', 'Read(value[Frozen]:MutableData):int {value.Value} System.Console.WriteLine(Read(MutableData()));', None, 'provably immutable'),
+    ('parameter-rebind', 'Read(value[Frozen]:int):int {value=43; value} System.Console.WriteLine(Read(42));', None, 'read-only'),
+    ('exclusive-rejected', 'Run():void { let x[Frozen]:int=42; let y[Writer]:int=x; y=43; } Run();', None, 'read-only'),
+    ('resource-rejected', 'sealed class Resource:System.IDisposable { public Dispose():void {} } Run():void { let x[Frozen]:Resource=Resource(); } Run();', None, 'provably immutable'),
+    ('polymorphic-rejected', 'class Base { public Value:int=42; } class Derived:Base {public mutable Other:int=1;} Run():void {let x[Frozen]:Base=Derived();} Run();', None, 'provably immutable'),
+    ('inherited-readonly', 'class Base {private Value:int=42; public Read():int {Value}} sealed class Derived:Base {} Run():void {let x[Frozen]:Derived=Derived(); System.Console.WriteLine(x.Read());} Run();', '42', None),
+    ('inherited-mutable', 'class Base {private mutable Value:int=42;} sealed class Derived:Base {} Run():void {let x[Frozen]:Derived=Derived();} Run();', None, 'provably immutable'),
+    ('inherited-generic', 'class Base[T] {public Value:T; public this(value:T) {Value=value;}} sealed class Derived[T]:Base[T] {public this(value:T) {base(value);}} Run():void {let x[Frozen]:Derived[Data]=Derived(Data(42)); System.Console.WriteLine(x.Value.Value);} Run();', '42', None),
+    ('inherited-generic-mutable', 'class Base[T] {public Value:T; public this(value:T) {Value=value;}} sealed class Derived[T]:Base[T] {public this(value:T) {base(value);}} Run():void {let x[Frozen]:Derived[MutableData]=Derived(MutableData());} Run();', None, 'provably immutable'),
+    ('native-handle-rejected', 'Run():void {let x[Frozen]:System.IntPtr=System.IntPtr.Zero;} Run();', None, 'provably immutable'),
+    ('readonly-struct', 'struct DataValue { public Value:int; public this(value:int) {Value=value;} } Run():void {let x[Frozen]:DataValue=DataValue(42); System.Console.WriteLine(x.Value);} Run();', '42', None),
 ]
 for name, source, expected, error in cases:
     if a.case and name not in a.case:
@@ -124,8 +124,8 @@ for name, source, expected, error in cases:
 # need a lexical ownership boundary. Scripts have a lexical entry scope, so
 # these two checks intentionally exercise compiled file state only.
 for name, declaration in [
-    ('explicit-immutable-module-policy', 'decl saved[Frozen]:Data=Data(42);_=saved;'),
-    ('explicit-owned-module-policy', 'decl saved[Owner]:array[int]=array[42];_=saved;'),
+    ('explicit-immutable-module-policy', 'let saved[Frozen]:Data=Data(42);_=saved;'),
+    ('explicit-owned-module-policy', 'let saved[Owner]:array[int]=array[42];_=saved;'),
 ]:
     main = work / 'module_policy.n'
     main.write_text(prefix + declaration + '\n')
@@ -176,12 +176,12 @@ public class BadClassConstraint {}
                            capture_output=True, text=True, timeout=120)
     assert built.returncode == 0, built.stdout + built.stderr
     for name, body, error in [
-        ('CLR-readonly-fields', 'decl x[Frozen]:ClrData.ReadonlyData=ClrData.ReadonlyData(); System.Console.WriteLine(x.Value);', None),
-        ('CLR-init-setter', 'decl x[Frozen]:ClrData.InitData=ClrData.InitData();', 'provably immutable'),
-        ('CLR-inherited-init-setter', 'decl x[Frozen]:ClrData.InitDerived=ClrData.InitDerived();', 'provably immutable'),
-        ('CLR-struct-receiver', 'decl x[Frozen]:ClrData.Swappable=ClrData.Swappable(42); x.Reset();', 'without a checked ownership contract'),
-        ('CLR-generic-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {decl frozen[Frozen]:T=value; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'without a checked ownership contract'),
-        ('CLR-boxed-struct-copy', 'decl frozen[Frozen]:ClrData.Swappable=ClrData.Swappable(42); (frozen:ClrData.IReset).Reset(); System.Console.WriteLine(frozen.Value);', None),
+        ('CLR-readonly-fields', 'let x[Frozen]:ClrData.ReadonlyData=ClrData.ReadonlyData(); System.Console.WriteLine(x.Value);', None),
+        ('CLR-init-setter', 'let x[Frozen]:ClrData.InitData=ClrData.InitData();', 'provably immutable'),
+        ('CLR-inherited-init-setter', 'let x[Frozen]:ClrData.InitDerived=ClrData.InitDerived();', 'provably immutable'),
+        ('CLR-struct-receiver', 'let x[Frozen]:ClrData.Swappable=ClrData.Swappable(42); x.Reset();', 'without a checked ownership contract'),
+        ('CLR-generic-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {let frozen[Frozen]:T=value; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'without a checked ownership contract'),
+        ('CLR-boxed-struct-copy', 'let frozen[Frozen]:ClrData.Swappable=ClrData.Swappable(42); (frozen:ClrData.IReset).Reset(); System.Console.WriteLine(frozen.Value);', None),
         ('CLR-generic-copy-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {mutable cell:T=value; def frozen:T=cell; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'without a checked ownership contract'),
         ('CLR-generic-snapshot-field-copy', 'def Read[T](value:T):T where T:Frozen,ClrData.IReset {mutable payload:Payload[T]=Payload(value); def frozen=payload; frozen.Value.Reset(); frozen.Value} System.Console.WriteLine(Read.[ClrData.Swappable](ClrData.Swappable(42)).Value);', None),
         ('CLR-runtime-copy-rejects-init-setter', 'try {_=Nemerle.snapshot_runtime.CopyObject.[ClrData.InitData,ClrData.InitData](ClrData.InitData());} catch {| _ is System.NotSupportedException=>System.Console.WriteLine(42);}', None),
@@ -213,8 +213,8 @@ library = work / 'immutable_lib.n'
 library.write_text('public rule Frozen { immutable; } '
                    'public sealed class Data { public Value:int; public this(value:int) {Value=value;} } '
                    'public sealed class MutableData { public mutable Value:int=42; } '
-                   'public Read(decl value[Frozen]:Data):int {value.Value}\n'
-                   'public Identity[T](value:T):T where T:Frozen {decl frozen[Frozen]:T=value; frozen}\n'
+                   'public Read(value[Frozen]:Data):int {value.Value}\n'
+                   'public Identity[T](value:T):T where T:Frozen {let frozen[Frozen]:T=value; frozen}\n'
                    'public sealed class FrozenBox[T] where T:Frozen {public Value:T; public this(value:T) {Value=value;}}\n'
                    'public abstract class GenericBase {public abstract Read[T](value:T):T where T:Frozen;}\n'
                    'public class GenericMask {public static Answer():int {Identity.[int](42)}}\n')
@@ -225,14 +225,14 @@ assert built.returncode == 0, built.stdout + built.stderr
 library.rename(work / 'immutable_lib.source')
 for name, source, error in [
     ('DLL-parameter', 'System.Console.WriteLine(Read(Data(42)));', None),
-    ('DLL-rule-and-layout', 'Run():void {decl x[Frozen]:Data=Data(42); def y:Data=x; System.Console.WriteLine(y.Value);} Run();', None),
-    ('DLL-mutable-layout', 'Run():void {decl x[Frozen]:MutableData=MutableData();} Run();', 'provably immutable'),
+    ('DLL-rule-and-layout', 'Run():void {let x[Frozen]:Data=Data(42); def y:Data=x; System.Console.WriteLine(y.Value);} Run();', None),
+    ('DLL-mutable-layout', 'Run():void {let x[Frozen]:MutableData=MutableData();} Run();', 'provably immutable'),
     ('DLL-immutable-generic', 'System.Console.WriteLine(Identity.[int](42));', None),
     ('DLL-immutable-generic-data', 'System.Console.WriteLine(Identity.[Data](Data(42)).Value);', None),
     ('DLL-immutable-generic-mutable', '_=Identity.[MutableData](MutableData());', 'immutable'),
     ('DLL-immutable-generic-class', 'System.Console.WriteLine(FrozenBox.[int](42).Value);', None),
     ('DLL-immutable-generic-class-mutable', '_=FrozenBox.[MutableData](MutableData());', 'immutable'),
-    ('DLL-immutable-generic-override', 'class Derived:GenericBase {public override Read[T](value:T):T {decl frozen[Frozen]:T=value; frozen}} System.Console.WriteLine(Derived().Read.[int](42));', None),
+    ('DLL-immutable-generic-override', 'class Derived:GenericBase {public override Read[T](value:T):T {let frozen[Frozen]:T=value; frozen}} System.Console.WriteLine(Derived().Read.[int](42));', None),
 ]:
     main = work / 'main.n'
     main.write_text('using immutable_lib;\n' + source + '\n')

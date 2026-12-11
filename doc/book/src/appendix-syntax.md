@@ -10,12 +10,12 @@
 | `def view = ref x;` | alias a lexical local cell, preserving its flow and ownership checks |
 | `rule Owner { owned; }` | name a standalone variable policy (`owned`, `shared`, `exclusive`, or `immutable`) |
 | `rule Frozen { immutable; }` | require initialized, provably immutable data while preserving its CLR type |
-| `decl x[Owner] : T = e;` | ownership-qualified local with a fixed type |
-| `Read(decl x[Reader] : T) : R { ... }` | shared parameter; read-only borrow for one direct call |
-| `Write(decl x[Writer] : T) : void { ... }` | exclusive parameter; permits mutation through the borrow |
-| `static Take(decl x[Owner] : T) : void { ... }` | consuming parameter; moves ownership to the callee |
+| `let x[Owner] : T = e;` | ownership-qualified local with a fixed type |
+| `Read(x[Reader] : T) : R { ... }` | shared parameter; read-only borrow for one direct call |
+| `Write(x[Writer] : T) : void { ... }` | exclusive parameter; permits mutation through the borrow |
+| `static Take(x[Owner] : T) : void { ... }` | consuming parameter; moves ownership to the callee |
 | `[Nemerle.Internal.OwnedResult] static Make() : T { ... }` | returns fresh storage or moves an owned binding to its caller |
-| `[Nemerle.Internal.BorrowedResult(0)] static View(decl x[Reader] : T) : T { x }` | returns a borrow tied to the specified parameter |
+| `[Nemerle.Internal.BorrowedResult(0)] static View(x[Reader] : T) : T { x }` | returns a borrow tied to the specified parameter |
 | `[Nemerle.Internal.OwnershipMask]` | checks a library wrapper's policies while exposing ordinary CLR calls |
 | `def (x, y) = e;` | declares `x` and `y` (the pattern must fit every value) |
 | `def [x, y] = e else E;` | declares `x` and `y`; when `e` does not fit, `E` gives their values or leaves |

@@ -18,49 +18,49 @@ shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'program.runtimeconfig.json')
 rules = 'using Nemerle.Imperative;\nrule Owner { owned; }\nrule Reader { shared; }\nrule Writer { exclusive; }\n'
 main = work / 'main.n'
 cases = [
-    ('owned-scalar', 'decl x[Owner]:int=42; System.Console.WriteLine(x);', '42', None),
-    ('move', 'decl x[Owner]:array[int]=array[42]; decl y[Owner]:array[int]=x; System.Console.WriteLine(y[0]);', '42', None),
-    ('moved-read', 'decl x[Owner]:array[int]=array[42]; decl y[Owner]:array[int]=x; System.Console.WriteLine(x[0]);', None, 'moved'),
-    ('shared-read', 'decl x[Owner]:array[int]=array[42]; { decl y[Reader]:array[int]=x; System.Console.WriteLine(y[0]); }', '42', None),
-    ('shared-write', 'decl x[Owner]:array[int]=array[42]; decl y[Reader]:array[int]=x; y[0]=1;', None, 'read-only'),
-    ('owner-write-borrowed', 'decl x[Owner]:array[int]=array[42]; decl y[Reader]:array[int]=x; x[0]=1;', None, 'shared borrow'),
-    ('exclusive-write', 'decl x[Owner]:int=1; { decl y[Writer]:int=x; y=42; } System.Console.WriteLine(x);', '42', None),
-    ('exclusive-array', 'decl x[Owner]:array[int]=array[1]; { decl y[Writer]:array[int]=x; y[0]=42; } System.Console.WriteLine(x[0]);', '42', None),
-    ('exclusive-conflict', 'decl x[Owner]:array[int]=array[42]; decl y[Writer]:array[int]=x; System.Console.WriteLine(x[0]);', None, 'exclusive borrow'),
-    ('scope-release', 'decl x[Owner]:array[int]=array[1]; { decl y[Reader]:array[int]=x; System.Console.WriteLine(y[0]); } x[0]=42; System.Console.WriteLine(x[0]);', '1\n42', None),
-    ('uninitialized', 'decl x[Owner]:int; System.Console.WriteLine(x);', None, 'not initialized'),
-    ('initialize-later', 'decl x[Owner]:int; x=42; System.Console.WriteLine(x);', '42', None),
-    ('fixed-type', 'decl x[Owner]:int=1; x="bad";', None, 'string'),
-    ('branch-move', 'decl x[Owner]:array[int]=array[42]; if (System.Environment.TickCount==0) { decl y[Owner]:array[int]=x; _=y[0]; } else (); System.Console.WriteLine(x[0]);', None, 'moved'),
-    ('borrow-escape', 'decl x[Owner]:array[int]=array[42]; decl y[Reader]:array[int]=x; mutable z=y; _=z;', None, 'escape'),
-    ('borrow-return', 'decl x[Owner]:array[int]=array[42]; decl y[Reader]:array[int]=x; return y;', None, 'escape'),
-    ('bad-rule', 'decl x[int]:int=1;', None, 'ownership rule'),
-    ('shared-ref-write', 'decl x[Owner]:int=1; decl y[Reader]:int=x; Change(ref y);', None, 'read-only'),
-    ('closure-capture', 'decl x[Owner]:array[int]=array[42]; def f():int { x[0] } def escaped:System.Func[int]=f; System.Console.WriteLine(escaped());', None, 'ownership-qualified destination'),
-    ('inline-local-borrow', 'decl x[Owner]:array[int]=array[42]; def f():int { x[0] } System.Console.WriteLine(f());', '42', None),
-    ('all-paths-init', 'decl x[Owner]:int; if(System.Environment.TickCount==0) x=1; else x=42; System.Console.WriteLine(x>0);', 'True', None),
-    ('some-paths-init', 'decl x[Owner]:int; if(System.Environment.TickCount==0) x=1; else (); System.Console.WriteLine(x);', None, 'not initialized'),
-    ('exception-move', 'decl x[Owner]:array[int]=array[42]; try { decl y[Owner]:array[int]=x; throw System.Exception(); } catch { | _ => System.Console.WriteLine(x[0]); }', None, 'moved'),
-    ('exception-borrow', 'decl x[Owner]:array[int]=array[42]; try { decl r[Reader]:array[int]=x; throw System.Exception(); } catch { | _ => x[0]=1; } System.Console.WriteLine(x[0]);', '1', None),
-    ('shared-length', 'decl x[Owner]:array[int]=array[42]; decl r[Reader]:array[int]=x; System.Console.WriteLine(r.Length);', '1', None),
-    ('shared-reborrow', 'decl x[Owner]:array[int]=array[42]; { decl w[Writer]:array[int]=x; { decl r[Reader]:array[int]=w; System.Console.WriteLine(r[0]); } w[0]=43; } System.Console.WriteLine(x[0]);', '42\n43', None),
-    ('shared-reborrow-write', 'decl x[Owner]:array[int]=array[42]; decl w[Writer]:array[int]=x; decl r[Reader]:array[int]=w; w[0]=1;', None, 'shared borrow'),
-    ('exclusive-reborrow', 'decl x[Owner]:int=1; { decl w[Writer]:int=x; { decl w2[Writer]:int=w; w2=42; } } System.Console.WriteLine(x);', '42', None),
-    ('exclusive-from-shared', 'decl x[Owner]:int=1; decl r[Reader]:int=x; decl w[Writer]:int=r;', None, 'exclusive'),
-    ('out-initializes', 'decl x[Owner]:int; _=int.TryParse("42",out x); System.Console.WriteLine(x);', '42', None),
-    ('local-function-policy', 'def Local():int { decl x[Owner]:int=42; x } System.Console.WriteLine(Local());', '42', None),
-    ('local-function-moved-read', 'def Local():int { decl x[Owner]:array[int]=array[42]; decl y[Owner]:array[int]=x; x[0] } System.Console.WriteLine(Local());', None, 'moved'),
-    ('early-return', 'def Local():int { decl x[Owner]:int=42; return x; 0 } System.Console.WriteLine(Local());', '42', None),
-    ('named-exit', 'decl x[Owner]:array[int]=array[42]; done: { done(); x[0]=1; } System.Console.WriteLine(x[0]);', '42', None),
-    ('jump-skips-reinit', 'decl x[Owner]:array[int]=array[42]; done: { if(System.Environment.TickCount==0) { decl y[Owner]:array[int]=x; done(); } else (); x=array[1]; } System.Console.WriteLine(x[0]);', None, 'moved'),
-    ('finally-borrow-unwind', 'decl x[Owner]:array[int]=array[42]; try { try { decl r[Reader]:array[int]=x; throw System.Exception(); } finally { x[0]=1; } } catch { | _ => (); } System.Console.WriteLine(x[0]);', '1', None),
-    ('loop-read', 'decl x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { System.Console.WriteLine(x[0]); i++; }', '42\n42', None),
-    ('loop-borrow', 'decl x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { decl r[Reader]:array[int]=x; System.Console.WriteLine(r[0]); i++; } x[0]=43; System.Console.WriteLine(x[0]);', '42\n42\n43', None),
-    ('loop-move', 'decl x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { decl y[Owner]:array[int]=x; System.Console.WriteLine(y[0]); i++; }', None, 'moved'),
-    ('loop-reinitialize', 'decl x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { decl y[Owner]:array[int]=x; x=array[43]; i++; } System.Console.WriteLine(x[0]);', '43', None),
-    ('finally-exit', 'decl x[Owner]:array[int]=array[42]; done: { try { done(); } finally { x[0]=43; } } System.Console.WriteLine(x[0]);', '43', None),
-    ('finally-exit-move', 'decl x[Owner]:array[int]=array[42]; done: { try { done(); } finally { decl y[Owner]:array[int]=x; _=y[0]; } } System.Console.WriteLine(x[0]);', None, 'moved'),
-    ('finally-exit-reinitialize', 'decl x[Owner]:array[int]=array[42]; done: { try { decl y[Owner]:array[int]=x; done(); } finally { x=array[43]; } } System.Console.WriteLine(x[0]);', '43', None),
+    ('owned-scalar', 'let x[Owner]:int=42; System.Console.WriteLine(x);', '42', None),
+    ('move', 'let x[Owner]:array[int]=array[42]; let y[Owner]:array[int]=x; System.Console.WriteLine(y[0]);', '42', None),
+    ('moved-read', 'let x[Owner]:array[int]=array[42]; let y[Owner]:array[int]=x; System.Console.WriteLine(x[0]);', None, 'moved'),
+    ('shared-read', 'let x[Owner]:array[int]=array[42]; { let y[Reader]:array[int]=x; System.Console.WriteLine(y[0]); }', '42', None),
+    ('shared-write', 'let x[Owner]:array[int]=array[42]; let y[Reader]:array[int]=x; y[0]=1;', None, 'read-only'),
+    ('owner-write-borrowed', 'let x[Owner]:array[int]=array[42]; let y[Reader]:array[int]=x; x[0]=1;', None, 'shared borrow'),
+    ('exclusive-write', 'let x[Owner]:int=1; { let y[Writer]:int=x; y=42; } System.Console.WriteLine(x);', '42', None),
+    ('exclusive-array', 'let x[Owner]:array[int]=array[1]; { let y[Writer]:array[int]=x; y[0]=42; } System.Console.WriteLine(x[0]);', '42', None),
+    ('exclusive-conflict', 'let x[Owner]:array[int]=array[42]; let y[Writer]:array[int]=x; System.Console.WriteLine(x[0]);', None, 'exclusive borrow'),
+    ('scope-release', 'let x[Owner]:array[int]=array[1]; { let y[Reader]:array[int]=x; System.Console.WriteLine(y[0]); } x[0]=42; System.Console.WriteLine(x[0]);', '1\n42', None),
+    ('uninitialized', 'let x[Owner]:int; System.Console.WriteLine(x);', None, 'not initialized'),
+    ('initialize-later', 'let x[Owner]:int; x=42; System.Console.WriteLine(x);', '42', None),
+    ('fixed-type', 'let x[Owner]:int=1; x="bad";', None, 'string'),
+    ('branch-move', 'let x[Owner]:array[int]=array[42]; if (System.Environment.TickCount==0) { let y[Owner]:array[int]=x; _=y[0]; } else (); System.Console.WriteLine(x[0]);', None, 'moved'),
+    ('borrow-escape', 'let x[Owner]:array[int]=array[42]; let y[Reader]:array[int]=x; mutable z=y; _=z;', None, 'escape'),
+    ('borrow-return', 'let x[Owner]:array[int]=array[42]; let y[Reader]:array[int]=x; return y;', None, 'escape'),
+    ('bad-rule', 'let x[int]:int=1;', None, 'ownership rule'),
+    ('shared-ref-write', 'let x[Owner]:int=1; let y[Reader]:int=x; Change(ref y);', None, 'read-only'),
+    ('closure-capture', 'let x[Owner]:array[int]=array[42]; def f():int { x[0] } def escaped:System.Func[int]=f; System.Console.WriteLine(escaped());', None, 'ownership-qualified destination'),
+    ('inline-local-borrow', 'let x[Owner]:array[int]=array[42]; def f():int { x[0] } System.Console.WriteLine(f());', '42', None),
+    ('all-paths-init', 'let x[Owner]:int; if(System.Environment.TickCount==0) x=1; else x=42; System.Console.WriteLine(x>0);', 'True', None),
+    ('some-paths-init', 'let x[Owner]:int; if(System.Environment.TickCount==0) x=1; else (); System.Console.WriteLine(x);', None, 'not initialized'),
+    ('exception-move', 'let x[Owner]:array[int]=array[42]; try { let y[Owner]:array[int]=x; throw System.Exception(); } catch { | _ => System.Console.WriteLine(x[0]); }', None, 'moved'),
+    ('exception-borrow', 'let x[Owner]:array[int]=array[42]; try { let r[Reader]:array[int]=x; throw System.Exception(); } catch { | _ => x[0]=1; } System.Console.WriteLine(x[0]);', '1', None),
+    ('shared-length', 'let x[Owner]:array[int]=array[42]; let r[Reader]:array[int]=x; System.Console.WriteLine(r.Length);', '1', None),
+    ('shared-reborrow', 'let x[Owner]:array[int]=array[42]; { let w[Writer]:array[int]=x; { let r[Reader]:array[int]=w; System.Console.WriteLine(r[0]); } w[0]=43; } System.Console.WriteLine(x[0]);', '42\n43', None),
+    ('shared-reborrow-write', 'let x[Owner]:array[int]=array[42]; let w[Writer]:array[int]=x; let r[Reader]:array[int]=w; w[0]=1;', None, 'shared borrow'),
+    ('exclusive-reborrow', 'let x[Owner]:int=1; { let w[Writer]:int=x; { let w2[Writer]:int=w; w2=42; } } System.Console.WriteLine(x);', '42', None),
+    ('exclusive-from-shared', 'let x[Owner]:int=1; let r[Reader]:int=x; let w[Writer]:int=r;', None, 'exclusive'),
+    ('out-initializes', 'let x[Owner]:int; _=int.TryParse("42",out x); System.Console.WriteLine(x);', '42', None),
+    ('local-function-policy', 'def Local():int { let x[Owner]:int=42; x } System.Console.WriteLine(Local());', '42', None),
+    ('local-function-moved-read', 'def Local():int { let x[Owner]:array[int]=array[42]; let y[Owner]:array[int]=x; x[0] } System.Console.WriteLine(Local());', None, 'moved'),
+    ('early-return', 'def Local():int { let x[Owner]:int=42; return x; 0 } System.Console.WriteLine(Local());', '42', None),
+    ('named-exit', 'let x[Owner]:array[int]=array[42]; done: { done(); x[0]=1; } System.Console.WriteLine(x[0]);', '42', None),
+    ('jump-skips-reinit', 'let x[Owner]:array[int]=array[42]; done: { if(System.Environment.TickCount==0) { let y[Owner]:array[int]=x; done(); } else (); x=array[1]; } System.Console.WriteLine(x[0]);', None, 'moved'),
+    ('finally-borrow-unwind', 'let x[Owner]:array[int]=array[42]; try { try { let r[Reader]:array[int]=x; throw System.Exception(); } finally { x[0]=1; } } catch { | _ => (); } System.Console.WriteLine(x[0]);', '1', None),
+    ('loop-read', 'let x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { System.Console.WriteLine(x[0]); i++; }', '42\n42', None),
+    ('loop-borrow', 'let x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { let r[Reader]:array[int]=x; System.Console.WriteLine(r[0]); i++; } x[0]=43; System.Console.WriteLine(x[0]);', '42\n42\n43', None),
+    ('loop-move', 'let x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { let y[Owner]:array[int]=x; System.Console.WriteLine(y[0]); i++; }', None, 'moved'),
+    ('loop-reinitialize', 'let x[Owner]:array[int]=array[42]; mutable i=0; while(i<2) { let y[Owner]:array[int]=x; x=array[43]; i++; } System.Console.WriteLine(x[0]);', '43', None),
+    ('finally-exit', 'let x[Owner]:array[int]=array[42]; done: { try { done(); } finally { x[0]=43; } } System.Console.WriteLine(x[0]);', '43', None),
+    ('finally-exit-move', 'let x[Owner]:array[int]=array[42]; done: { try { done(); } finally { let y[Owner]:array[int]=x; _=y[0]; } } System.Console.WriteLine(x[0]);', None, 'moved'),
+    ('finally-exit-reinitialize', 'let x[Owner]:array[int]=array[42]; done: { try { let y[Owner]:array[int]=x; done(); } finally { x=array[43]; } } System.Console.WriteLine(x[0]);', '43', None),
 ]
 for name, body, expected, error in cases:
     if a.case and name not in a.case:
@@ -111,8 +111,8 @@ result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:l
                         capture_output=True, text=True, timeout=120)
 assert result.returncode == 0, result.stdout + result.stderr
 library.rename(work / 'policies.source')
-main.write_text('using policies;\nRun():void { decl x[ImportedOwner]:array[int]=array[42]; '
-                'decl r[ImportedReader]:array[int]=x; System.Console.WriteLine(r[0]); }\nRun();\n')
+main.write_text('using policies;\nRun():void { let x[ImportedOwner]:array[int]=array[42]; '
+                'let r[ImportedReader]:array[int]=x; System.Console.WriteLine(r[0]); }\nRun();\n')
 result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'policies.dll'),
                          '-out:' + str(work / 'program.dll'), '-launcher-',
                          '-target-references:' + str(tc / 'references'), '-no-color'],
@@ -133,7 +133,7 @@ result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(callee), '-target:li
 assert result.returncode == 0, result.stdout + result.stderr
 callee.rename(work / 'unqualified_calls.source')
 boundary_source = ('using unqualified_calls;\n' + rules +
-                   'Run():void { decl x[Owner]:array[int]=array[42]; Sink(x); }\nRun();\n')
+                   'Run():void { let x[Owner]:array[int]=array[42]; Sink(x); }\nRun();\n')
 main.write_text(boundary_source)
 result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main),
                          '-r:' + str(work / 'unqualified_calls.dll'),
@@ -180,10 +180,10 @@ result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:l
 assert result.returncode == 0, result.stdout + result.stderr
 for name, body, expected, error in [
     ('backward-read', 'RepeatTwice({ System.Console.WriteLine(x[0]); });', '42\n42', None),
-    ('backward-move', 'RepeatTwice({ decl y[Owner]:array[int]=x; _=y[0]; });', None, 'moved'),
-    ('backward-reinitialize', 'RepeatTwice({ decl y[Owner]:array[int]=x; x=array[43]; System.Console.WriteLine(y[0]); });', '42\n43', None),
+    ('backward-move', 'RepeatTwice({ let y[Owner]:array[int]=x; _=y[0]; });', None, 'moved'),
+    ('backward-reinitialize', 'RepeatTwice({ let y[Owner]:array[int]=x; x=array[43]; System.Console.WriteLine(y[0]); });', '42\n43', None),
 ]:
-    main.write_text('using edges;\n' + rules + 'Run():void { decl x[Owner]:array[int]=array[42]; ' + body + ' }\nRun();\n')
+    main.write_text('using edges;\n' + rules + 'Run():void { let x[Owner]:array[int]=array[42]; ' + body + ' }\nRun();\n')
     result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'edges.dll'),
                              '-out:' + str(work / 'program.dll'), '-launcher-',
                              '-target-references:' + str(tc / 'references'), '-no-color'],

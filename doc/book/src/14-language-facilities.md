@@ -8,7 +8,7 @@ replaced by this source checkpoint.
 
 ## Intended behavior
 
-Ownership policies attach to bindings, using `decl value[Policy]:Type`.
+Ownership policies attach to bindings, using `let value[Policy]:Type`.
 Standalone policies describe owned, shared, exclusive or immutable access;
 policy composition is deferred. Owned bindings transfer rather than duplicate
 resources. Cleanup invokes hooks such as `IDisposable` on scope exit, including
@@ -27,16 +27,16 @@ using Nemerle.Imperative;
 rule OwnBag { owned; }
 rule ReadBag { shared; }
 sealed class Bag {
-  public decl Values[OwnBag]:array[int] = array[42];
+  public let Values[OwnBag]:array[int] = array[42];
 }
 
 [Nemerle.Internal.BorrowedResult(0)]
-BorrowValues(decl bag[ReadBag]:Bag):array[int] { bag.Values }
+BorrowValues(bag[ReadBag]:Bag):array[int] { bag.Values }
 
 Run():void {
-  decl bag[OwnBag]:Bag = Bag();
+  let bag[OwnBag]:Bag = Bag();
   {
-    decl view[ReadBag]:array[int] = BorrowValues(bag);
+    let view[ReadBag]:array[int] = BorrowValues(bag);
     System.Console.WriteLine(view[0]);
   }
   bag.Values[0] = 43;
@@ -63,19 +63,19 @@ rule OwnCount { owned; }
 rule ReadCount { shared; }
 rule WriteCount { exclusive; }
 sealed class Counter {
-  private decl Value[OwnCount]:int = 41;
+  private let Value[OwnCount]:int = 41;
   [Nemerle.Internal.BorrowedResult(0)]
-  public static Borrow(decl counter[WriteCount]:Counter):int { counter.Value }
+  public static Borrow(counter[WriteCount]:Counter):int { counter.Value }
   [Nemerle.Internal.BorrowedResult(0)]
-  public static Read(decl counter[ReadCount]:Counter):int { counter.Value }
+  public static Read(counter[ReadCount]:Counter):int { counter.Value }
 }
 Run():void {
-  decl counter[OwnCount]:Counter = Counter();
+  let counter[OwnCount]:Counter = Counter();
   {
-    decl value[WriteCount]:int = Counter.Borrow(counter);
+    let value[WriteCount]:int = Counter.Borrow(counter);
     _ = System.Threading.Interlocked.Increment(ref value);
   }
-  decl answer[ReadCount]:int = Counter.Read(counter);
+  let answer[ReadCount]:int = Counter.Read(counter);
   System.Console.WriteLine(answer);
 }
 Run();
@@ -96,13 +96,13 @@ using Nemerle.Imperative;
 rule OwnItems { owned; }
 rule ReadItems { shared; }
 sealed class Items {
-  private decl Data[OwnItems]:array[int] = array[40, 2];
+  private let Data[OwnItems]:array[int] = array[40, 2];
   public Values:array[int] { get { Data } }
 }
 Run():void {
-  decl items[OwnItems]:Items = Items();
+  let items[OwnItems]:Items = Items();
   {
-    decl view[ReadItems]:array[int] = items.Values;
+    let view[ReadItems]:array[int] = items.Values;
     System.Console.WriteLine(view[0] + view[1]);
   }
 }

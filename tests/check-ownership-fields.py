@@ -15,9 +15,9 @@ print('Ownership field artifacts:', work, flush=True)
 shutil.copy2(tc / 'Nemerle.dll', work / 'Nemerle.dll')
 shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'program.runtimeconfig.json')
 for name, text, error in [
-    ('unused-invalid-policy', 'class NotPolicy {} class Box {public decl Item[NotPolicy]:int;}',
+    ('unused-invalid-policy', 'class NotPolicy {} class Box {public let Item[NotPolicy]:int;}',
      'standalone ownership rule'),
-    ('unused-mutable-immutable-field', 'rule Frozen {immutable;} class Box {public decl Item[Frozen]:array[int];}',
+    ('unused-mutable-immutable-field', 'rule Frozen {immutable;} class Box {public let Item[Frozen]:array[int];}',
      'provably immutable storage'),
 ]:
     source = work / 'invalid.n'
@@ -49,9 +49,9 @@ def compile_source(name, text, refs=(), library=False):
 
 
 for name, source, message in [
-    ('invalid-unused-policy', 'class NotPolicy {} public class Box {public decl Item[NotPolicy]:int;}',
+    ('invalid-unused-policy', 'class NotPolicy {} public class Box {public let Item[NotPolicy]:int;}',
      'standalone ownership rule'),
-    ('immutable-mutable-storage', 'rule Frozen {immutable;} public class Box {public decl Item[Frozen]:array[int];}',
+    ('immutable-mutable-storage', 'rule Frozen {immutable;} public class Box {public let Item[Frozen]:array[int];}',
      'provably immutable storage'),
 ]:
     built = compile_source(name.replace('-', '_'), source, library=True)
@@ -64,15 +64,15 @@ built = compile_source('field_contracts',
     'public rule Owner {owned;} '
     'public class Resource:System.IDisposable {'
     'public static mutable Drops:int=0;public Value:int=42;public Dispose():void {Drops++;}} '
-    'public class Box {public decl Item[Owner]:Resource=Resource();} '
-    'public class Unused {public decl Item[Owner]:Resource;} '
-    'public Mask():int {mutable answer=0;{decl box[Owner]:Box=Box();answer=box.Item.Value;} '
+    'public class Box {public let Item[Owner]:Resource=Resource();} '
+    'public class Unused {public let Item[Owner]:Resource;} '
+    'public Mask():int {mutable answer=0;{let box[Owner]:Box=Box();answer=box.Item.Value;} '
     'answer+Resource.Drops-1}', library=True)
 assert built.returncode == 0, built.stdout + built.stderr
 (work / 'field_contracts.n').rename(work / 'field_contracts.source')
 library = work / 'field_contracts.dll'
-consumer = ('using field_contracts;Run():void {decl box[Owner]:Box=Box();'
-            'decl item[Owner]:Resource=box.Item;System.Console.WriteLine(item.Value);} '
+consumer = ('using field_contracts;Run():void {let box[Owner]:Box=Box();'
+            'let item[Owner]:Resource=box.Item;System.Console.WriteLine(item.Value);} '
             'Run();System.Console.WriteLine(Resource.Drops);')
 built = compile_source('program', consumer, [library])
 assert built.returncode == 0, built.stdout + built.stderr
