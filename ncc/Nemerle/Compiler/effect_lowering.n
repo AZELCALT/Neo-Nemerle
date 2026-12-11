@@ -213,6 +213,9 @@ internal sealed class EffectLowering
 
   ReferenceElement(type : TypeVar) : TypeVar
   {match(type.Fix()) { | FixedType.Ref(element) | FixedType.Out(element) => element | _ => type }}
+  EntryParameter(parameter : TParameter) : TypeVar
+  {if(parameter.Kind==ParmKind.Normal) parameter.Type
+   else FixedType.Class(Lookup(["Nemerle","effect_runtime","EffectReference"]),[ReferenceElement(parameter.Type)])}
 
   EntryName(method : IMethod) : string
   {
@@ -253,7 +256,7 @@ internal sealed class EffectLowering
       Message.Error(method.Location,"a stack-only (byref-like) parameter cannot cross a resumable effect boundary");
       return;
     }
-    when(method.IsConstructor || method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal))
+    when(method.IsConstructor)
     {
       Message.Error(method.Location,"this resumable signature needs an effect-aware construction or ref/out boundary");
       return;
@@ -262,7 +265,7 @@ internal sealed class EffectLowering
     def (substitution,parameters)=StaticTypeVar.CopyList(method.Header.TypeParameters);
     plan.Substitution=substitution;
     def arguments=method.Header.Parameters.Map(parameter=>
-      <[ parameter: $(parameter.Name : dyn) : $(substitution.Apply(parameter.Type.Fix()) : typed) ]>);
+      <[ parameter: $(parameter.Name : dyn) : $(substitution.Apply(EntryParameter(parameter).Fix()) : typed) ]>);
     def name=EntryName(method);
     when(owner.LookupMember(name).Exists(member=>member.DeclaringType==owner))
     {Message.Error(method.Location,"the generated effect entry collides with an existing member: "+name);return;}
@@ -301,7 +304,8 @@ internal sealed class EffectLowering
       manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),System.Reflection.Emit.CustomAttributeBuilder(constructor,values));
       def feature=Lookup(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]);
       def callableBoundary=plan.HasCallableCalls && method.ReturnType.Fix() is FixedType.Fun;
-      foreach(member in if(plan.Resumable || callableBoundary) [method,plan.Entry] else [plan.Entry])
+      def referenceBoundary=method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal);
+      foreach(member in if(plan.Resumable || callableBoundary || referenceBoundary) [method,plan.Entry] else [plan.Entry])
         manager.Hierarchy.ClrEmitter.SetAttribute(member.GetMethodBase(),
           manager.AttributeCompiler.MakeEmittedAttribute(feature.SystemType,"NemerleEffects"));
     });
@@ -356,7 +360,15 @@ internal sealed class EffectLowering
         { | Some(FixedType.Class(type,_)) => type.Equals(Lookup(["Nemerle","effect_runtime","EffectStep"])) | _ => false };
       mutable index=0;
       while(valid && index<sourceParameters.Length)
-      {valid=SameRuntimeType(sourceParameters[index].ParameterType,targetParameters[index].ParameterType);index++;}
+      {
+        def source=sourceParameters[index].ParameterType;
+        def destination=targetParameters[index].ParameterType;
+        valid=if(source.IsByRef)
+          destination.IsGenericType && destination.GetGenericTypeDefinition()==Lookup(["Nemerle","effect_runtime","EffectReference"]).SystemType
+            && SameRuntimeType(source.GetElementType(),destination.GetGenericArguments()[0])
+          else SameRuntimeType(source,destination);
+        index++;
+      }
       unless(valid)
       {Message.Error(method.Location,"the effect computation entry does not preserve its source signature");entry=null;}
       def effectsMarker=Lookup(["Nemerle","Internal","EffectComputationEffectsAttribute"]);
@@ -395,7 +407,8 @@ internal sealed class EffectLowering
     {
       entry=ForeignEntry(method);
       mutable effects;
-      when(entry!=null && foreignEffects.TryGetValue(method,out effects) && effects.Count==0) entry=null;
+      when(entry!=null && foreignEffects.TryGetValue(method,out effects) && effects.Count==0
+        && !method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal)) entry=null;
     }
     when(entry==null) return null;
     def result=Lookup(["Nemerle","effect_runtime","EffectStep"]).GetMemType();
@@ -412,6 +425,8 @@ internal sealed class EffectLowering
   Wrapper(plan : EffectMethodPlan) : TExpr
   {
     def method=plan.Method;
+    when(method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal))
+      return plan.Typer.TypeExpr(<[ throw System.NotSupportedException("An unresolved effectful ref/out call requires a Nemerle computation entry or an ordinary CLR mask.") ]>,method.ReturnType);
     def header=method.Header;
     def result=Lookup(["Nemerle","effect_runtime","EffectStep"]).GetMemType();
     def owner=method.DeclaringType.GetMemType() :> FixedType.Class;
@@ -544,7 +559,10 @@ internal sealed class EffectLowering
       {
         plan.Resumable=plan.Effects.Count>0;
         def nativeCoroutine=plan.Method.Header.yield_type!=null && !plan.Resumable && !plan.HasCallableCalls;
-        when(!nativeCoroutine && (plan.Resumable || (plan.HasHandlers || plan.HasCallableCalls) && !plan.Method.IsConstructor))
+        def nativeReferenceMask=plan.Method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal)
+          && !plan.Resumable && (!plan.HasCallableCalls
+            || Nemerle.Compiler.effect_analysis.EffectAnalysis.IsNativeDataMask(manager,plan.Method));
+        when(!nativeCoroutine && !nativeReferenceMask && (plan.Resumable || (plan.HasHandlers || plan.HasCallableCalls) && !plan.Method.IsConstructor))
           Declare(plan);
       }
       when(Message.SeenError) return;
@@ -581,7 +599,9 @@ internal sealed class EffectLowering
               parameter.decl.UseFrom(helper.Header);
             }
             Nemerle.Collections.NList.Iter2(plan.Method.Header.Parameters,helper.Header.Parameters,
-              (source,target)=>cps.BindLocal(source.Declaration,target.Declaration));
+              (source,target)=>
+                if(source.Kind==ParmKind.Normal) cps.BindLocal(source.Declaration,target.Declaration)
+                else cps.BindReference(source.Declaration,target.Declaration));
             helper.Header.body=FunBody.Typed(cps.Complete(plan.Body,helper.Header));
             when(Message.SeenError) continue;
             second.Run();
@@ -601,9 +621,13 @@ internal sealed class EffectLowering
           else when(plan.HasHandlers || plan.HasCallableCalls)
           {
             plan.Method.Header.body=FunBody.Typed(NativeMasks(plan.Body,plan.Method.Header,plan.Typer,plan.Second));
-            // Recompute closure ownership through the whole enclosing method.
-            // Replaying only the handler misses storage introduced in MoveNext
-            // that must be owned by its native state machine (including Dispose).
+          }
+          // Both computation-entry wrappers and native masks introduce new
+          // expressions after the original T2. In particular the ref/out CLR
+          // boundary's throw expression still contains delayed constructor
+          // typing. Complete T2 before coroutine or closure lowering walks it.
+          when(plan.Entry!=null || plan.HasHandlers || plan.HasCallableCalls)
+          {
             def replay=plan.Second.GeneratedReplay;
             plan.Second.GeneratedReplay=true;
             try {plan.Second.Run();}

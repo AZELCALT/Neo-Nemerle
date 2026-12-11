@@ -47,8 +47,17 @@ suites = {
     'source-effects-dll': ('check-source-effects-dll.py', []),
     'source-callables': ('check-source-callables.py', []),
     'native-effect-boundaries': ('check-native-effect-boundaries.py', []),
+    'resumable-references': ('check-resumable-references.py', []),
     'effect-coroutines': ('check-effect-coroutines.py', []),
     'debugger': ('check-debugger.py', []),
+    'resumable-references-serial': ('check-resumable-references.py', [
+        '--mode', 'source', '--source-option=-parallel-', '--case', 'shared-cell',
+        '--case', 'aliased-parameters', '--case', 'generic', '--case', 'local-function',
+        '--case', 'saved-multishot', '--case', 'virtual-dispatch', '--case', 'interface-dispatch']),
+    'resumable-references-parallel': ('check-resumable-references.py', [
+        '--mode', 'source', '--source-option=-parallel', '--case', 'shared-cell',
+        '--case', 'aliased-parameters', '--case', 'generic', '--case', 'local-function',
+        '--case', 'saved-multishot', '--case', 'virtual-dispatch', '--case', 'interface-dispatch']),
     'resumable-dispatch': ('check-resumable-dispatch.py', []),
     'resumable-dispatch-dll': ('check-resumable-dispatch.py', ['--dll']),
     'resumable-dispatch-external': ('check-resumable-dispatch.py', ['--dll', '--external-implementation']),

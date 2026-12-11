@@ -27,6 +27,7 @@ namespace Nemerle.Platform
         private void CompleteSavedMetadataCore(string path, object signingKey, byte[] signingKeyBlob)
         {
             bool needed = Reusing || TargetReferenceDirectory != null || signingKeyBlob != null || savedAttributes.Count != 0 || methodAliases.Count != 0 || guardedState.Count != 0 || ownershipStorage.Count != 0 || overrideDefinitions.Exists(item => PersistedOutput || item.Declaration is MethodBuilder);
+            needed = needed || effectAddressMethods.Count != 0;
             if (!needed) return;
             using (var resolver = new DefaultAssemblyResolver())
             {
@@ -114,6 +115,7 @@ namespace Nemerle.Platform
                 }
                 GuardState(assembly.MainModule);
                 PatchOwnershipStorage(assembly.MainModule);
+                PatchEffectReferences(assembly.MainModule);
                 BindTargetContracts(assembly.MainModule);
                 var temporary = path + ".metadata-fix.tmp";
                 try

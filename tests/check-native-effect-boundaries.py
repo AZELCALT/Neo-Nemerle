@@ -58,14 +58,16 @@ cases = [
      r'Make():void->int \ effect{} {()=>perform Ask.ask()}' +
      'Run():int {mutable next:void->int=Make();handle {next()} with {Ask.ask(resume)=>resume(42)}}'
      'System.Console.WriteLine(Run());', '42', None),
-    ('escaping-operation-rejected', operation +
+    ('resumable-ref-forwarder', operation +
      r'Read():int \ effect{Ask} {perform Ask.ask()}' +
-     'Set(value:ref int):void {value=Read();}', None,
-     'effect-aware construction or ref/out boundary'),
-    ('unknown-callback-rejected', operation +
+     'Set(value:ref int):void {value=Read();}'
+     'Run():int {mutable value=0;handle {Set(ref value)} with {Ask.ask(resume)=>resume(42)};value}'
+     'System.Console.WriteLine(Run());', '42', None),
+    ('resumable-ref-callback', operation +
      'Call(next:void->int):int {next()}'
-     'Set(value:ref int,next:void->int):void {value=Call(next);}', None,
-     'effect-aware construction or ref/out boundary'),
+     'Set(value:ref int,next:void->int):void {value=Call(next);}'
+     'Run():int {mutable value=0;handle {Set(ref value,()=>perform Ask.ask())}'
+     'with {Ask.ask(resume)=>resume(42)};value}System.Console.WriteLine(Run());', '42', None),
     ('invalid-mask-rejected', operation +
      r'Answer():int \ effect{} {System.Console.WriteLine(0);handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(42)}}' +
      'Set(value:ref int):void {value=Answer();}', None, 'does not match inferred'),
