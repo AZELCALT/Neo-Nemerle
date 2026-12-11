@@ -1,0 +1,167 @@
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.static_type_var;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_var;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+using SR = System.Reflection;
+
+internal module ThreadCapabilities
+{
+  MarkerName : string = "ThreadGenericConstraintAttribute";
+  invalid : System.Runtime.CompilerServices.ConditionalWeakTable[SR.MemberInfo,System.FormatException]
+    = System.Runtime.CompilerServices.ConditionalWeakTable();
+  qualified : System.Runtime.CompilerServices.ConditionalWeakTable[SR.MemberInfo,string]
+    = System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public BindBound(manager : ManagerClass, parameter : StaticTypeVar, bound : FixedType) : bool
+  {
+    match(bound)
+    {
+      | FixedType.Class(info,[]) =>
+        def isMarker(name : string) : bool
+        {
+          match(manager.CoreEnv.LookupType(["Nemerle","thread_contracts",name]))
+          {
+            | Some(marker) => info.Equals(marker)
+            | _ => false
+          }
+        }
+        if(isMarker("Send"))
+        {
+          when(parameter.RequiresSend) Message.Error("a Send constraint is already declared for " + parameter.Name);
+          parameter.RequiresSend=true;
+        }
+        else if(isMarker("Sync"))
+        {
+          when(parameter.RequiresSync) Message.Error("a Sync constraint is already declared for " + parameter.Name);
+          parameter.RequiresSync=true;
+        }
+        else return false;
+        manager.Incremental?.OnUserMacro();
+        true
+      | _ => false
+    }
+  }
+
+  Proves(type : TypeVar, shared : bool) : bool
+  {
+    when(Ownership.RefLike(type)) return false;
+    if(Ownership.ImmutableType(type)) true
+    else match(type.Hint)
+    {
+      | Some(FixedType.StaticTypeVarRef(parameter)) =>
+        if(shared) parameter.RequiresSync else parameter.RequiresSend
+      | Some(FixedType.Array(element,_)) when !shared => Proves(element,false)
+      | Some(FixedType.Tuple(elements)) => elements.ForAll(element=>Proves(element,shared))
+      | _ => false
+    }
+  }
+
+  public Check(type : TypeVar, send : bool, sync : bool, usage : string, report : bool) : bool
+  {
+    def missing = if(send && !Proves(type,false)) "Send"
+      else if(sync && !Proves(type,true)) "Sync"
+      else null;
+    when(missing==null) return true;
+    when(report) Message.Error($"the type `$type' cannot satisfy the $missing thread contract in $usage");
+    false
+  }
+
+  public Import(handle : SR.MemberInfo, parameters : list[StaticTypeVar]) : void
+  {
+    try
+    {
+      mutable schema : string=null;
+      foreach(attribute in handle.GetCustomAttributesData())
+        when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal."+MarkerName)
+          match(ManagerClass.Instance.CoreEnv.LookupType(["Nemerle","Internal",MarkerName]))
+          {
+            | Some(marker) when attribute.AttributeType==marker.SystemType =>
+              when(schema!=null || attribute.ConstructorArguments.Count!=1)
+                throw System.FormatException("invalid or duplicate thread generic constraints");
+              match(attribute.ConstructorArguments[0].Value)
+              {
+                | text is string => schema=text;
+                | _ => throw System.FormatException("invalid thread generic constraint payload");
+              }
+            | _ => ();
+          }
+      when(schema==null) return;
+      def parts=schema.Split('|');
+      unless(parts.Length==2 && parts[0]=="1" && parts[1].Length==parameters.Length)
+        throw System.FormatException("invalid thread generic constraint schema");
+      foreach(capability in parts[1])
+        unless(capability>='0' && capability<='3')
+          throw System.FormatException("invalid thread generic constraint capability");
+      mutable index=0;
+      foreach(parameter in parameters)
+      {
+        def capability=parts[1][index];
+        parameter.RequiresSend=capability=='1' || capability=='3';
+        parameter.RequiresSync=capability=='2' || capability=='3';
+        index++;
+      }
+      _=qualified.GetValue(handle,_=>schema);
+      ManagerClass.Instance.Incremental?.OnUserMacro();
+    }
+    catch { | e is System.FormatException => _=invalid.GetValue(handle,_=>e); }
+  }
+
+  public Validate(handle : SR.MemberInfo) : void
+  {
+    mutable error;
+    when(invalid.TryGetValue(handle,out error)) Message.Error(error.Message);
+    mutable schema;
+    when(qualified.TryGetValue(handle,out schema)) ManagerClass.Instance.Incremental?.OnUserMacro();
+    when(handle.DeclaringType!=null) Validate(handle.DeclaringType);
+  }
+
+  public Emit(manager : ManagerClass, handle : object, parameters : list[StaticTypeVar],
+              modifiers : AttributesAndModifiers, env : GlobalEnv, location : Location) : void
+  {
+    def hasBounds=parameters.Exists(p=>p.RequiresSend || p.RequiresSync);
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal",MarkerName]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        unless(modifiers.FindAttributesWithArgs(marker,env).IsEmpty)
+          Message.Error(location,"thread generic constraint metadata is generated by the compiler");
+        unless(hasBounds) return;
+        when(manager.Incremental!=null && !string.IsNullOrEmpty(location.File))
+          manager.Incremental.Record(location.File).UserMacro=true;
+        def codes=parameters.Map(parameter=>
+          if(parameter.RequiresSend) {if(parameter.RequiresSync) '3' else '1'}
+          else if(parameter.RequiresSync) '2' else '0');
+        def schema="1|"+System.String(codes.ToArray());
+        manager.Hierarchy.ClrEmitter.SetAttribute(handle,manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,schema));
+        match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
+        {
+          | Some(feature) => manager.Hierarchy.ClrEmitter.SetAttribute(handle,
+              manager.AttributeCompiler.MakeEmittedAttribute(feature.SystemType,"NemerleThreadGenerics"));
+          | _ => Message.Error(location,"this target cannot expose thread generic constraints; use an ordinary CLR wrapper");
+        }
+      | _ => when(hasBounds) Message.Error(location,"the runtime is missing thread generic constraint metadata; rebuild the runtime");
+    }
+  }
+
+  public CheckOverride(method : MethodBuilder) : void
+  {
+    foreach(parent in method.InheritedContractMethods)
+      when(parent.Header.TypeParameters.Length==method.Header.TypeParameters.Length)
+        NList.Iter2(parent.Header.TypeParameters,method.Header.TypeParameters,(required,provided)=>
+          unless(required.RequiresImmutable)
+          {
+            when(provided.RequiresSend && !required.RequiresSend)
+              Message.Error(method.Location,"an implementation cannot add a Send requirement to an inherited generic parameter");
+            when(provided.RequiresSync && !required.RequiresSync)
+              Message.Error(method.Location,"an implementation cannot add a Sync requirement to an inherited generic parameter");
+          });
+  }
+}

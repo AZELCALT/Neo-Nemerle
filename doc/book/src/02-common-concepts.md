@@ -133,6 +133,38 @@ that would transfer owned references require additional contracts and are
 currently rejected. Naming an ownership rule alone does not establish thread
 safety or an atomic operation.
 
+### Optional thread contracts
+
+A declaration without a thread contract carries no `Send` or `Sync`
+requirement. Normal CLR threading and automatic scope protection still apply.
+A blank contract makes no promise about whether a particular value can be moved
+or shared safely.
+
+Use a generic bound to require a proof at a checked API. `Send` describes the
+value type's eligibility for a transfer. The ordinary ownership rules still
+establish whether an actual value can move. `Sync` describes eligibility for
+sharing. You can require either or both independently.
+
+```nemerle
+using Nemerle.thread_contracts;
+
+AcceptTransfer[T](value : T) : T where T : Send { value }
+AcceptShared[T](value : T) : T where T : Sync { value }
+def transferred = AcceptTransfer(array[42]);
+System.Console.WriteLine(AcceptShared(transferred[0]));
+```
+
+```text
+42
+```
+
+The compiler can prove these bounds for immutable data. An owned array can
+meet the transfer bound when its elements meet it. Mutable arrays cannot meet
+the sharing bound just because their element types are immutable. Generic
+forwarders need their own proof, such as a matching bound. Compiled libraries
+carry these requirements in metadata. Publish an ordinary CLR wrapper that
+satisfies the bound for any concrete types it exposes to C#.
+
 ### Immutable policies
 
 An immutable variable policy uses `rule Frozen { immutable; }`. Its binding
