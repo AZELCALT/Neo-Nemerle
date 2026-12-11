@@ -430,14 +430,19 @@ separately from their contract DLLs. Those checks include multilevel overrides,
 generic methods and base classes, pure implementations, and rejection of missing
 members. Handler bodies containing awaits and yields have source/script checks
 for multishot resumes, completed and failed awaits, cleanup, mixed async streams,
-and early disposal. Resumable construction and ref/out signatures still have
-implementation or validation work. Ordinary CLR ref/out
-calls work inside handler-bearing methods as well as outside resumable lowering.
-Their source/script checks cover write-through, selection once, evaluation order,
-null/bounds failures before later operands, and storage roots. The earlier native
-`out` invalid-IL regression is fixed. This is separate from supporting a resumable
-function whose own signature has `ref/out` parameters: retaining that storage
-across suspension still needs a checked lease.
+and early disposal.
+
+A Nemerle handler can call a resumable function with `ref` or `out` parameters
+when the compiler can retain the selected storage. Supported locations include
+captured locals, fields, and array elements. The compiler saves the receiver
+and indices once. Resuming the operation accesses that same location, including
+when two arguments refer to it or a handler resumes more than once. Ordinary
+CLR `ref` and `out` calls also work inside handlers.
+
+A raw CLR by-reference parameter, a stack-only value, and a struct receiver's
+`this` cannot be captured for later resumption. For C# callers, provide an
+ordinary wrapper that resolves the effects before returning. Resumable
+construction remains unfinished. Ordinary constructors can call such wrappers.
 
 See [the facilities status](14-language-facilities.md) for the current validation
 record. These boundaries do not require annotations on every ordinary function:

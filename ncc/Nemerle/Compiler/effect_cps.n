@@ -30,11 +30,13 @@ internal sealed class EffectCps
   runtime : TypeInfo;
   step : FixedType;
   locals : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
+  referenceParameters : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
   labels : SCG.Dictionary[int,LocalValue]=SCG.Dictionary();
   labelScopes : SCG.Dictionary[int,LocalValue]=SCG.Dictionary();
   returns : SCG.Dictionary[int,EffectReturnTarget]=SCG.Dictionary();
   resumptions : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
   functions : SCG.Dictionary[LocalValue,TFunHeader]=SCG.Dictionary();
+  referenceFunctions : SCG.HashSet[TFunHeader]=SCG.HashSet();
   mutable currentException : TExpr;
   mutable coroutineCursor : LocalValue;
   resumable : (TExpr.Call * TFunHeader) -> TExpr;
@@ -51,6 +53,100 @@ internal sealed class EffectCps
     { | Some(type) => type | _ => Nemerle.Compiler.MessageMacros.FatalError("the runtime is missing source effect support"); null }}
 
   public BindLocal(source : LocalValue, target : LocalValue) : void {locals[source]=target;}
+  public BindReference(source : LocalValue, target : LocalValue) : void {referenceParameters[source]=target;}
+  ReferenceAddress(storage : LocalValue, element : TypeVar) : TExpr
+  {
+    def type=storage.Type.Fix() :> FixedType.Class;
+    def method=type.tycon.LookupMember("Address").Head :> IMethod;
+    TExpr.Call(element,TExpr.MethodRef(FixedType.ConstructFunctionType([],element),Ref(storage),method,[],false),[],false)
+  }
+
+  ReferenceArgument(value : TExpr, owner : TFunHeader, next : (TExpr * TFunHeader) -> TExpr) : TExpr
+  {
+    match(Nemerle.Compiler.ownership.Ownership.Strip(value))
+    {
+      | TExpr.LocalRef(local) =>
+        mutable existing;
+        when(referenceParameters.TryGetValue(local,out existing)) return next(Ref(existing),owner);
+      | _ => ();
+    }
+    Address(value,owner,(selected,frame)=>
+    {
+      mutable capturesStructThis=false;
+      _=selected.Walk(node=>
+      {
+        match(node)
+        {
+          | TExpr.This when node.Type.IsValueType => capturesStructThis=true;
+          | TExpr.LocalRef(local) when local.ValKind is LocalValue.Kind.ClosurisedThisPointer && local.Type.IsValueType => capturesStructThis=true;
+          | _ => ();
+        }
+        null
+      });
+      when(capturesStructThis)
+      {
+        Message.Error(value.Location,"cannot retain struct this across a resumable effect boundary");
+        return Call("Result",[]);
+      }
+      def header=TFunHeader(value.Location,Util.tmpname("effect_storage_address"),selected.Type,Location.Default,[],[],frame.tenv);
+      header.IsEffectStorageAddress=true;
+      header.cannot_inline=true;
+      _=selected.Walk(node=>
+      {
+        match(node) { | TExpr.LocalRef(local) => local.UseFrom(header); | _ => (); }
+        null
+      });
+      header.body=FunBody.Typed(selected);
+      def functionType=FixedType.ConstructFunctionType(header);
+      def declaration=LocalValue(frame,header.Name,functionType,LocalValue.Kind.Function(header,frame::frame.GetParents()),false);
+      header.decl=declaration;declaration.UseFrom(frame);
+      def function=TExpr.DefFunctionsIn(functionType,[header],TExpr.LocalFunRef(functionType,declaration,[]));
+      def typer=if(frame==ctx.CurrentFunction) ctx else ctx.Manager.ComponentsFactory.CreateTyper(ctx,frame);
+      // These wrappers are introduced after ordinary body typing. Finish their
+      // overload/delegate resolution before CPS walks them, not in a later T2.
+      def address=FinishReferenceTyping(typer,
+        typer.TypeExpr(<[ Nemerle.effect_runtime.EffectStorageAddress.[$(selected.Type : typed)]($(function : typed)) ]>));
+      def root=ReferenceRoot(selected);
+      def storage=FinishReferenceTyping(typer,
+        typer.TypeExpr(<[ Nemerle.effect_runtime.EffectReference.[$(selected.Type : typed)]($(address : typed),$(root : typed)) ]>));
+      // Selecting ref/out validates the location before subsequent arguments.
+      // This transient address never enters the retained closure.
+      def probe=Local(frame,selected.Type);
+      probe.IsManagedPtr=true;probe.NeverClosurise=true;
+      TExpr.DefValIn(step,probe,selected,Native(storage,frame,next))
+    })
+  }
+  FinishReferenceTyping(typer : Typer, expression : TExpr) : TExpr
+  {
+    mutable resolved;
+    unless(typer.TryResolveNestedDelayedTyping([expression],out resolved,false) && resolved)
+      return TExpr.Error();
+    expression.Walk(node=>
+      match(node)
+      {
+        | TExpr.Delayed(delayed) =>
+          match(delayed.DtKind)
+          {
+            | Typer.DelayedTyping.Kind.Resolved(inner) => FinishReferenceTyping(typer,inner)
+            | _ => TExpr.Error()
+          }
+        | _ => null
+      })
+  }
+  ReferenceRoot(value : TExpr) : TExpr
+  {
+    match(value)
+    {
+      | TExpr.LocalRef => TExpr.ClosureObjectOf(ctx.Manager.InternalType.Object,value)
+      | TExpr.FieldMember(receiver,_) =>
+        if(receiver.Type.IsValueType) ReferenceRoot(receiver)
+        else TExpr.TypeConversion(ctx.Manager.InternalType.Object,receiver,ctx.Manager.InternalType.Object,ConversionKind.UpCast())
+      | TExpr.ArrayIndexer(receiver,_) => TExpr.TypeConversion(ctx.Manager.InternalType.Object,receiver,ctx.Manager.InternalType.Object,ConversionKind.UpCast())
+      | TExpr.StaticRef(from,_,_) => TExpr.TypeOf(ctx.Manager.InternalType.Type,from)
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => ReferenceRoot(inner)
+      | _ => TExpr.Literal(ctx.Manager.InternalType.Object,Literal.Null())
+    }
+  }
   Ref(local : LocalValue) : TExpr {TExpr.LocalRef(local.Type,local)}
   Void() : TExpr {TExpr.Literal(ctx.Manager.InternalType.Void,Literal.Void())}
   ArrayValue(type : TypeVar, values : list[TExpr]) : TExpr
@@ -137,6 +233,8 @@ internal sealed class EffectCps
     match(value)
     {
       | TExpr.LocalRef(local) =>
+        mutable reference;
+        when(referenceParameters.TryGetValue(local,out reference)) return next(ReferenceAddress(reference,local.Type),owner);
         mutable replacement;
         next(if(locals.TryGetValue(local,out replacement)) Ref(replacement) else value,owner)
       | TExpr.StaticRef => next(value,owner)
@@ -159,21 +257,27 @@ internal sealed class EffectCps
         // Taking an array element's address checks null/bounds before the next
         // argument is evaluated. Reconstructing it only at invocation would
         // incorrectly run a later effect before that exception.
-        Native(address,frame,(_,last)=>next(address,last))
+        def arrayReceiver=TExpr.TypeConversion(ctx.Manager.InternalType.Object,saved.Head,
+          ctx.Manager.InternalType.Object,ConversionKind.UpCast());
+        Native(address,frame,(_,last)=>
+          TExpr.Sequence(step,RuntimeValue("CheckAddressArray",[arrayReceiver],ctx.Manager.InternalType.Void,[value.Type]),
+            next(address,last)))
       })
       | _ => Message.Error(value.Location,"this ref/out argument needs an effect-aware storage address"); Call("Result",[])
     }
   }
 
-  Arguments(parameters : list[Parm], owner : TFunHeader, next : (list[TExpr] * TFunHeader) -> TExpr) : TExpr
+  Arguments(parameters : list[Parm], owner : TFunHeader, next : (list[TExpr] * TFunHeader) -> TExpr,
+            referenceArguments : bool=false) : TExpr
   {
     match(parameters)
     {
       | [] => next([],owner)
       | parameter::rest =>
         def append(value : TExpr, frame : TFunHeader) : TExpr
-        {Arguments(rest,frame,(remaining,last)=>next(value::remaining,last))}
+        {Arguments(rest,frame,(remaining,last)=>next(value::remaining,last),referenceArguments)}
         if(parameter.kind==ParmKind.Normal) Lower(parameter.expr,owner,append)
+        else if(referenceArguments) ReferenceArgument(parameter.expr,owner,append)
         else Address(parameter.expr,owner,append)
     }
   }
@@ -417,6 +521,9 @@ internal sealed class EffectCps
     match(expression)
     {
       | TExpr.LocalRef(local) =>
+        mutable reference;
+        when(referenceParameters.TryGetValue(local,out reference))
+          return Native(ReferenceAddress(reference,local.Type),owner,next);
         mutable continuation;
         when(resumptions.TryGetValue(local,out continuation))
         {
@@ -442,7 +549,7 @@ internal sealed class EffectCps
         {declaration.UseFrom(owner);Native(TExpr.LocalFunRef(expression.Type,declaration,types),owner,next)}
         else {local.UseFrom(owner);Native(expression,owner,next)}
       | TExpr.CoroutineSuspend(_,value) => Suspend(value,owner,next)
-      | TExpr.This | TExpr.Base | TExpr.Literal | TExpr.TypeOf | TExpr.DefaultValue
+      | TExpr.This | TExpr.Base | TExpr.Literal | TExpr.TypeOf | TExpr.DefaultValue | TExpr.ImplicitValueTypeCtor
       | TExpr.StaticRef | TExpr.OpCode | TExpr.MethodOf | TExpr.CtorOf | TExpr.FieldOf => Native(expression,owner,next)
       | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => Lower(inner,owner,next)
       | TExpr.Sequence(first,TExpr.Label(id,body)) => Label(id,body,first,owner,next)
@@ -620,6 +727,8 @@ internal sealed class EffectCps
       }
     }
     def savedLocals=SCG.Dictionary.[LocalValue,LocalValue](locals);
+    def savedReferences=SCG.Dictionary.[LocalValue,LocalValue](referenceParameters);
+    def referenceBindings=SCG.Dictionary.[TFunHeader,list[LocalValue*LocalValue]]();
     mutable entries : list[TFunHeader]=[];
     def rewrite(expression : TExpr, reader : TFunHeader) : TExpr
     {
@@ -653,13 +762,30 @@ internal sealed class EffectCps
         mutable original : LocalValue=source.decl;
         when(needed.Contains(original))
         {
-          when(source.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal))
-            Message.Error(source.Location,"a resumable local function needs a ref/out storage lease");
-          source.EffectCallableType=original.Type;
+          def byReference=source.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal);
+          if(byReference)
+          {
+            _=referenceFunctions.Add(source);
+            mutable bindings : list[LocalValue*LocalValue]=[];
+            source.Parameters=source.Parameters.Map(parameter=>
+            {
+              when(parameter.Kind==ParmKind.Normal) return parameter;
+              def element=match(parameter.Type.Fix())
+                { | FixedType.Ref(type) | FixedType.Out(type) => type | _ => parameter.Declaration.Type };
+              def type=FixedType.Class(Lookup(["Nemerle","effect_runtime","EffectReference"]),[element]);
+              def replacement=TParameter(parameter.Name,0,type,AttributesAndModifiers(),ParmKind.Normal);
+              replacement.decl=LocalValue(source,parameter.Name,type,LocalValue.Kind.FunParm(ParmKind.Normal),false);
+              replacement.decl.UseFrom(source);
+              bindings ::= (parameter.Declaration,replacement.decl);
+              replacement
+            });
+            referenceBindings[source]=bindings;
+          }
+          else source.EffectCallableType=original.Type;
           source.ReturnType=step;
           functions[original]=source;
         }
-        def declaration=LocalValue(owner,source.Name,original.Type,
+        def declaration=LocalValue(owner,source.Name,if(referenceFunctions.Contains(source)) FixedType.ConstructFunctionType(source) else original.Type,
           LocalValue.Kind.Function(source,owner::owner.GetParents()),false);
         declaration.UseFrom(owner);source.decl=declaration;
         locals[original]=declaration;
@@ -669,10 +795,16 @@ internal sealed class EffectCps
       {
         foreach(capture in source.OwnershipCaptures)
           capture.SourceExpression=rewrite(capture.SourceExpression ?? Ref(capture.Source),owner);
-        if(source.EffectCallableType==null)
+        if(source.EffectCallableType==null && !referenceFunctions.Contains(source))
           source.body=FunBody.Typed(rewrite(source.TypedBody,source));
         else
+        {
+          mutable bindings;
+          when(referenceBindings.TryGetValue(source,out bindings))
+            foreach((original,replacement) in bindings) referenceParameters[original]=replacement;
           source.body=FunBody.Typed(Lower(source.TypedBody,source,(value,_)=>Result(value)));
+          when(bindings!=null) foreach((original,_) in bindings) _=referenceParameters.Remove(original);
+        }
       }
       TExpr.DefFunctionsIn(step,entries.Rev(),Lower(body,owner,next))
     }
@@ -680,6 +812,7 @@ internal sealed class EffectCps
     {
       functions.Clear();foreach(entry in previous) functions[entry.Key]=entry.Value;
       locals.Clear();foreach(binding in savedLocals) locals[binding.Key]=binding.Value;
+      referenceParameters.Clear();foreach(binding in savedReferences) referenceParameters[binding.Key]=binding.Value;
     }
   }
 
@@ -782,11 +915,19 @@ internal sealed class EffectCps
     match(target)
     {
       | TExpr.LocalRef(local) =>
+        mutable reference;
+        when(referenceParameters.TryGetValue(local,out reference))
+          return store(ReferenceAddress(reference,local.Type),owner);
         mutable replacement;
         store(if(locals.TryGetValue(local,out replacement)) Ref(replacement) else target,owner)
       | TExpr.StaticRef => store(target,owner)
-      | TExpr.FieldMember(receiver,field) => Lower(receiver,owner,(receiver,frame)=>
-          store(TExpr.FieldMember(target.Type,receiver,field),frame))
+      | TExpr.FieldMember(receiver,field) =>
+        def write(receiver : TExpr, frame : TFunHeader) : TExpr
+        {store(TExpr.FieldMember(target.Type,receiver,field),frame)}
+        // A struct receiver is storage, not a value snapshot. Preserve its
+        // location through nested fields and retained ref parameters.
+        if(receiver.Type.IsValueType) Address(receiver,owner,write)
+        else Lower(receiver,owner,write)
       | TExpr.ArrayIndexer(receiver,indices) => Many(receiver::indices,owner,(values,frame)=>
           store(TExpr.ArrayIndexer(target.Type,values.Head,values.Tail),frame))
       | _ => Message.Error(target.Location,"this assignment target needs an effect-aware storage address"); Call("Result",[])
@@ -815,6 +956,17 @@ internal sealed class EffectCps
         when(functions.TryGetValue(local,out header))
         {
           checkCaptures();
+          when(referenceFunctions.Contains(header))
+          {
+            mutable declaration;
+            unless(locals.TryGetValue(local,out declaration)) declaration=header.decl;
+            return Arguments(call.parms,owner,(arguments,frame)=>
+            {
+              def function=TExpr.LocalFunRef(FixedType.ConstructFunctionType(header),declaration,types);
+              def computation=TExpr.Call(step,function,arguments.Map(value=>Parm(value)),false);
+              if(tail) computation else Bind(computation,call.Type,frame,next)
+            },true);
+          }
           return Lower(call.func,owner,(function,frame)=>
             Many(call.parms.Map(argument=>argument.expr),frame,(arguments,last)=>
               DispatchCallable(function,arguments,call,last,next,tail)));
@@ -838,6 +990,7 @@ internal sealed class EffectCps
     }
     def invoke(function : TExpr, frame : TFunHeader) : TExpr
     {
+      def references=call.parms.Exists(argument=>argument.kind!=ParmKind.Normal) && resumable(call,frame)!=null;
       Arguments(call.parms,frame,(arguments,last)=>
       {
         when(call.SourceEffectOperation!=null)
@@ -854,12 +1007,11 @@ internal sealed class EffectCps
           return Bind(computation,call.Type,last,next);
         }
         def prepared=TExpr.Call(call.Type,function,Nemerle.Collections.NList.Map2(call.parms,arguments,(parameter,value)=>
-          Parm(parameter.kind,value,parameter.name,parameter.required_type)),false);
+          Parm(if(references) ParmKind.Normal else parameter.kind,value,parameter.name,
+            if(references) value.Type else parameter.required_type)),false);
         def computation=resumable(prepared,last);
         when(computation!=null)
         {
-          when(call.parms.Exists(argument=>argument.kind!=ParmKind.Normal))
-            Message.Error(call.Location,"a resumable call requires an explicit ref/out storage lease");
           checkCaptures();return if(tail) computation else Bind(computation,call.Type,last,next);
         }
         match(Nemerle.Compiler.ownership.Ownership.Strip(call.func))
@@ -877,7 +1029,7 @@ internal sealed class EffectCps
             return if(tail) dispatch else Bind(dispatch,call.Type,last,next);
         }
         Native(prepared,last,next)
-      })
+      },references)
     }
     match(call.func)
     {

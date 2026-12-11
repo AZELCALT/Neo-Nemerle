@@ -207,6 +207,7 @@ acceptance remain required.
 | Callable effects | Callable qualification, formulas, inference, generic/field/array storage, library and C# contracts, late diagnostics and incremental invalidation. |
 | Source handlers | Deep and multishot handling, saved/forwarded resumptions, nested handlers, abort, catch/finally, loops, pattern matching, callables and separate libraries. Virtual/interface/abstract dispatch, sealed and pure implementations, generic signatures and separately compiled implementations pass. |
 | Coroutine handlers | Handler continuations across awaits and yields, multishot awaits, completed/failed awaits, iterator cleanup, mixed async streams and early disposal; source/script execution. |
+| Resumable references | Source and scripts retain checked ref/out locations across handlers, including aliases, nested structs, arrays and saved resumptions. Checks include calls through a DLL with producer source removed and closed C# wrappers. |
 | Combined facilities | Snapshot handlers, multishot snapshot handlers and higher-kind access inside handlers. Generated helpers are lowered before CLR finalization. |
 | Higher-kind access | Constructor/partial applications, arrays, reads/writes, properties, calls, forwarding and polymorphism; recursive constructor demands, separate DLLs, late registration, C# wrappers and incremental body/profile changes. |
 | Macro zones | Context-sensitive providers, visibility and hygiene, incremental expansion and saved execution without compiler or macro tooling. |
@@ -219,11 +220,10 @@ acceptance remain required.
   selections, private shared/exclusive field results and checked simple getters work.
   Indexed-result paths, mixed return origins
   and loans stored in escaping holders still need checked lifetime contracts.
-- **Resumable CLR signatures:** native ref/out calls inside a handler preserve
-  their selected storage. This does not allow an algebraically resumable
-  function to retain its own ref/out parameter across suspension. That boundary
-  still requires a storage lease. General resumable construction is also
-  unfinished; keep effects resolved within ordinary CLR construction boundaries.
+- **Resumable CLR boundaries:** raw CLR by-reference parameters, stack-only
+  values and struct `this` cannot be captured for later resumption. General
+  resumable construction is unfinished. Resolve effects within ordinary CLR
+  construction and public interop boundaries.
 - **CLR coroutine boundaries:** handlers within compiler-owned async and iterator
   bodies preserve their explicit continuations across suspension. Capturing and
   replaying arbitrary CLR async or iterator frames remains outside this model;
