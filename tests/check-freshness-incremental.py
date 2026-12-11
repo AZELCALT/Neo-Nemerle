@@ -24,11 +24,11 @@ def source(publish=False):
 inner.write_text(source())
 outer = work / 'outer.n'
 outer.write_text('using rules;using inner;public class Outer {' +
-                 ('public decl Child[Owner]:Inner=Inner();public this() {}}\n' if a.field_initializer else
-                  'public decl Child[Owner]:Inner;public this() {Child=Inner();}}\n'))
+                 ('public let Child[Owner]:Inner=Inner();public this() {}}\n' if a.field_initializer else
+                  'public let Child[Owner]:Inner;public this() {Child=Inner();}}\n'))
 caller = work / 'caller.n'
 caller.write_text('using rules;using outer;class Caller {public static Run():void {'
-                  'decl root[Owner]:Outer=Outer();decl edit[Writer]:Outer=root;'
+                  'let root[Owner]:Outer=Outer();let edit[Writer]:Outer=root;'
                   'System.Console.WriteLine(42);}}Caller.Run();\n')
 command = ['dotnet', str(tc / 'ncc.exe'), str(rules), str(inner), str(outer), str(caller),
            '-target:library', '-launcher-', '-out:' + str(work / 'program.dll'),
@@ -75,7 +75,7 @@ for source_file in (rules, inner, outer, caller):
     source_file.rename(source_file.with_suffix('.source'))
 consumer = work / 'consumer.n'
 consumer.write_text('using rules;using outer;Run():void {'
-                    'decl root[Owner]:Outer=Outer();decl edit[Writer]:Outer=root;}Run();\n')
+                    'let root[Owner]:Outer=Outer();let edit[Writer]:Outer=root;}Run();\n')
 result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(consumer), '-target:library',
                          '-r:' + str(work / 'program.dll'), '-out:' + str(work / 'consumer.dll'),
                          '-target-references:' + str(tc / 'references'), '-no-color'],

@@ -78,7 +78,7 @@ without a type can even be given a value of another type later; that comes at th
 ## Ownership-qualified locals
 
 A `rule` gives a name to one ownership policy. Its body contains exactly one of
-`owned;`, `shared;`, `exclusive;`, or `immutable;`. A `decl` uses that rule on a local binding
+`owned;`, `shared;`, `exclusive;`, or `immutable;`. A `let` uses that rule on a local binding
 and always states a fixed type:
 
 ```nemerle
@@ -87,13 +87,13 @@ rule Reader { shared; }
 rule Writer { exclusive; }
 
 Run() : void {
-  decl values[Owner] : array[int] = array[41];
+  let values[Owner] : array[int] = array[41];
   {
-    decl view[Reader] : array[int] = values;
+    let view[Reader] : array[int] = values;
     System.Console.WriteLine(view[0]);
   }
   {
-    decl edit[Writer] : array[int] = values;
+    let edit[Writer] : array[int] = values;
     edit[0] = 42;
   }
   System.Console.WriteLine(values[0]);
@@ -153,10 +153,10 @@ sealed class Data
   public Value : int;
   public this(value : int) { Value = value; }
 }
-Read(decl value[Frozen] : Data) : int { value.Value }
+Read(value[Frozen] : Data) : int { value.Value }
 Run() : void
 {
-  decl value[Frozen] : Data = Data(42);
+  let value[Frozen] : Data = Data(42);
   def ordinary : Data = value;
   System.Console.WriteLine(Read(ordinary));
 }
@@ -182,7 +182,7 @@ rule Frozen { immutable; }
 pseudo T;
 Identity(value : T) : T where T : Frozen
 {
-  decl stable[Frozen] : T = value;
+  let stable[Frozen] : T = value;
   stable
 }
 System.Console.WriteLine(Identity(42));
@@ -563,7 +563,7 @@ when deployed.
 
 ### Shared parameters
 
-A named function can borrow an argument for one call with `decl name[Reader]:T`.
+A named function can borrow an argument for one call with `name[Reader]:T`.
 The body can read through that parameter and take another shared view. It cannot
 write through it, store it in an unqualified binding, return it, or capture it in
 an escaping function. The caller can use its original binding again after the
@@ -573,11 +573,11 @@ call, including when an exception unwinds the call.
 rule Owner { owned; }
 rule Reader { shared; }
 
-First(decl values[Reader]:array[int]):int { values[0] }
+First(values[Reader]:array[int]):int { values[0] }
 
 Run():void
 {
-  decl numbers[Owner]:array[int] = array[42];
+  let numbers[Owner]:array[int] = array[42];
   System.Console.WriteLine(First(numbers));
   numbers[0] = 43;
   System.Console.WriteLine(numbers[0]);
@@ -615,15 +615,15 @@ async or iterators.
 rule Owner { owned; }
 rule Writer { exclusive; }
 
-SetFirst(decl values[Writer]:array[int]):void { values[0] = 42; }
-static PrintAndTake(decl values[Owner]:array[int]):void
+SetFirst(values[Writer]:array[int]):void { values[0] = 42; }
+static PrintAndTake(values[Owner]:array[int]):void
 {
   System.Console.WriteLine(values[0]);
 }
 
 Run():void
 {
-  decl numbers[Owner]:array[int] = array[0];
+  let numbers[Owner]:array[int] = array[0];
   SetFirst(numbers);
   PrintAndTake(numbers);
 }
@@ -654,13 +654,13 @@ class Resource : System.IDisposable
 [Nemerle.Internal.OwnedResult]
 static Open():Resource
 {
-  decl resource[Owner]:Resource = Resource();
+  let resource[Owner]:Resource = Resource();
   resource
 }
 
 Run():void
 {
-  decl resource[Owner]:Resource = Open();
+  let resource[Owner]:Resource = Open();
   System.Console.WriteLine("using resource");
 }
 Run();
@@ -695,19 +695,19 @@ class Ticket : System.IDisposable
 interface IFactory
 {
   [Nemerle.Internal.OwnedResult] Make():Ticket;
-  Take(decl ticket[Owner]:Ticket):void;
+  Take(ticket[Owner]:Ticket):void;
 }
 
 class Factory : IFactory
 {
   [Nemerle.Internal.OwnedResult] public Make():Ticket { Ticket() }
-  public Take(decl ticket[Owner]:Ticket):void { () }
+  public Take(ticket[Owner]:Ticket):void { () }
 }
 
 Run():void
 {
   def factory:IFactory = Factory();
-  decl ticket[Owner]:Ticket = factory.Make();
+  let ticket[Owner]:Ticket = factory.Make();
   factory.Take(ticket);
 }
 Run();
@@ -739,7 +739,7 @@ class Factory
 Run():void
 {
   mutable number:int = 41;
-  decl values[Owner]:array[int] = Factory().Next(ref number);
+  let values[Owner]:array[int] = Factory().Next(ref number);
   System.Console.WriteLine(number);
   System.Console.WriteLine(values[0]);
 }
@@ -761,13 +761,13 @@ rule Owner { owned; }
 rule Reader { shared; }
 
 [Nemerle.Internal.BorrowedResult(0)]
-static View(decl values[Reader]:array[int]):array[int] { values }
+static View(values[Reader]:array[int]):array[int] { values }
 
 Run():void
 {
-  decl numbers[Owner]:array[int] = array[42];
+  let numbers[Owner]:array[int] = array[42];
   {
-    decl view[Reader]:array[int] = View(numbers);
+    let view[Reader]:array[int] = View(numbers);
     System.Console.WriteLine(view[0]);
   }
   numbers[0] = 43;
@@ -781,7 +781,7 @@ Run();
 43
 ```
 
-The caller binds the result to a borrowed `decl`. The source stays borrowed
+The caller binds the result to a borrowed `let`. The source stays borrowed
 for that binding's scope. An exclusive result can initialize a shared view;
 a shared result cannot initialize an exclusive view. Source tracking also
 survives a compiled library boundary.

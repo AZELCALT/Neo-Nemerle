@@ -71,7 +71,7 @@ cases = [
     ('temporary-struct', 'def view=ref Point().X;', None, 'stable field or array-slot storage'),
     ('generic-field', 'def cell=GenericCell(41);def Change[T](owner:GenericCell[T],value:T):void '
      '{def view:T=ref owner.Value;view=value;}Change(cell,42);System.Console.WriteLine(cell.Value);', '42', None),
-    ('owned-projection-boundary', 'decl cell[Owner]:Cell=Cell();def view=ref cell.Value;System.Console.WriteLine(view);',
+    ('owned-projection-boundary', 'let cell[Owner]:Cell=Cell();def view=ref cell.Value;System.Console.WriteLine(view);',
      None, 'ownership-qualified destination'),
     ('ref-struct-closure-boundary', 'def Read(value:ref Point):void->int {def view=ref value.X;fun():int {view}} '
      'mutable point:Point=Point();_=Read(ref point);', None, 'cannot store ref/out parameters in closures'),

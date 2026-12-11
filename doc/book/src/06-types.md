@@ -42,7 +42,7 @@ ada: 150
 
 ## Ownership-policy fields
 
-`decl Name[Policy]:Type` attaches an ownership rule to a field's storage slot.
+`let Name[Policy]:Type` attaches an ownership rule to a field's storage slot.
 Its CLR type stays `Type`. An owned holder can transfer an owned field or borrow
 it for a smaller scope:
 
@@ -53,16 +53,16 @@ rule Frozen { immutable; }
 
 class Bundle
 {
-  public decl Values[Owner]:array[int] = array[42];
-  public decl Version[Frozen]:int;
+  public let Values[Owner]:array[int] = array[42];
+  public let Version[Frozen]:int;
   public this() { Version=1; }
 }
 
 Run():void
 {
-  decl bundle[Owner]:Bundle = Bundle();
+  let bundle[Owner]:Bundle = Bundle();
   {
-    decl view[Reader]:array[int] = bundle.Values;
+    let view[Reader]:array[int] = bundle.Values;
     System.Console.WriteLine(view[0]);
   }
   bundle.Values=array[43];
@@ -94,14 +94,14 @@ rule Writer { exclusive; }
 
 class Bundle
 {
-  public decl Values[Owner]:array[int] = array[42];
+  public let Values[Owner]:array[int] = array[42];
 }
 
 Run():void
 {
-  decl bundle[Owner]:Bundle = Bundle();
+  let bundle[Owner]:Bundle = Bundle();
   {
-    decl edit[Writer]:array[int] = bundle.Values;
+    let edit[Writer]:array[int] = bundle.Values;
     edit=array[44];
   }
   System.Console.WriteLine(bundle.Values[0]);

@@ -22,100 +22,100 @@ resource = ('class Resource:System.IDisposable {public static mutable Drops:int=
 show = 'System.Console.WriteLine(Resource.Drops);'
 cases = [
     ('virtual-consume', resource +
-     'class Base {public virtual Take(decl x[Owner]:Resource):void {throw System.Exception("base");}} '
-     'class Child:Base {public override Take(decl x[Owner]:Resource):void {System.Console.WriteLine(42);}}',
-     'def target:Base=Child(); decl x[Owner]:Resource=Resource(); target.Take(x);' + show, '42\n1', None),
+     'class Base {public virtual Take(x[Owner]:Resource):void {throw System.Exception("base");}} '
+     'class Child:Base {public override Take(x[Owner]:Resource):void {System.Console.WriteLine(42);}}',
+     'def target:Base=Child(); let x[Owner]:Resource=Resource(); target.Take(x);' + show, '42\n1', None),
     ('interface-consume', resource +
-     'interface I {Take(decl x[Owner]:Resource):void;} '
-     'class Child:I {public Take(decl x[Owner]:Resource):void {()}}',
-     'def target:I=Child(); decl x[Owner]:Resource=Resource(); target.Take(x);' + show, '1', None),
+     'interface I {Take(x[Owner]:Resource):void;} '
+     'class Child:I {public Take(x[Owner]:Resource):void {()}}',
+     'def target:I=Child(); let x[Owner]:Resource=Resource(); target.Take(x);' + show, '1', None),
     ('generic-virtual-consume', resource +
-     'class Base {public virtual Take[T](decl x[Owner]:Resource,item:T):void {()}} '
-     'class Child:Base {public override Take[T](decl x[Owner]:Resource,item:T):void {System.Console.WriteLine(item);}}',
-     'def target:Base=Child(); decl x[Owner]:Resource=Resource(); target.Take(x,42);' + show, '42\n1', None),
+     'class Base {public virtual Take[T](x[Owner]:Resource,item:T):void {()}} '
+     'class Child:Base {public override Take[T](x[Owner]:Resource,item:T):void {System.Console.WriteLine(item);}}',
+     'def target:Base=Child(); let x[Owner]:Resource=Resource(); target.Take(x,42);' + show, '42\n1', None),
     ('generic-interface-consume', resource +
-     'interface I {Take[T](decl x[Owner]:Resource,item:T):void;} '
-     'class Child:I {public Take[T](decl x[Owner]:Resource,item:T):void {System.Console.WriteLine(item);}}',
-     'def target:I=Child(); decl x[Owner]:Resource=Resource(); target.Take(x,42);' + show, '42\n1', None),
+     'interface I {Take[T](x[Owner]:Resource,item:T):void;} '
+     'class Child:I {public Take[T](x[Owner]:Resource,item:T):void {System.Console.WriteLine(item);}}',
+     'def target:I=Child(); let x[Owner]:Resource=Resource(); target.Take(x,42);' + show, '42\n1', None),
     ('base-consume', resource +
-     'class Base {public virtual Take(decl x[Owner]:Resource):void {System.Console.WriteLine(42);}} '
-     'class Child:Base {public override Take(decl x[Owner]:Resource):void {base.Take(x);}}',
-     'decl x[Owner]:Resource=Resource(); Child().Take(x);' + show, '42\n1', None),
+     'class Base {public virtual Take(x[Owner]:Resource):void {System.Console.WriteLine(42);}} '
+     'class Child:Base {public override Take(x[Owner]:Resource):void {base.Take(x);}}',
+     'let x[Owner]:Resource=Resource(); Child().Take(x);' + show, '42\n1', None),
     ('null-virtual-keeps-owner', resource +
-     'class Base {public virtual Take(decl x[Owner]:Resource,n:int):void {()}}',
-     '{def target:Base=null; decl x[Owner]:Resource=Resource(); '
+     'class Base {public virtual Take(x[Owner]:Resource,n:int):void {()}}',
+     '{def target:Base=null; let x[Owner]:Resource=Resource(); '
      'try {target.Take(x,{System.Console.WriteLine(42);0});} catch {| _ => ' + show + '}}' + show,
      '42\n0\n1', None),
     ('virtual-operand-order', resource +
-     'class Base {public virtual Take(decl x[Owner]:Resource,n:int):void {()}} '
-     'class Child:Base {public override Take(decl x[Owner]:Resource,n:int):void {System.Console.WriteLine(n);}} '
+     'class Base {public virtual Take(x[Owner]:Resource,n:int):void {()}} '
+     'class Child:Base {public override Take(x[Owner]:Resource,n:int):void {System.Console.WriteLine(n);}} '
      'Receiver():Base {System.Console.WriteLine(1); Child()} '
      'Argument():int {System.Console.WriteLine(2);42}',
-     'decl x[Owner]:Resource=Resource(); Receiver().Take(x,Argument());' + show, '1\n2\n42\n1', None),
+     'let x[Owner]:Resource=Resource(); Receiver().Take(x,Argument());' + show, '1\n2\n42\n1', None),
     ('virtual-consume-throws', resource +
-     'class Base {public virtual Take(decl x[Owner]:Resource):void {()}} '
-     'class Child:Base {public override Take(decl x[Owner]:Resource):void {throw System.Exception();}}',
-     '{def target:Base=Child(); decl x[Owner]:Resource=Resource(); try {target.Take(x);} catch {| _ => ();}}' + show,
+     'class Base {public virtual Take(x[Owner]:Resource):void {()}} '
+     'class Child:Base {public override Take(x[Owner]:Resource):void {throw System.Exception();}}',
+     '{def target:Base=Child(); let x[Owner]:Resource=Resource(); try {target.Take(x);} catch {| _ => ();}}' + show,
      '1', None),
     ('virtual-owned-result', resource +
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(n:int):Resource {Resource()}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make(n:int):Resource {System.Console.WriteLine(n);Resource()}} '
      'Receiver():Base {System.Console.WriteLine(1);Child()} Argument():int {System.Console.WriteLine(2);42}',
-     '{decl x[Owner]:Resource=Receiver().Make(Argument());}' + show, '1\n2\n42\n1', None),
+     '{let x[Owner]:Resource=Receiver().Make(Argument());}' + show, '1\n2\n42\n1', None),
     ('interface-owned-result', resource +
      'interface I {[Nemerle.Internal.OwnedResult] Make():Resource;} '
      'class Child:I {[Nemerle.Internal.OwnedResult] public Make():Resource {Resource()}}',
-     'def target:I=Child(); {decl x[Owner]:Resource=target.Make();}' + show, '1', None),
+     'def target:I=Child(); {let x[Owner]:Resource=target.Make();}' + show, '1', None),
     ('explicit-interface-forward', resource +
-     'interface I {[Nemerle.Internal.OwnedResult] Forward(decl x[Owner]:Resource):Resource;} '
-     'class Child:I {[Nemerle.Internal.OwnedResult] public Forward(decl x[Owner]:Resource):Resource implements I.Forward {x}}',
-     'def target:I=Child(); {decl x[Owner]:Resource=Resource(); decl y[Owner]:Resource=target.Forward(x);}' + show, '1', None),
+     'interface I {[Nemerle.Internal.OwnedResult] Forward(x[Owner]:Resource):Resource;} '
+     'class Child:I {[Nemerle.Internal.OwnedResult] public Forward(x[Owner]:Resource):Resource implements I.Forward {x}}',
+     'def target:I=Child(); {let x[Owner]:Resource=Resource(); let y[Owner]:Resource=target.Forward(x);}' + show, '1', None),
     ('virtual-owned-forward', resource +
-     'class Base {[Nemerle.Internal.OwnedResult] public virtual Forward(decl x[Owner]:Resource):Resource {x}} '
-     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Forward(decl x[Owner]:Resource):Resource {x}}',
-     'def target:Base=Child(); {decl x[Owner]:Resource=Resource(); decl y[Owner]:Resource=target.Forward(x);' + show + '}' + show,
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Forward(x[Owner]:Resource):Resource {x}} '
+     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Forward(x[Owner]:Resource):Resource {x}}',
+     'def target:Base=Child(); {let x[Owner]:Resource=Resource(); let y[Owner]:Resource=target.Forward(x);' + show + '}' + show,
      '0\n1', None),
     ('generic-virtual-owned-result',
-     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](decl item[Owner]:T):array[T] {array[item]}} '
-     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](decl item[Owner]:T):array[T] {array[item]}}',
-     'def target:Base=Child(); decl x[Owner]:array[int]=target.Make(42); System.Console.WriteLine(x[0]);', '42', None),
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](item[Owner]:T):array[T] {array[item]}} '
+     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](item[Owner]:T):array[T] {array[item]}}',
+     'def target:Base=Child(); let x[Owner]:array[int]=target.Make(42); System.Console.WriteLine(x[0]);', '42', None),
     ('generic-class-owned-result',
-     'class Base[T] {[Nemerle.Internal.OwnedResult] public virtual Make(decl item[Owner]:T):array[T] {array[item]}} '
-     'class Child[T]:Base[T] {[Nemerle.Internal.OwnedResult] public override Make(decl item[Owner]:T):array[T] {array[item]}}',
-     'def target:Base[int]=Child.[int](); decl x[Owner]:array[int]=target.Make(42); System.Console.WriteLine(x[0]);', '42', None),
+     'class Base[T] {[Nemerle.Internal.OwnedResult] public virtual Make(item[Owner]:T):array[T] {array[item]}} '
+     'class Child[T]:Base[T] {[Nemerle.Internal.OwnedResult] public override Make(item[Owner]:T):array[T] {array[item]}}',
+     'def target:Base[int]=Child.[int](); let x[Owner]:array[int]=target.Make(42); System.Console.WriteLine(x[0]);', '42', None),
     ('generic-virtual-owned-resource-result', resource +
-     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](decl item[Owner]:T):array[T] {array[item]}} '
-     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](decl item[Owner]:T):array[T] {array[item]}}',
-     'def target:Base=Child();{decl item[Owner]:Resource=Resource();'
-     'decl result[Owner]:array[Resource]=target.Make(item);System.Console.WriteLine(result.Length);}' + show,
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](item[Owner]:T):array[T] {array[item]}} '
+     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make[T](item[Owner]:T):array[T] {array[item]}}',
+     'def target:Base=Child();{let item[Owner]:Resource=Resource();'
+     'let result[Owner]:array[Resource]=target.Make(item);System.Console.WriteLine(result.Length);}' + show,
      '1\n1', None),
     ('generic-owned-result-rejects-unqualified-alias',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make[T](item:T):array[T] {array[item]}}',
      '', None, 'an owned aggregate element requires'),
     ('base-owned-forward', resource +
-     'class Base {[Nemerle.Internal.OwnedResult] public virtual Forward(decl x[Owner]:Resource):Resource {x}} '
-     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Forward(decl x[Owner]:Resource):Resource {base.Forward(x)}}',
-     '{decl x[Owner]:Resource=Resource(); decl y[Owner]:Resource=Child().Forward(x);}' + show, '1', None),
+     'class Base {[Nemerle.Internal.OwnedResult] public virtual Forward(x[Owner]:Resource):Resource {x}} '
+     'class Child:Base {[Nemerle.Internal.OwnedResult] public override Forward(x[Owner]:Resource):Resource {base.Forward(x)}}',
+     '{let x[Owner]:Resource=Resource(); let y[Owner]:Resource=Child().Forward(x);}' + show, '1', None),
     ('virtual-result-cleanup-fails', resource +
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make():Resource {Resource()}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make():Resource '
-     '{decl local[Owner]:Resource=Resource();Resource.Fail=true;Resource()}}',
-     'def target:Base=Child(); try {decl x[Owner]:Resource=target.Make();} catch {| _ => ();}' + show, '2', None),
+     '{let local[Owner]:Resource=Resource();Resource.Fail=true;Resource()}}',
+     'def target:Base=Child(); try {let x[Owner]:Resource=target.Make();} catch {| _ => ();}' + show, '2', None),
     ('virtual-borrowed-result',
-     'class Base {[Nemerle.Internal.BorrowedResult(0)] public virtual View(decl x[Reader]:array[int]):array[int] {x}} '
-     'class Child:Base {[Nemerle.Internal.BorrowedResult(0)] public override View(decl x[Reader]:array[int]):array[int] {x}}',
-     'def target:Base=Child(); decl x[Owner]:array[int]=array[42]; decl view[Reader]:array[int]=target.View(x); System.Console.WriteLine(view[0]);',
+     'class Base {[Nemerle.Internal.BorrowedResult(0)] public virtual View(x[Reader]:array[int]):array[int] {x}} '
+     'class Child:Base {[Nemerle.Internal.BorrowedResult(0)] public override View(x[Reader]:array[int]):array[int] {x}}',
+     'def target:Base=Child(); let x[Owner]:array[int]=array[42]; let view[Reader]:array[int]=target.View(x); System.Console.WriteLine(view[0]);',
      '42', None),
     ('pure-virtual-consume',
-     r'class Base {public virtual Take(decl x[Owner]:int):int \ effect{} {x}} '
-     r'class Child:Base {public override Take(decl x[Owner]:int):int \ effect{} {x}} '
+     r'class Base {public virtual Take(x[Owner]:int):int \ effect{} {x}} '
+     r'class Child:Base {public override Take(x[Owner]:int):int \ effect{} {x}} '
      r'Answer(target:Base):int \ effect{} {target.Take(42)}',
      'System.Console.WriteLine(Answer(Child()));', '42', None),
     ('pure-virtual-owned-result',
      r'class Base {[Nemerle.Internal.OwnedResult] public virtual Make():array[int] \ effect{} {array[42]}} '
      r'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make():array[int] \ effect{} {array[42]}} '
      r'[Nemerle.Internal.OwnedResult] Answer(target:Base):array[int] \ effect{} {target.Make()}',
-     'decl x[Owner]:array[int]=Answer(Child()); System.Console.WriteLine(x[0]);', '42', None),
+     'let x[Owner]:array[int]=Answer(Child()); System.Console.WriteLine(x[0]);', '42', None),
     ('erased-owned-result',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make():array[int] {array[42]}} '
      'class Child:Base {public override Make():array[int] {array[42]}}', '', None, 'preserve the owned result contract'),
@@ -123,14 +123,14 @@ cases = [
      'class Base {public virtual Make():array[int] {array[42]}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make():array[int] {array[42]}}', '', None, 'preserve the owned result contract'),
     ('changed-borrowed-source',
-     'interface I {[Nemerle.Internal.BorrowedResult(0)] View(decl x[Reader]:array[int],decl y[Reader]:array[int]):array[int];} '
-     'class Child:I {[Nemerle.Internal.BorrowedResult(1)] public View(decl x[Reader]:array[int],decl y[Reader]:array[int]):array[int] {y}}',
+     'interface I {[Nemerle.Internal.BorrowedResult(0)] View(x[Reader]:array[int],y[Reader]:array[int]):array[int];} '
+     'class Child:I {[Nemerle.Internal.BorrowedResult(1)] public View(x[Reader]:array[int],y[Reader]:array[int]):array[int] {y}}',
      '', None, 'preserve the borrowed result contract'),
     ('erased-consume', resource +
-     'interface I {Take(decl x[Owner]:Resource):void;} class Child:I {public Take(x:Resource):void {()}}',
+     'interface I {Take(x[Owner]:Resource):void;} class Child:I {public Take(x:Resource):void {()}}',
      '', None, 'preserve the ownership parameter contract'),
     ('erased-virtual-consume', resource +
-     'class Base {public virtual Take(decl x[Owner]:Resource):void {()}} '
+     'class Base {public virtual Take(x[Owner]:Resource):void {()}} '
      'class Child:Base {public override Take(x:Resource):void {()}}',
      '', None, 'preserve the ownership parameter contract'),
     ('virtual-effect-contract',
@@ -140,43 +140,43 @@ cases = [
     ('virtual-owned-ref-parameter',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int):array[int] {x++;array[x]}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make(x:ref int):array[int] {x++;array[x]}}',
-     'def target:Base=Child(); mutable value:int=41; decl xs[Owner]:array[int]=target.Make(ref value); '
+     'def target:Base=Child(); mutable value:int=41; let xs[Owner]:array[int]=target.Make(ref value); '
      'System.Console.WriteLine(value);System.Console.WriteLine(xs[0]);', '42\n42', None),
     ('virtual-owned-out-parameter',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:out int):array[int] {x=42;array[42]}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make(x:out int):array[int] {x=42;array[42]}}',
-     'def target:Base=Child(); mutable value:int; decl xs[Owner]:array[int]=target.Make(out value); '
+     'def target:Base=Child(); mutable value:int; let xs[Owner]:array[int]=target.Make(out value); '
      'System.Console.WriteLine(value);System.Console.WriteLine(xs[0]);', '42\n42', None),
     ('virtual-owned-ref-reference-value',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref string):array[string] {x="after";array[x]}}',
-     'def target=Base(); mutable value:string="before"; decl xs[Owner]:array[string]=target.Make(ref value); '
+     'def target=Base(); mutable value:string="before"; let xs[Owner]:array[string]=target.Make(ref value); '
      'System.Console.WriteLine(value);System.Console.WriteLine(xs[0]);', 'after\nafter', None),
     ('virtual-owned-ref-order',
      'class Trace {public static mutable Calls:int=0; public static Index():int {Calls++;System.Console.WriteLine(1);0} '
      'public static Amount():int {Calls++;System.Console.WriteLine(2);1}} '
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int,n:int):array[int] {x+=n;array[x]}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make(x:ref int,n:int):array[int] {x+=n;array[x]}}',
-     'def target:Base=Child(); def values=array[41]; decl xs[Owner]:array[int]=target.Make(ref values[Trace.Index()],Trace.Amount()); '
+     'def target:Base=Child(); def values=array[41]; let xs[Owner]:array[int]=target.Make(ref values[Trace.Index()],Trace.Amount()); '
      'System.Console.WriteLine(xs[0]);System.Console.WriteLine(Trace.Calls);', '1\n2\n42\n2', None),
     ('virtual-owned-invalid-ref-before-argument',
      'class Trace {public static mutable Calls:int=0; public static Amount():int {Calls++;1}} '
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int,n:int):array[int] {array[x+n]}}',
-     'def target=Base(); def values=array[41]; try {decl xs[Owner]:array[int]=target.Make(ref values[2],Trace.Amount());} '
+     'def target=Base(); def values=array[41]; try {let xs[Owner]:array[int]=target.Make(ref values[2],Trace.Amount());} '
      'catch {| _ is System.IndexOutOfRangeException => ();} System.Console.WriteLine(Trace.Calls);', '0', None),
     ('virtual-owned-ref-selected-once',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int,n:int):array[int] {x+=n;array[x]}}',
      'def target=Base(); mutable values=array[41]; mutable saved=values; '
-     'decl xs[Owner]:array[int]=target.Make(ref values[0],{values=array[0];1}); '
+     'let xs[Owner]:array[int]=target.Make(ref values[0],{values=array[0];1}); '
      'System.Console.WriteLine(saved[0]);System.Console.WriteLine(values[0]);', '42\n0', None),
     ('virtual-owned-ref-aliases',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int,y:out int):array[int] {y=42;array[x]}}',
-     'def target=Base(); mutable value:int=0; decl xs[Owner]:array[int]=target.Make(ref value,out value); '
+     'def target=Base(); mutable value:int=0; let xs[Owner]:array[int]=target.Make(ref value,out value); '
      'System.Console.WriteLine(value);System.Console.WriteLine(xs[0]);', '42\n42', None),
     ('virtual-owned-ref-roots',
      'class Cell {public mutable Value:int;} '
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int):array[int] {x=x+1;array[x]}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make(x:ref int):array[int] {x=x+1;array[x]}}',
-     'def target:Base=Child();def cell=Cell();def Via():void {repeat(1000) {decl xs[Owner]:array[int]=target.Make(ref cell.Value);}} '
+     'def target:Base=Child();def cell=Cell();def Via():void {repeat(1000) {let xs[Owner]:array[int]=target.Make(ref cell.Value);}} '
      'def Direct():void {repeat(1000) cell.Value=cell.Value+1;} '
      'def workers=array[System.Threading.Thread(Via),System.Threading.Thread(Direct),System.Threading.Thread(Via),System.Threading.Thread(Direct)]; '
      'foreach(worker in workers) worker.Start();foreach(worker in workers) worker.Join();System.Console.WriteLine(cell.Value);', '4000', None),
@@ -184,18 +184,18 @@ cases = [
      'class Cell {public mutable Value:int;} '
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make(x:ref int):array[int] {x=x+1;array[x]}} '
      'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make(x:ref int):array[int] {x=x+1;array[x]}} '
-     'Forward(target:Base,value:ref int):void {decl xs[Owner]:array[int]=target.Make(ref value);_=xs[0];}',
+     'Forward(target:Base,value:ref int):void {let xs[Owner]:array[int]=target.Make(ref value);_=xs[0];}',
      'def target:Base=Child();def cell=Cell();def Via():void {repeat(1000) Forward(target,ref cell.Value);} '
      'def Direct():void {repeat(1000) cell.Value=cell.Value+1;} '
      'def workers=array[System.Threading.Thread(Via),System.Threading.Thread(Direct),System.Threading.Thread(Via),System.Threading.Thread(Direct)]; '
      'foreach(worker in workers) worker.Start();foreach(worker in workers) worker.Join();System.Console.WriteLine(cell.Value);', '4000', None),
     ('changed-clr-mask', resource +
-     'class Base {[Nemerle.Internal.OwnershipMask] public virtual Take(decl x[Owner]:Resource):void {()}} '
-     'class Child:Base {public override Take(decl x[Owner]:Resource):void {()}}',
+     'class Base {[Nemerle.Internal.OwnershipMask] public virtual Take(x[Owner]:Resource):void {()}} '
+     'class Child:Base {public override Take(x[Owner]:Resource):void {()}}',
      '', None, 'preserve the CLR ownership mask'),
     ('virtual-clr-mask', resource +
-     'class Base {[Nemerle.Internal.OwnershipMask] public virtual Take(decl x[Owner]:Resource):void {()}} '
-     'class Child:Base {[Nemerle.Internal.OwnershipMask] public override Take(decl x[Owner]:Resource):void {()}}',
+     'class Base {[Nemerle.Internal.OwnershipMask] public virtual Take(x[Owner]:Resource):void {()}} '
+     'class Child:Base {[Nemerle.Internal.OwnershipMask] public override Take(x[Owner]:Resource):void {()}}',
      'def target:Base=Child(); target.Take(Resource());' + show, '1', None),
 ]
 
@@ -224,14 +224,14 @@ if not a.case or 'library-dispatch' in a.case:
     library = work / 'dispatch_api.n'
     library.write_text('using Nemerle.Imperative; public rule Owner {owned;} '
                        'public class Ticket:System.IDisposable {public static mutable Drops:int=0; public Dispose():void {Drops++;}} '
-                       'public interface I {[Nemerle.Internal.OwnedResult] Make():Ticket; Take(decl ticket[Owner]:Ticket):void;} '
+                       'public interface I {[Nemerle.Internal.OwnedResult] Make():Ticket; Take(ticket[Owner]:Ticket):void;} '
                        'public class Base {[Nemerle.Internal.OwnedResult] public virtual Make():Ticket {Ticket()} '
                        r'public virtual Read():int \ effect{} {42} '
-                       'public virtual Take(decl ticket[Owner]:Ticket):void {()}} '
+                       'public virtual Take(ticket[Owner]:Ticket):void {()}} '
                        'public class Concrete:Base,I {[Nemerle.Internal.OwnedResult] public override Make():Ticket {Ticket()} '
-                       'public override Take(decl ticket[Owner]:Ticket):void {()}} '
+                       'public override Take(ticket[Owner]:Ticket):void {()}} '
                        '[Nemerle.Internal.OwnershipMask] public RunForClr(target:I):int '
-                       '{decl ticket[Owner]:Ticket=target.Make(); target.Take(ticket);42}\n')
+                       '{let ticket[Owner]:Ticket=target.Make(); target.Take(ticket);42}\n')
     result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:library',
                              '-out:' + str(work / 'dispatch_api.dll'), '-target-references:' + str(tc / 'references'), '-no-color'],
                             capture_output=True, text=True, timeout=120)
@@ -239,9 +239,9 @@ if not a.case or 'library-dispatch' in a.case:
     library.rename(work / 'dispatch_api.source')
     for name, source, error in [
         ('library-interface', 'using dispatch_api; Run():void {def target:I=Concrete(); '
-         'decl ticket[Owner]:Ticket=target.Make(); target.Take(ticket); System.Console.WriteLine(Ticket.Drops+41);} Run();', None),
+         'let ticket[Owner]:Ticket=target.Make(); target.Take(ticket); System.Console.WriteLine(Ticket.Drops+41);} Run();', None),
         ('library-constrained', 'using dispatch_api; Run[T](target:T):void where T:I '
-         '{decl ticket[Owner]:Ticket=target.Make(); target.Take(ticket);} Run(Concrete()); System.Console.WriteLine(Ticket.Drops+41);', None),
+         '{let ticket[Owner]:Ticket=target.Make(); target.Take(ticket);} Run(Concrete()); System.Console.WriteLine(Ticket.Drops+41);', None),
         ('library-result-erasure', 'using dispatch_api; class Bad:Base {public override Make():Ticket {Ticket()}}',
          'preserve the owned result contract'),
         ('library-effect-erasure', 'using dispatch_api; class Bad:Base {public override Read():int {System.Console.WriteLine(0);42}}',
