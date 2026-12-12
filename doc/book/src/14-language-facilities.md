@@ -34,10 +34,8 @@ Choose(left[Reader]:array[int], right[Reader]:array[int], first:bool)
 Run():void {
   let left[Owner]:array[int] = array[41];
   let right[Owner]:array[int] = array[42];
-  {
-    let answer[Reader]:array[int] = Choose(left, right, false);
-    System.Console.WriteLine(answer[0]);
-  }
+  let answer[Reader]:array[int] = Choose(left, right, false);
+  System.Console.WriteLine(answer[0]);
   left[0] = 43;
   right[0] = 44;
 }
@@ -50,8 +48,10 @@ Run();
 
 The body must return a reference tied to a listed shared parameter on every
 returning path. The caller treats every listed source as borrowed until the
-result binding goes out of scope. An indexed selection may return a shared
-reference to an element, in which case the loan covers the whole listed owner.
+last use of the result or a checked alias. When control flow prevents the
+compiler from proving an earlier end, the loans last through the result's
+scope. An indexed selection may return a shared reference to an element, in
+which case the loan covers the whole listed owner.
 Forwarding a checked result must retain every possible origin in the caller's
 contract. Exclusive results continue to use a single checked source.
 
