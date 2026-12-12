@@ -17,6 +17,44 @@ does not manually free its managed object. Partial transfers track the remaining
 fields or tuple components. Escaping closures that capture owned values must
 themselves have an ownership-qualified destination or result.
 
+A result origin list declares which parameters can supply a shared result.
+In `: array[int] -> [left, right]`, the method still returns one `array[int]`.
+The origin list is checked at compile time and carried in library metadata.
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+Choose(left[Reader]:array[int], right[Reader]:array[int], first:bool)
+  : array[int] -> [left, right]
+{
+  if (first) left else right
+}
+
+Run():void {
+  let left[Owner]:array[int] = array[41];
+  let right[Owner]:array[int] = array[42];
+  {
+    let answer[Reader]:array[int] = Choose(left, right, false);
+    System.Console.WriteLine(answer[0]);
+  }
+  left[0] = 43;
+  right[0] = 44;
+}
+Run();
+```
+
+```text
+42
+```
+
+The body must return a reference tied to a listed shared parameter on every
+returning path. The caller treats every listed source as borrowed until the
+result binding goes out of scope. An indexed selection may return a shared
+reference to an element, in which case the loan covers the whole listed owner.
+Forwarding a checked result must retain every possible origin in the caller's
+contract. Exclusive results continue to use a single checked source.
+
 A checked library function can return a borrow of an owned field. The
 `BorrowedResult(0)` contract ties the result to the first parameter; the compiler
 checks the returned field's origin and keeps that storage borrowed at the caller.
@@ -85,7 +123,7 @@ Run();
 42
 ```
 
-Broader origin combinations and escaping borrowed holders remain development work.
+Borrowed holders that escape their source scope remain development work.
 
 A simple property getter can carry the same field origin without a handwritten
 `BorrowedResult` annotation. Use a development compiler with checked getter-origin
@@ -216,10 +254,10 @@ acceptance remain required.
 
 ## What remains unfinished
 
-- **Broader borrowed origins:** public owned-field paths, scoped indexed
-  selections, private shared/exclusive field results and checked simple getters work.
-  Indexed-result paths, mixed return origins
-  and loans stored in escaping holders still need checked lifetime contracts.
+- **Broader borrowed lifetimes:** shared result origin lists protect every listed
+  source, including for indexed selections and mixed origins. More precise
+  indexed loans, multiple origins for exclusive returns, and loans stored in
+  escaping holders still need checked lifetime contracts.
 - **Resumable CLR boundaries:** raw CLR by-reference parameters, stack-only
   values and struct `this` cannot be captured for later resumption. General
   resumable construction is unfinished. Resolve effects within ordinary CLR

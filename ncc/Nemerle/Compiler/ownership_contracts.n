@@ -18,9 +18,13 @@ internal sealed class BorrowedResultBinding
 {
   public Index : int;
   public Checked : bool;
+  public Origins : list[int];
+  public HasOrigins : bool { get { Origins!=null } }
   public mutable Fields : list[string]=[];
   public mutable ProjectionResolved : bool;
   public this(index : int, checkedContract : bool) { Index=index; Checked=checkedContract; }
+  public this(origins : list[int], checkedContract : bool)
+  { Index = -1; Origins=origins; Checked=checkedContract; }
 }
 
 internal sealed class OwnedResultPlan
@@ -37,6 +41,7 @@ internal sealed class OwnershipContracts
   marker : option[TypeInfo];
   resultMarker : option[TypeInfo];
   borrowedMarker : option[TypeInfo];
+  originsMarker : option[TypeInfo];
   maskMarker : option[TypeInfo];
   masks : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
   borrowedResults : SCG.Dictionary[IMethod,BorrowedResultBinding]=SCG.Dictionary();
@@ -57,6 +62,7 @@ internal sealed class OwnershipContracts
     marker=manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipParameterAttribute"]);
     resultMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","OwnedResultAttribute"]);
     borrowedMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowedResultAttribute"]);
+    originsMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowedOriginsAttribute"]);
     maskMarker=manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipMaskAttribute"]);
   }
   public Enabled : bool { get { marker.IsSome } }
@@ -230,6 +236,23 @@ internal sealed class OwnershipContracts
   public CallBorrowedResult(method : IMethod) : BorrowedResultBinding
   { if(IsOwnershipMask(method)) null else BorrowedResult(method) }
 
+  DecodeOrigins(schema : string, parameterCount : int) : option[list[int]]
+  {
+    when(schema==null || !schema.StartsWith("1|",System.StringComparison.Ordinal)) return None();
+    mutable indices : list[int]=[];
+    mutable previous = -1;
+    foreach(part in schema.Substring(2).Split(','))
+    {
+      mutable index;
+      unless(int.TryParse(part,System.Globalization.NumberStyles.None,
+        System.Globalization.CultureInfo.InvariantCulture,out index)
+        && index>previous && index<parameterCount) return None();
+      indices ::= index;
+      previous=index;
+    }
+    if(indices.IsEmpty) None() else Some(indices.Rev())
+  }
+
   public BorrowedResult(method : IMethod) : BorrowedResultBinding
   {
     when(method==null || borrowedMarker.IsNone) return null;
@@ -243,7 +266,28 @@ internal sealed class OwnershipContracts
         | wrapped is Nemerle.Compiler.builtin_method.BuiltinWrapMethod => result=BorrowedResult(wrapped.OriginalMethod);
         | _ is Nemerle.Compiler.builtin_method.BuiltinMethod => ();
         | source is MethodBuilder =>
+          match(originsMarker)
+          {
+            | Some(marker) =>
+              foreach((attribute,arguments) in source.GetModifiers().FindAttributesWithArgs(marker,source.GlobalEnv))
+              {
+                when(result!=null) Message.Error(attribute.Location,"only one result origin list is allowed");
+                def decoded=match(arguments)
+                {
+                  | [PExpr.Literal(Literal.String(schema))] => DecodeOrigins(schema,source.GetParameters().Length)
+                  | _ => None()
+                };
+                match(decoded)
+                {
+                  | Some(origins) => result=BorrowedResultBinding(origins,true);
+                  | _ => Message.Error(attribute.Location,"invalid result origin list");result=BorrowedResultBinding([],false);
+                }
+              }
+            | _ => ();
+          }
           foreach((attribute,arguments) in source.GetModifiers().FindAttributesWithArgs(borrowedMarker.Value,source.GlobalEnv))
+          {
+            when(result!=null) Message.Error(attribute.Location,"only one borrowed result contract is allowed");
             match(arguments)
             {
               | [PExpr.Literal(Literal.Integer(index,negative,_))] =>
@@ -252,9 +296,13 @@ internal sealed class OwnershipContracts
                 result=BorrowedResultBinding(if(valid) index :> int else -1,true);
               | _ => Message.Error(attribute.Location,"a borrowed result needs its source parameter index");
             }
+          }
         | _ =>
           def handle=method.GetMethodBase();
           mutable parameterIndex : option[int]=None();
+          mutable originSchema : string=null;
+          mutable hasOrigins=false;
+          mutable originsValid=true;
           mutable checkedContract=false;
           mutable projection : list[string]=[];
           when(handle!=null)
@@ -263,6 +311,17 @@ internal sealed class OwnershipContracts
               {
                 | "Nemerle.Internal.BorrowedResultAttribute" when attribute.ConstructorArguments.Count==1 =>
                   match(attribute.ConstructorArguments[0].Value) { | index is int => parameterIndex=Some(index); | _ => (); }
+                | "Nemerle.Internal.BorrowedOriginsAttribute" =>
+                  match(originsMarker)
+                  {
+                    | Some(canonical) when attribute.AttributeType==canonical.SystemType => ();
+                    | _ => originsValid=false;
+                  }
+                  when(hasOrigins) originsValid=false;
+                  hasOrigins=true;
+                  if(attribute.ConstructorArguments.Count!=1) originsValid=false;
+                  else match(attribute.ConstructorArguments[0].Value)
+                  { | schema is string => originSchema=schema; | _ => originsValid=false; }
                 | "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute" when attribute.ConstructorArguments.Count==1 =>
                   match(attribute.ConstructorArguments[0].Value)
                   { | name is string when name=="NemerleOwnership" => checkedContract=true; | _ => (); }
@@ -279,9 +338,21 @@ internal sealed class OwnershipContracts
                   }
                 | _ => ();
               }
-          match(parameterIndex)
-          { | Some(index) => result=BorrowedResultBinding(index,checkedContract); | _ => (); }
-          when(result!=null) result.Fields=projection;
+          if(hasOrigins)
+          {
+            match(DecodeOrigins(originSchema,method.GetParameters().Length))
+            {
+              | Some(origins) when originsValid && checkedContract && projection.IsEmpty
+                  && parameterIndex is Some(-1) => result=BorrowedResultBinding(origins,true);
+              | _ => result=BorrowedResultBinding([],false);
+            }
+          }
+          else
+          {
+            match(parameterIndex)
+            { | Some(index) => result=BorrowedResultBinding(index,checkedContract); | _ => (); }
+            when(result!=null) result.Fields=projection;
+          }
       }
       borrowedResults[method]=result;
       result
@@ -578,6 +649,31 @@ internal sealed class OwnershipContracts
     }
   }
 
+  OriginResultIsReference(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  {
+    // Arrays have their own fixed-type case and no class type constructor.
+    type.Hint is Some(FixedType.Array) || Ownership.ReferenceStorage(type)
+  }
+
+  // The actual result is evaluated once by the CLR call. These expressions
+  // describe all places it may depend on for static loan checking only.
+  public ResultOrigins(expression : TExpr) : list[TExpr]
+  {
+    match(Ownership.WithoutThrowingConversion(expression))
+    {
+      | TExpr.Call(function,arguments,_) =>
+        def method=CalledMethod(function);
+        def contract=CallBorrowedResult(method);
+        when(contract==null || !contract.HasOrigins || !contract.Checked || !CanBorrow(method)
+          || !OriginResultIsReference(expression.Type)) return [];
+        def parameters=Get(method);
+        unless(contract.Origins.ForAll(index=>index>=0 && index<arguments.Length && index<parameters.Length
+          && parameters.Nth(index)!=null && parameters.Nth(index).Mode=="shared")) return [];
+        contract.Origins.Map(index=>arguments.Nth(index).expr)
+      | _ => []
+    }
+  }
+
   public BorrowedMode(expression : TExpr) : string
   {
     match(Ownership.WithoutThrowingConversion(expression))
@@ -634,7 +730,7 @@ internal sealed class OwnershipContracts
     }
   }
 
-  public CheckResult(body : TExpr, borrowed : bool = false) : OwnedResultPlan
+  public CheckResult(body : TExpr, borrowed : bool = false, originList : bool = false) : OwnedResultPlan
   {
     def plan=OwnedResultPlan();
     def fresh(expression : TExpr) : bool
@@ -667,6 +763,7 @@ internal sealed class OwnershipContracts
             | Try_case.Fault => true
           })
         | TExpr.Throw | TExpr.Goto => true
+        | TExpr.ArrayIndexer | TExpr.TupleIndexer when borrowed && originList => plan.Leaves ::= expression; true
         | TExpr.FieldMember when borrowed => plan.Leaves ::= expression; true
         | TExpr.Array | TExpr.Tuple | TExpr.LocalRef => plan.Leaves ::= expression; true
         | TExpr.Call(function,_,_) =>
@@ -815,7 +912,16 @@ internal sealed class OwnershipContracts
     when(borrowed!=null)
     {
       def parameters=method.GetParameters();
-      if(!borrowed.Checked || borrowed.Index<0 || borrowed.Index>=parameters.Length)
+      if(borrowed.HasOrigins)
+      {
+        unless(borrowed.Checked && !borrowed.Origins.IsEmpty
+          && borrowed.Origins.ForAll(index=>index>=0 && index<policies.Length
+            && policies.Nth(index)!=null && policies.Nth(index).Mode=="shared"))
+          Message.Error(method.Location,"result origins must name checked shared parameters");
+        unless(OriginResultIsReference(method.ReturnType))
+          Message.Error(method.Location,"a result origin list requires a reference value as the result");
+      }
+      else if(!borrowed.Checked || borrowed.Index<0 || borrowed.Index>=parameters.Length)
         Message.Error(method.Location,"a borrowed result needs a valid checked source parameter index");
       else
       {
@@ -893,6 +999,7 @@ internal sealed class OwnershipContracts
           mutable inheritedBorrowed=BorrowedResult(inherited);
           when((borrowed==null)!=(inheritedBorrowed==null)
                || borrowed!=null && inheritedBorrowed!=null && (borrowed.Index!=inheritedBorrowed.Index
+                 || borrowed.Origins!=inheritedBorrowed.Origins
                  || string.Join("/",borrowed.Fields.ToArray())!=string.Join("/",inheritedBorrowed.Fields.ToArray())))
             Message.Error(method.Location,"an implementation must preserve the borrowed result contract of `" + inherited.Name + "'");
           when(IsOwnershipMask(method)!=IsOwnershipMask(inherited))
@@ -906,6 +1013,12 @@ internal sealed class OwnershipContracts
               Message.Error(method.Location,"an implementation must preserve the ownership parameter contract of `" + inherited.Name + "'");
           }
         }
+        def result=BorrowedResult(method);
+        // Older consumers see an invalid legacy index and reject the call
+        // instead of treating the returned value as an untracked alias.
+        when(result!=null && result.HasOrigins && !method.SkipEmiting)
+          manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),
+            manager.AttributeCompiler.MakeEmittedAttribute(borrowedMarker.Value.SystemType,-1));
         when(Has(method) && !method.SkipEmiting)
           match(manager.CoreEnv.LookupType(["System","Runtime","CompilerServices","CompilerFeatureRequiredAttribute"]))
           {

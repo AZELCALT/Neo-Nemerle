@@ -16,6 +16,7 @@
 | `static Take(x[Owner] : T) : void { ... }` | consuming parameter; moves ownership to the callee |
 | `[Nemerle.Internal.OwnedResult] static Make() : T { ... }` | returns fresh storage or moves an owned binding to its caller |
 | `[Nemerle.Internal.BorrowedResult(0)] static View(x[Reader] : T) : T { x }` | returns a borrow tied to the specified parameter |
+| `Choose(left[Reader] : T, right[Reader] : T) : T -> [left, right] { ... }` | one shared reference result whose origin is one of the listed parameters |
 | `[Nemerle.Internal.OwnershipMask]` | checks a library wrapper's policies while exposing ordinary CLR calls |
 | `def (x, y) = e;` | declares `x` and `y` (the pattern must fit every value) |
 | `def [x, y] = e else E;` | declares `x` and `y`; when `e` does not fit, `E` gives their values or leaves |

@@ -291,6 +291,7 @@ internal sealed class OwnershipState
   public mutable Availability : int; // live=1, moved=2, not initialized=4; joins retain all possibilities
   public Source : LocalValue;
   public mutable SourcePath : list[string];
+  public mutable Origins : list[LocalValue]=[];
   public mutable Unique : bool;
   public mutable ContentsUnique : bool;
   public FreshConstructors : SCG.HashSet[IMethod]=SCG.HashSet();
@@ -306,6 +307,7 @@ internal sealed class OwnershipState
   {
     def result = OwnershipState(Policy, Source, Unique);
     result.SourcePath=SourcePath;
+    result.Origins=Origins;
     result.ContentsUnique=ContentsUnique;
     result.FreshConstructors.UnionWith(FreshConstructors);
     result.Availability = Availability;
@@ -925,8 +927,39 @@ internal sealed class OwnershipChecker
     }
   }
 
+  InitializeOriginLoan(local : LocalValue, value : TExpr, policy : OwnershipBinding,
+                       origins : list[TExpr]) : void
+  {
+    unless(policy.Initialized && policy.Mode=="shared")
+    {
+      Error(local,value.Location,"a result with an origin list requires a shared binding");
+      return;
+    }
+    mutable roots : list[LocalValue]=[];
+    foreach(origin in origins)
+    {
+      def place=Place(origin);
+      mutable owner;
+      if(place==null || place.Root==null || !OwnedPath(origin) || !facts.TryGetValue(place.Root,out owner))
+        Error(local,origin.Location,"a result origin requires a checked ownership-qualified place");
+      else
+      {
+        // Retain every possible owner. No source expression is re-evaluated,
+        // and the result's CLR local keeps the actual value selected by the call.
+        Access(place.Root,origin.Location,false);
+        _=owner.Readers.Add(local);
+        unless(roots.Contains(place.Root)) roots ::= place.Root;
+      }
+    }
+    def state=OwnershipState(policy,null,false);
+    state.Origins=roots;
+    facts[local]=state;
+  }
+
   Initialize(local : LocalValue, value : TExpr, policy : OwnershipBinding) : void
   {
+    def origins=if(contracts==null) [] else contracts.ResultOrigins(value);
+    when(!origins.IsEmpty) { InitializeOriginLoan(local,value,policy,origins);return; }
     def borrowedSource=if(contracts==null) null else contracts.BorrowedSource(value);
     def initializer=if(borrowedSource==null) value else borrowedSource;
     def source = Root(initializer);
@@ -1014,6 +1047,8 @@ internal sealed class OwnershipChecker
       mutable owner;
       when (state.Source != null && facts.TryGetValue(state.Source, out owner))
       { _ = owner.Readers.Remove(local); _ = owner.Writers.Remove(local); }
+      foreach(origin in state.Origins)
+        when(facts.TryGetValue(origin,out owner)) _=owner.Readers.Remove(local);
       _ = facts.Remove(local);
     }
   }
@@ -1036,7 +1071,29 @@ internal sealed class OwnershipChecker
   borrowedResultLeaves : SCG.HashSet[TExpr]=SCG.HashSet();
   mutable borrowedResultSource : LocalValue;
   mutable borrowedResultFields : list[string];
+  mutable borrowedResultOrigins : list[LocalValue];
   mutable borrowedReturnLoan : LocalValue;
+
+  CheckReturnedOrigins(value : TExpr) : void
+  {
+    def fromParameter(local : LocalValue, path : list[LocalValue]) : bool
+    {
+      mutable state : OwnershipState;
+      unless(local!=null && !path.Contains(local) && facts.TryGetValue(local,out state)) return false;
+      if(!state.Origins.IsEmpty) state.Origins.ForAll(source=>fromParameter(source,local::path))
+      else if(state.Source!=null) fromParameter(state.Source,local::path)
+      else borrowedResultOrigins.Contains(local)
+    }
+    def declared=contracts.ResultOrigins(value);
+    def candidates=if(declared.IsEmpty) [contracts.BorrowedSource(value) ?? value] else declared;
+    foreach(candidate in candidates)
+    {
+      def place=Place(candidate);
+      unless(place!=null && OwnedPath(candidate) && fromParameter(place.Root,[]))
+        when(reported.Add("return-origin:"+value.Location.ToString()))
+          Message.Error(value.Location,"the returned value must come from a parameter listed in the result origins");
+    }
+  }
 
   Visit(expression : TExpr, acceptOwnedResult : bool = false, ownAggregate : bool = false) : void
   {
@@ -1054,6 +1111,11 @@ internal sealed class OwnershipChecker
         try
         {
           Visit(node,true,!borrowed);
+          when(borrowed && borrowedResultOrigins!=null)
+          {
+            CheckReturnedOrigins(node);
+            return node;
+          }
           def returnedSource=if(borrowed && contracts!=null) contracts.BorrowedSource(node) else null;
           mutable returnedPlace=Place(if(returnedSource==null) node else returnedSource);
           mutable source=if(returnedPlace==null) null else returnedPlace.Root;
@@ -1338,7 +1400,9 @@ internal sealed class OwnershipChecker
           mutable borrowedContract=if(method==null) null else contracts.CallBorrowedResult(method);
           when(borrowedContract!=null)
           {
-            unless(borrowedContract.Checked && contracts.CanBorrow(method) && contracts.BorrowedSource(node)!=null)
+            def hasOrigins=if(borrowedContract.HasOrigins) !contracts.ResultOrigins(node).IsEmpty
+              else contracts.BorrowedSource(node)!=null;
+            unless(borrowedContract.Checked && contracts.CanBorrow(method) && hasOrigins)
               Message.Error(node.Location,"the borrowed result call has no checked source parameter");
             when(!System.Object.ReferenceEquals(node,acceptedCall))
               Message.Error(node.Location,"a borrowed result must go directly into a borrowed binding or a checked return");
@@ -1660,7 +1724,7 @@ internal sealed class OwnershipChecker
     when (exceptions != null) exceptions.Add(CopyFacts());
   }
 
-  public Run(body : TExpr, parameters : list[LocalValue] = null, results : list[TExpr] = null, slots : list[LocalValue] = null, borrowedLeaves : list[TExpr] = null, borrowedSource : LocalValue = null, proveParameters : bool = true, initializingType : TypeInfo = null, borrowedFields : list[string] = null) : TExpr
+  public Run(body : TExpr, parameters : list[LocalValue] = null, results : list[TExpr] = null, slots : list[LocalValue] = null, borrowedLeaves : list[TExpr] = null, borrowedSource : LocalValue = null, proveParameters : bool = true, initializingType : TypeInfo = null, borrowedFields : list[string] = null, resultOrigins : list[LocalValue] = null) : TExpr
   {
     this.initializingType=initializingType;
     unless(proveParameters) unprovenParameters.UnionWith(parameters ?? []);
@@ -1669,6 +1733,7 @@ internal sealed class OwnershipChecker
     borrowedResultLeaves.UnionWith(borrowedLeaves ?? []);
     borrowedResultSource=borrowedSource;
     borrowedResultFields=borrowedFields;
+    borrowedResultOrigins=resultOrigins;
     when(borrowedSource!=null && borrowedSource.BindingOwnership!=null
       && borrowedFields!=null && !borrowedFields.IsEmpty)
       borrowedReturnLoan=LocalValue(borrowedSource.DefinedIn,Util.tmpname("borrowed_return_loan"),
