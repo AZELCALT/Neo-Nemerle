@@ -1,0 +1,113 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+internal module EffectRegions
+{
+  ScratchArray(value : TExpr) : bool
+  {
+    when(!(Ownership.Strip(value) is TExpr.Array)) return false;
+    match(value.Type.Hint)
+    {
+      | Some(FixedType.Array(element,_)) => Ownership.ScalarType(element)
+      | _ => false
+    }
+  }
+
+  public ArraySize(function : TExpr) : TExpr
+  {
+    match(Ownership.Strip(function))
+    {
+      | TExpr.MethodRef(receiver,method,_,_) when method.DeclaringType.FullName=="System.Array"
+          && ["get_Length","get_LongLength","get_Rank","GetLength","GetLongLength",
+              "GetLowerBound","GetUpperBound"].Contains(method.Name) => receiver
+      | _ => null
+    }
+  }
+
+  public Check(body : TExpr, inherited : SCG.HashSet[TExpr]) : SCG.HashSet[TExpr]
+  {
+    def arrays : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr | _ is TFunHeader => info.Skip();
+        | TExpr.DebugInfo as node when node.IsEffectRegion => info.Skip();
+        | TExpr.DefValIn(local,value,_) when ScratchArray(value) => arrays[local]=value;
+        | _ => ();
+      });
+    when(arrays.Count==0) return inherited;
+
+    def candidate(value : TExpr) : LocalValue
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.LocalRef(local) when arrays.ContainsKey(local) => local
+        | _ => null
+      }
+    }
+    def invalid : SCG.HashSet[LocalValue]=SCG.HashSet();
+    def accesses : SCG.Dictionary[TExpr,LocalValue]=SCG.Dictionary.[TExpr,LocalValue](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    def escape(local : LocalValue, location : Location) : void
+    {
+      when(invalid.Add(local))
+        Message.Error(location,"region array `"+local.Name+"' cannot escape its region");
+    }
+    foreach(entry in arrays)
+      when(entry.Key.InClosure) escape(entry.Key,entry.Value.Location);
+
+    mutable canSuspend=false;
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.ArrayIndexer(storage,indices) as node =>
+          def local=candidate(storage);
+          when(local!=null)
+          {
+            if(node.NeedAddress) escape(local,node.Location);
+            else accesses[node]=local;
+            info.Skip();
+            foreach(index in indices) info.Walk(index);
+          }
+        | TExpr.Call(function,arguments,_) as node =>
+          def local=candidate(ArraySize(function));
+          if(local!=null)
+          {
+            accesses[node]=local;
+            info.Skip();
+            foreach(argument in arguments) info.Walk(argument.expr);
+          }
+          else match(Ownership.Strip(function))
+          {
+            | TExpr.OpCode => ();
+            | _ => canSuspend=true;
+          }
+        | argument is Parm when argument.kind!=ParmKind.Normal =>
+          match(Ownership.Strip(argument.expr))
+          {
+            | TExpr.ArrayIndexer(storage,_) =>
+              def local=candidate(storage);
+              when(local!=null) escape(local,argument.expr.Location);
+            | _ => ();
+          }
+        | TExpr.HandleEffect | TExpr.CoroutineSuspend => canSuspend=true;
+        | TExpr.LocalRef(local) as node when arrays.ContainsKey(local) => escape(local,node.Location);
+        | _ => ();
+      });
+    // Unknown calls and handlers can retain and replay the current frame.
+    when(canSuspend) return inherited;
+    def allowed=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    when(inherited!=null) allowed.UnionWith(inherited);
+    foreach(entry in accesses) unless(invalid.Contains(entry.Value)) _=allowed.Add(entry.Key);
+    allowed
+  }
+}

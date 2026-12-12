@@ -652,7 +652,8 @@ internal sealed class OwnershipContracts
   OriginResultIsReference(type : Nemerle.Compiler.type_var.TypeVar) : bool
   {
     // Arrays have their own fixed-type case and no class type constructor.
-    type.Hint is Some(FixedType.Array) || Ownership.ReferenceStorage(type)
+    type.Hint is Some(FixedType.Array) || type.Hint is Some(FixedType.Tuple) || type.Hint is Some(FixedType.Fun) ||
+      Ownership.ReferenceStorage(type)
   }
 
   // The actual result is evaluated once by the CLR call. These expressions
@@ -671,6 +672,18 @@ internal sealed class OwnershipContracts
           && parameters.Nth(index)!=null && parameters.Nth(index).Mode=="shared")) return [];
         contract.Origins.Map(index=>arguments.Nth(index).expr)
       | _ => []
+    }
+  }
+
+  public IsBorrowedCallableResult(expression : TExpr) : bool
+  {
+    match(Ownership.WithoutThrowingConversion(expression))
+    {
+      | TExpr.Call(function,_,_) =>
+        def method=CalledMethod(function);
+        method!=null && method.ReturnType.Hint is Some(FixedType.Fun)
+          && !ResultOrigins(expression).IsEmpty
+      | _ => false
     }
   }
 
@@ -730,6 +743,50 @@ internal sealed class OwnershipContracts
     }
   }
 
+  public CheckBorrowedConstructor(method : MethodBuilder, body : TExpr, origins : list[LocalValue]) : bool
+  {
+    def owner=method.DeclaringType :> TypeBuilder;
+    def fields=Nemerle.Compiler.ownership_fields.OwnershipFields.For(manager);
+    def stored : SCG.HashSet[LocalValue]=SCG.HashSet();
+    def ownReceiver(value : TExpr) : bool
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.This => true
+        | TExpr.LocalRef(local) => local.ValKind is LocalValue.Kind.ClosurisedThisPointer
+        | _ => false
+      }
+    }
+    def check(expression : TExpr) : bool
+    {
+      match(Ownership.Strip(expression))
+      {
+        | TExpr.Sequence(first,last) => check(first) && check(last)
+        | TExpr.Literal(Literal.Void) => true
+        | TExpr.Call(TExpr.Base(parent),[],_) when parent.DeclaringType.FullName=="System.Object" => true
+        | TExpr.Assign(target,value) =>
+          match(Ownership.Strip(target),Ownership.WithoutThrowingConversion(value))
+          {
+            | (TExpr.FieldMember(receiver,field),TExpr.LocalRef(source)) when ownReceiver(receiver) =>
+              def policy=fields.Get(field);
+              unless(field.DeclaringType.Equals(owner) && policy!=null && policy.Mode=="shared" &&
+                origins.Contains(source)) return false;
+              _=stored.Add(source);
+              true
+            | _ => false
+          }
+        | _ => false
+      }
+    }
+    def directObject=match(owner.SuperClass()) { | Some(parent) => parent.FullName=="System.Object" | _ => false };
+    def valid=directObject && owner.IsSealed && !owner.IsValueType && owner.init_list.IsEmpty
+      && !owner.GetDirectMembers().Exists(member=>member.Name=="Finalize")
+      && check(body) && origins.ForAll(stored.Contains);
+    unless(valid) Message.Error(body.Location,
+      "a borrowed constructor needs a sealed class and must only store its declared origins in shared instance fields");
+    valid
+  }
+
   public CheckResult(body : TExpr, borrowed : bool = false, originList : bool = false) : OwnedResultPlan
   {
     def plan=OwnedResultPlan();
@@ -751,6 +808,8 @@ internal sealed class OwnershipContracts
             });
           valid
         | TExpr.DefFunctionsIn when !borrowed && Ownership.FreshRoot(expression) =>
+          plan.Leaves ::= expression; true
+        | TExpr.DefFunctionsIn when borrowed && originList && Ownership.ClosureHeader(expression)!=null =>
           plan.Leaves ::= expression; true
         | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => fresh(last)
         | TExpr.If(_,yes,no,_,_) => fresh(yes) && fresh(no)
@@ -788,7 +847,12 @@ internal sealed class OwnershipContracts
   // Borrowing a named parameter does not transfer receiver ownership. A
   // value-type instance can therefore expose a checked borrowed result too.
   public CanBorrow(method : IMethod) : bool
-  { !method.IsConstructor && !(method.Attributes %&& NemerleModifiers.Extern) }
+  {
+    when(method.Attributes %&& NemerleModifiers.Extern) return false;
+    unless(method.IsConstructor) return true;
+    def result=BorrowedResult(method);
+    !method.IsStatic && result!=null && result.HasOrigins
+  }
 
   public CanTransfer(method : IMethod) : bool
   {
@@ -918,7 +982,7 @@ internal sealed class OwnershipContracts
           && borrowed.Origins.ForAll(index=>index>=0 && index<policies.Length
             && policies.Nth(index)!=null && policies.Nth(index).Mode=="shared"))
           Message.Error(method.Location,"result origins must name checked shared parameters");
-        unless(OriginResultIsReference(method.ReturnType))
+        unless(method.IsConstructor || OriginResultIsReference(method.ReturnType))
           Message.Error(method.Location,"a result origin list requires a reference value as the result");
       }
       else if(!borrowed.Checked || borrowed.Index<0 || borrowed.Index>=parameters.Length)

@@ -55,6 +55,44 @@ which case the loan covers the whole listed owner.
 Forwarding a checked result must retain every possible origin in the caller's
 contract. Exclusive results continue to use a single checked source.
 
+Shared tuples, checked class fields, and checked closures can carry the same
+origins. The compiler records those dependencies on the holder. A field
+projection or another checked alias keeps the holder's origins live.
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+sealed class View {
+  public let Values[Reader]:array[int];
+  public this(values[Reader]:array[int]) -> [values] { this.Values = values; }
+}
+
+ReadLater(view[Reader]:View):(void -> int) -> [view]
+{
+  fun() { view.Values[0] }
+}
+
+Run():void {
+  let values[Owner]:array[int] = array[42];
+  let view[Reader]:View = View(values);
+  let read[Reader]:(void -> int) = ReadLater(view);
+  System.Console.WriteLine(read());
+  values[0] = 43;
+}
+Run();
+```
+
+```text
+42
+```
+
+A constructor that carries origins belongs to a sealed class and initializes
+shared fields from its listed parameters. A checked borrowed closure captures
+shared views and can be invoked while its origins are live. A shared tuple
+can mix checked borrowed references with immutable values. All three use
+ordinary CLR storage and calls.
+
 A checked library function can return a borrow of an owned field. The
 `BorrowedResult(0)` contract ties the result to the first parameter; the compiler
 checks the returned field's origin and keeps that storage borrowed at the caller.
@@ -254,10 +292,9 @@ acceptance remain required.
 
 ## What remains unfinished
 
-- **Broader borrowed lifetimes:** shared result origin lists protect every listed
-  source, including for indexed selections and mixed origins. More precise
-  indexed loans, multiple origins for exclusive returns, and loans stored in
-  escaping holders still need checked lifetime contracts.
+- **Broader borrowed lifetimes:** more precise indexed loans, multiple
+  origins for exclusive returns, and support for other kinds of holder or
+  unchecked callbacks still need lifetime contracts.
 - **Resumable CLR boundaries:** raw CLR by-reference parameters, stack-only
   values and struct `this` cannot be captured for later resumption. General
   resumable construction is unfinished. Resolve effects within ordinary CLR
