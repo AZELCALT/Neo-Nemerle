@@ -63,6 +63,35 @@ declared effect
 The diagnostic identifies the mismatch and the operations contributing effects.
 Removing an annotation asks for inference; it does not remove the effects.
 
+## Local mutation in a region
+
+A `region { ... }` block can use a fresh scratch array internally while its
+caller sees a pure computation. The compiler checks that the array stays in
+the region and discharges the state effect of its recognized accesses.
+
+```nemerle
+Answer():int \ effect{}
+{
+  region {
+    def scratch = array[41];
+    scratch[0] += 1;
+    scratch[0]
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+```
+
+Bind a fresh array of scalar elements directly inside the region. Read or
+write its elements and return computed values. Returning the array itself,
+capturing it in a closure, or passing its storage by reference is an error.
+Access to external storage and ordinary IO and throw effects still count.
+Potentially resumable calls conservatively keep the region's state effect.
+The CLR manages the array's memory as usual.
+
 ## Effects belong to callable types too
 
 `int -> int` describes arguments and results. Add a qualification to constrain

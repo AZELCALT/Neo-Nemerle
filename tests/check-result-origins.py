@@ -81,6 +81,56 @@ check('loop-back-edge-keeps-loan', 'using Nemerle.Imperative;' + rules + choose 
       diagnostic='shared borrow is still active')
 check('finally-use-keeps-loan', rules + choose + 'Run():void {' + owners + view +
       'try {left[0]=0;} finally {' + print_result + '}}Run();', diagnostic='shared borrow is still active')
+tuple_result = ('public Hold(left[Reader]:array[int],right[Reader]:array[int])'
+                ':array[int] * array[int] -> [left,right] {(left,right)}\n')
+tuple_view = 'let result[Reader]:array[int] * array[int]=Hold(left,right);'
+tuple_print = 'System.Console.WriteLine(result[0][0]+result[1][0]);'
+check('tuple-release-after-last-use', rules + tuple_result + 'Run():void {' + owners + tuple_view +
+      tuple_print + write_origins + '}Run();', '82\n84')
+check('tuple-alias-keeps-origins-borrowed', rules + tuple_result + 'Run():void {' + owners + tuple_view +
+      'let member[Reader]:array[int]=result[0];right[0]=0;System.Console.WriteLine(member[0]);}Run();',
+      diagnostic='shared borrow is still active')
+check('tuple-return-cannot-hide-origin', rules + tuple_result.replace('[left,right]', '[left]') +
+      'System.Console.WriteLine(0);', diagnostic='parameter listed in the result origins')
+check('tuple-component-is-read-only', rules + tuple_result + 'Run():void {' + owners + tuple_view +
+      'result[0][0]=0;}Run();', diagnostic='read-only')
+check('local-tuple-carries-result-loan', rules + choose + 'Run():void {' + owners +
+      'let hold[Reader]:array[int] * int=(Choose(left,right,false),1);' +
+      'System.Console.WriteLine(hold[0][0]+hold[1]);' + write_origins + '}Run();', '43\n84')
+holder = ('public sealed class Holder {public let Item[Reader]:array[int];'
+          'public this(value[Reader]:array[int]) -> [value] {this.Item=value;}}\n'
+          'public HoldBox(value[Reader]:array[int]):Holder -> [value] {Holder(value)}\n')
+holder_view = 'let result[Reader]:Holder=HoldBox(right);'
+holder_read = 'System.Console.WriteLine(result.Item[0]);'
+check('field-holder-releases-origin', rules + holder + 'Run():void {' + owners + holder_view +
+      holder_read + write_origins + '}Run();', '42\n84')
+check('field-alias-keeps-origin-borrowed', rules + holder + 'Run():void {' + owners + holder_view +
+      'let member[Reader]:array[int]=result.Item;right[0]=0;System.Console.WriteLine(member[0]);}Run();',
+      diagnostic='shared borrow is still active')
+check('unchecked-constructor-cannot-store-borrow',
+      rules + holder.split('public HoldBox', 1)[0].replace(' -> [value]', '') + 'System.Console.WriteLine(0);',
+      diagnostic='cannot escape')
+check('holder-constructor-cannot-publish-this',
+      rules + holder.replace('this.Item=value;', 'this.Item=value;System.GC.KeepAlive(this);') +
+      'System.Console.WriteLine(0);', diagnostic='must only store its declared origins')
+closure = ('public Defer(value[Reader]:array[int]):(void -> int) -> [value]'
+           ' {fun() {value[0]}}\n')
+closure_view = 'let result[Reader]:(void -> int)=Defer(right);'
+closure_read = 'System.Console.WriteLine(result());'
+check('closure-releases-origin', rules + closure + 'Run():void {' + owners + closure_view +
+      closure_read + write_origins + '}Run();', '42\n84')
+check('live-closure-keeps-origin-borrowed', rules + closure + 'Run():void {' + owners + closure_view +
+      'right[0]=0;' + closure_read + '}Run();', diagnostic='shared borrow is still active')
+check('closure-cannot-mutate-capture', rules +
+      closure.replace('{value[0]}', '{value[0]=0;42}') + 'System.Console.WriteLine(0);',
+      diagnostic='read-only')
+check('closure-cannot-return-capture-unchecked', rules +
+      closure.replace('void -> int', 'void -> array[int]').replace('{value[0]}', '{value}') +
+      'System.Console.WriteLine(0);', diagnostic='cannot escape')
+check('closure-cannot-hide-origin-through-helper', rules +
+      'Defer(left[Reader]:array[int],right[Reader]:array[int]):(void -> int) -> [left]'
+      ' {def Hidden():int {right[0]} fun() {left[0]+Hidden()}} System.Console.WriteLine(0);',
+      diagnostic='cannot capture an outer local function')
 for origin in ('left', 'right'):
     check('write-conflict-' + origin, rules + choose + 'Run():void {' + owners + view +
           origin + '[0]=0;' + print_result + '}Run();', diagnostic='shared borrow is still active')
@@ -122,7 +172,7 @@ check('interface-rejects-changed-origins', rules + dispatch.replace('-> [b,a]', 
 check('callable-return-keeps-arrow',
       'Make():int -> int {x=>x+1} System.Console.WriteLine(Make()(41));', '42')
 
-(work / 'producer.n').write_text(rules + choose + select)
+(work / 'producer.n').write_text(rules + choose + select + tuple_result + holder + closure)
 result = compile_source('producer.n', 'producer.dll', '-target:library')
 assert result.returncode == 0, result.stdout + result.stderr
 (work / 'producer.n').rename(work / 'producer.source')
@@ -130,6 +180,14 @@ consumer = 'using producer; rule Owner {owned;} Run():void {' + owners + view
 check('DLL-choice', consumer + print_result + '}Run();', '42', library=True)
 check('DLL-last-use-releases-origins', consumer + print_result + write_origins + '}Run();',
       '42\n84', library=True)
+check('DLL-tuple-last-use', 'using producer; rule Owner {owned;} Run():void {' + owners + tuple_view +
+      tuple_print + write_origins + '}Run();', '82\n84', library=True)
+check('DLL-field-last-use', 'using producer; rule Owner {owned;} Run():void {' + owners + holder_view +
+      holder_read + write_origins + '}Run();', '42\n84', library=True)
+check('DLL-borrowed-constructor', 'using producer; rule Owner {owned;} Run():void {' + owners +
+      holder_view.replace('HoldBox', 'Holder') + holder_read + write_origins + '}Run();', '42\n84', library=True)
+check('DLL-closure-last-use', 'using producer; rule Owner {owned;} Run():void {' + owners + closure_view +
+      closure_read + write_origins + '}Run();', '42\n84', library=True)
 check('DLL-retains-both-origins', consumer + 'left[0]=0;' + print_result + '}Run();',
       diagnostic='shared borrow is still active', library=True)
 check('DLL-single-CLR-result',

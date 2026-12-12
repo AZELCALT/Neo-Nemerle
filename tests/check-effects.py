@@ -17,6 +17,14 @@ shutil.copy2(tc / 'Nemerle.dll', work / 'Nemerle.dll')
 shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'program.runtimeconfig.json')
 main = work / 'main.n'
 cases = [
+    ('region-local-array', r'Answer():int \ effect{} {region {def scratch=array[41];scratch[0]+=1;scratch[0]}} System.Console.WriteLine(Answer());', '42', None),
+    ('region-array-length', r'Answer():int \ effect{} {region {def scratch=array[41];scratch[0]+scratch.Length}} System.Console.WriteLine(Answer());', '42', None),
+    ('region-nested', r'Answer():int \ effect{} {region {def x=array[40];region {def y=array[1];x[0]+=y[0];}x[0]+1}} System.Console.WriteLine(Answer());', '42', None),
+    ('region-result-escape', r'Make():array[int] {region {def scratch=array[42];scratch}} _=Make();', None, 'cannot escape its region'),
+    ('region-closure-escape', r'Make():void->int {region {def scratch=array[42];fun() {scratch[0]}}} _=Make();', None, 'cannot escape its region'),
+    ('region-ref-escape', r'Update(x:ref int):void {x=42;} Run():void {region {def scratch=array[0];Update(ref scratch[0]);}} Run();', None, 'cannot escape its region'),
+    ('region-external-state', r'Answer(values:array[int]):int \ effect{} {region {def scratch=array[41];scratch[0]+=1;values[0]=scratch[0];42}}', None, 'declared effect'),
+    ('region-io', r'Answer():int \ effect{} {region {def scratch=array[42];System.Console.WriteLine(scratch[0]);scratch[0]}}', None, 'declared effect'),
     ('source-handler-once', r'effect Ask {def ask():int;} Answer():int \ effect{} {handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(41)}} System.Console.WriteLine(Answer());', '42', None),
     ('source-handler-multishot', r'effect Ask {def ask():int;} Answer():int \ effect{} {handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(1)+resume(2)}} System.Console.WriteLine(Answer());', '5', None),
     ('source-handler-arguments', r'effect Read {def value(seed:int):int;} Answer():int \ effect{} {handle {perform Read.value(40)+1} with {Read.value(seed,resume)=>resume(seed+1)}} System.Console.WriteLine(Answer());', '42', None),
