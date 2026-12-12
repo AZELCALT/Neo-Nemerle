@@ -11,10 +11,10 @@ args = parser.parse_args()
 tc = args.toolchain.resolve()
 work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-effect-diagnostics-'))
 print('Effect diagnostic artifacts:', work, flush=True)
-text = ('using Nemerle.Imperative;effect Ask {def ask():int;}'
-        'Run():int {def Read(value:ref int):int {value+perform Ask.ask()}'
-        'mutable value=40;handle {Read(ref value)}'
-        'with {Ask.ask(resume)=>resume(2)}}System.Console.WriteLine(Run());\n')
+text = ('effect Ask {def ask():int;}\n'
+        'class Box {public this() {_=perform Ask.ask();}}\n'
+        'System.Console.WriteLine(42);\n')
+expected = 'this resumable signature needs an effect-aware construction or ref/out boundary'
 source = work / 'main.n'
 source.write_text(text)
 for label, flags in [('default', []), ('serial', ['-parallel-'])]:
@@ -25,9 +25,9 @@ for label, flags in [('default', []), ('serial', ['-parallel-'])]:
     diagnostic = result.stdout + result.stderr
     (work / (label + '.log')).write_text(diagnostic)
     assert 'internal compiler error' not in diagnostic.lower(), diagnostic
-    assert 'ref/out storage lease' in diagnostic, diagnostic
+    assert expected in diagnostic, diagnostic
     assert result.returncode != 0, ('late effect error returned success', label, diagnostic)
-    print('PASS: late ref/out diagnostic fails', label, 'compilation', flush=True)
+    print('PASS: late constructor diagnostic fails', label, 'compilation', flush=True)
 
 script = work / 'main.ns'
 script.write_text(text)
@@ -35,5 +35,6 @@ result = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), 
                         capture_output=True, text=True, timeout=180)
 diagnostic = result.stdout + result.stderr
 assert 'internal compiler error' not in diagnostic.lower(), diagnostic
-assert result.returncode != 0 and 'ref/out storage lease' in diagnostic, diagnostic
+assert result.returncode != 0 and expected in diagnostic, diagnostic
+assert not result.stdout.strip(), ('script executed despite the late diagnostic', result.stdout)
 print('PASS: script rejects late effect errors before executing the artifact', flush=True)
