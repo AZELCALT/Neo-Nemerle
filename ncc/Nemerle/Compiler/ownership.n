@@ -285,6 +285,83 @@ internal module Ownership
   }
 }
 
+// Number statement boundaries in evaluation order. Branches, loops and
+// cleanup regions count as a single step, so none of their internal paths can
+// prematurely end a loan. A jump across steps to an earlier point disables the
+// proof. The checker still handles those bodies with its lexical loan rules.
+internal sealed class ResultLoanUses
+{
+  points : SCG.Dictionary[TExpr,int]=SCG.Dictionary.[TExpr,int](SCG.ReferenceEqualityComparer.Instance);
+  lastUses : SCG.Dictionary[LocalValue,int]=SCG.Dictionary();
+  pinned : SCG.HashSet[LocalValue]=SCG.HashSet();
+
+  public this(body : TExpr)
+  {
+    def seen=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    def labels : SCG.Dictionary[int,int]=SCG.Dictionary();
+    def jumps : SCG.List[int*int]=SCG.List();
+    mutable step=0;
+    def note(expression : TExpr, boundary : bool) : void
+    {
+      if(!seen.Add(expression)) _=points.Remove(expression);
+      else when(boundary) points[expression]=step;
+    }
+    def scan(expression : TExpr) : void
+    {
+      def uses : SCG.HashSet[LocalValue]=SCG.HashSet();
+      mutable canReplay=false;
+      ExprWalker().Walk(expression,info=>
+        match(info.Node)
+        {
+          | _ is PExpr => info.Skip();
+          | node is TExpr =>
+            // A node reused inside another statement is not a unique cut.
+            unless(System.Object.ReferenceEquals(node,expression)) note(node,false);
+            match(node)
+            {
+              | TExpr.LocalRef(local) => _=uses.Add(local);
+              | TExpr.Label(label,_) => labels[label]=step;
+              | TExpr.Goto(label,_) => jumps.Add((label,step));
+              | TExpr.HandleEffect => canReplay=true;
+              | _ => ();
+            }
+          | _ => ();
+        });
+      foreach(local in uses) lastUses[local]=step;
+      when(canReplay) pinned.UnionWith(uses);
+      step++;
+    }
+    def index(expression : TExpr) : void
+    {
+      when(expression==null) return;
+      note(expression,true);
+      match(expression)
+      {
+        | TExpr.Sequence(first,last) => index(first); index(last);
+        | TExpr.DefValIn(_,value,rest) =>
+          when(value!=null) { note(value,false); scan(value); }
+          index(rest);
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => index(inner);
+        | _ => scan(expression);
+      }
+    }
+    index(body);
+    foreach((label,from) in jumps)
+    {
+      mutable destination;
+      when(!labels.TryGetValue(label,out destination) || destination<from)
+        points.Clear();
+    }
+  }
+
+  public At(expression : TExpr, step : out int) : bool { points.TryGetValue(expression,out step) }
+  public UsedFrom(local : LocalValue, step : int) : bool
+  {
+    mutable last;
+    pinned.Contains(local) || lastUses.TryGetValue(local,out last) && last>=step
+  }
+}
+
 internal sealed class OwnershipState
 {
   public Policy : OwnershipBinding;
@@ -361,6 +438,9 @@ internal sealed class OwnershipChecker
   exclusiveAccesses : SCG.Dictionary[TExpr,bool]=SCG.Dictionary();
   unprovenParameters : SCG.HashSet[LocalValue]=SCG.HashSet();
   mutable initializingType : TypeInfo;
+  mutable resultLoanUses : ResultLoanUses;
+  pendingResultLoans : SCG.HashSet[LocalValue]=SCG.HashSet();
+
 
   FieldPolicy(field : IField) : OwnershipBinding
   {Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(field)}
@@ -954,6 +1034,39 @@ internal sealed class OwnershipChecker
     def state=OwnershipState(policy,null,false);
     state.Origins=roots;
     facts[local]=state;
+    when(resultLoanUses!=null) _=pendingResultLoans.Add(local);
+  }
+
+  ReleaseResultLoans(expression : TExpr) : void
+  {
+    mutable step=0;
+    unless(resultLoanUses!=null && pendingResultLoans.Count>0 && resultLoanUses.At(expression,out step)) return;
+    def stillUsed(local : LocalValue) : bool
+    {
+      when(resultLoanUses.UsedFrom(local,step)) return true;
+      mutable state : OwnershipState;
+      when(!facts.TryGetValue(local,out state)) return false;
+      // A checked reborrow extends its source's loan even when the source's
+      // own name is no longer used. These edges follow lexical declarations.
+      foreach(reader in state.Readers) when(stillUsed(reader)) return true;
+      foreach(writer in state.Writers) when(stillUsed(writer)) return true;
+      false
+    }
+    mutable expired : list[LocalValue]=[];
+    foreach(local in pendingResultLoans)
+    {
+      mutable state : OwnershipState;
+      when(facts.TryGetValue(local,out state) && !stillUsed(local))
+      {
+        foreach(origin in state.Origins)
+        {
+          mutable owner : OwnershipState;
+          when(facts.TryGetValue(origin,out owner)) _=owner.Readers.Remove(local);
+        }
+        expired ::= local;
+      }
+    }
+    foreach(local in expired) _=pendingResultLoans.Remove(local);
   }
 
   Initialize(local : LocalValue, value : TExpr, policy : OwnershipBinding) : void
@@ -1041,6 +1154,7 @@ internal sealed class OwnershipChecker
 
   EndBinding(local : LocalValue) : void
   {
+    _=pendingResultLoans.Remove(local);
     mutable state;
     when (facts.TryGetValue(local, out state))
     {
@@ -1103,6 +1217,7 @@ internal sealed class OwnershipChecker
     _ = expression.Walk(node =>
     {
       when (node.IsResumeDispatch || node.IsSuspensionExit) return node;
+      when(reachable) ReleaseResultLoans(node);
       when(acceptedResults.Contains(node) || borrowedResultLeaves.Contains(node))
       {
         def borrowed=borrowedResultLeaves.Contains(node);
@@ -1739,21 +1854,26 @@ internal sealed class OwnershipChecker
       borrowedReturnLoan=LocalValue(borrowedSource.DefinedIn,Util.tmpname("borrowed_return_loan"),
         body.Type,LocalValue.Kind.Plain(),false);
     foreach(parameter in parameters ?? []) policies[parameter]=parameter.BindingOwnership;
+    mutable hasResultLoans=false;
     ExprWalker().Walk(body,info =>
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
         | TExpr.DefValIn(local, value, _) when Ownership.Policy(local, value) != null =>
           policies[local] = Ownership.Policy(local, value);
+          when(!hasResultLoans && policies[local].Mode=="shared" && contracts!=null)
+            hasResultLoans = !contracts.ResultOrigins(value).IsEmpty;
         | TExpr.Assign(_, value) when Ownership.Annotation(value) != null =>
           unless(Ownership.Annotation(value).IsSnapshotValue)
             Message.Error(value.Location, "a policy-qualified binding needs lexical local storage; shared module state requires an explicit ownership boundary");
         | _ => ();
       });
+    when(hasResultLoans) resultLoanUses=ResultLoanUses(body);
     flowChanged = true;
     while (flowChanged)
     {
       flowChanged = false;
+      pendingResultLoans.Clear();
       facts.Clear(); aliases.Clear(); pathAliases.Clear(); jumps.Clear(); labels.Clear(); labelScopes.Clear();
       foreach(parameter in parameters ?? [])
         facts[parameter]=OwnershipState(parameter.BindingOwnership,null,parameter.BindingOwnership.Mode=="exclusive" || Ownership.ScalarType(parameter.Type));

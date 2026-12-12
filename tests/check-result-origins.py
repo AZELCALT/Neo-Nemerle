@@ -61,6 +61,26 @@ def check(name, source, output=None, diagnostic=None, library=False):
 
 check('choice-and-release', rules + choose + 'Run():void {' + owners + '{' + view + print_result +
       '}left[0]=41;right[0]=43;System.Console.WriteLine(left[0]+right[0]);}Run();', '42\n84')
+write_origins = 'left[0]=41;right[0]=43;System.Console.WriteLine(left[0]+right[0]);'
+check('last-use-releases-both-origins', rules + choose + 'Run():void {' + owners + view +
+      print_result + write_origins + '}Run();', '42\n84')
+check('unused-result-releases-both-origins', rules + choose + 'Run():void {' + owners + view +
+      write_origins + '}Run();', '84')
+alias = 'let alias[Reader]:array[int]=result;'
+print_alias = 'System.Console.WriteLine(alias[0]);'
+check('last-alias-use-releases-origins', rules + choose + 'Run():void {' + owners + view + alias +
+      print_alias + write_origins + '}Run();', '42\n84')
+check('live-alias-keeps-origins-borrowed', rules + choose + 'Run():void {' + owners + view + alias +
+      'left[0]=0;' + print_alias + '}Run();', diagnostic='shared borrow is still active')
+check('release-after-branch', rules + choose + 'Run(first:bool):void {' + owners + view +
+      'if(first) {' + print_result + '} else {' + print_result + '}' + write_origins + '}Run(false);', '42\n84')
+check('release-after-loop', 'using Nemerle.Imperative;' + rules + choose + 'Run():void {' + owners + view +
+      'mutable i=0; while(i<2) {' + print_result + 'i++;}' + write_origins + '}Run();', '42\n42\n84')
+check('loop-back-edge-keeps-loan', 'using Nemerle.Imperative;' + rules + choose + 'Run():void {' + owners + view +
+      'mutable i=0; while(i<2) {' + print_result + 'left[0]=0;i++;}}Run();',
+      diagnostic='shared borrow is still active')
+check('finally-use-keeps-loan', rules + choose + 'Run():void {' + owners + view +
+      'try {left[0]=0;} finally {' + print_result + '}}Run();', diagnostic='shared borrow is still active')
 for origin in ('left', 'right'):
     check('write-conflict-' + origin, rules + choose + 'Run():void {' + owners + view +
           origin + '[0]=0;' + print_result + '}Run();', diagnostic='shared borrow is still active')
@@ -108,6 +128,8 @@ assert result.returncode == 0, result.stdout + result.stderr
 (work / 'producer.n').rename(work / 'producer.source')
 consumer = 'using producer; rule Owner {owned;} Run():void {' + owners + view
 check('DLL-choice', consumer + print_result + '}Run();', '42', library=True)
+check('DLL-last-use-releases-origins', consumer + print_result + write_origins + '}Run();',
+      '42\n84', library=True)
 check('DLL-retains-both-origins', consumer + 'left[0]=0;' + print_result + '}Run();',
       diagnostic='shared borrow is still active', library=True)
 check('DLL-single-CLR-result',
