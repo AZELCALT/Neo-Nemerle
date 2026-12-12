@@ -47,8 +47,8 @@ private_counter = ('sealed class PrivateCounter {private let Value[Owner]:int=41
                    '[Nemerle.Internal.BorrowedResult(0)] '
                    'public static Read(box[Reader]:PrivateCounter):int {box.Value}}')
 private_generic = private_exclusive.replace('PrivateBox', 'GenericPrivate[T]')
-private_volatile_box = private_exclusive.replace('PrivateBox', 'VolatilePrivateBox').replace('private decl', 'private volatile decl')
-private_volatile_counter = private_counter.replace('PrivateCounter', 'VolatilePrivateCounter').replace('private decl', 'private volatile decl')
+private_volatile_box = private_exclusive.replace('PrivateBox', 'VolatilePrivateBox').replace('private let', 'private volatile let')
+private_volatile_counter = private_counter.replace('PrivateCounter', 'VolatilePrivateCounter').replace('private let', 'private volatile let')
 property_box = ('sealed class PropertyBox {private let Data[Owner]:array[int]=array[40];'
                 'private let OtherData[Owner]:array[int]=array[2];'
                 'public Items:array[int] {get {Data}} public Other:array[int] {get {OtherData}}}')
@@ -131,11 +131,11 @@ cases = [
      'let box[Owner]:PrivateCounter=PrivateCounter();'
      '{let view[Writer]:int=PrivateCounter.Borrow(box);_=System.Threading.Interlocked.Increment(ref view);}'
      '{let read[Reader]:int=PrivateCounter.Read(box);System.Console.WriteLine(read);}', '42', None),
-    ('private-volatile-exclusive-rebind', private_exclusive.replace('private decl', 'private volatile decl') +
+    ('private-volatile-exclusive-rebind', private_exclusive.replace('private let', 'private volatile let') +
      'let box[Owner]:PrivateBox=PrivateBox();'
      '{let view[Writer]:array[int]=PrivateBox.Write(box);view=array[42];}'
      '{let read[Reader]:array[int]=PrivateBox.Read(box);System.Console.WriteLine(read[0]);}', '42', None),
-    ('private-volatile-native-address', private_counter.replace('private decl', 'private volatile decl') +
+    ('private-volatile-native-address', private_counter.replace('private let', 'private volatile let') +
      'let box[Owner]:PrivateCounter=PrivateCounter();'
      '{let view[Writer]:int=PrivateCounter.Borrow(box);_=System.Threading.Interlocked.Increment(ref view);}'
      '{let read[Reader]:int=PrivateCounter.Read(box);System.Console.WriteLine(read);}', '42', None),
