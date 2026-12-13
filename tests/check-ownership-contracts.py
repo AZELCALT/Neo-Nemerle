@@ -25,6 +25,28 @@ owned_resource = 'let x[Owner]:Resource=Resource(); '
 take_resource = 'static Take(value[Owner]:Resource):void {_=value;} '
 show_drops = 'System.Console.WriteLine(Resource.Drops);'
 cases = [
+    ('inferred-shared', 'Read(xs:array[int]):int {xs[0]}',
+     owner + 'let view[Reader]:array[int]=xs; System.Console.WriteLine(Read(view));', '42', None),
+    ('inferred-exclusive', 'Write(xs:array[int]):void {xs[0]+=1;}',
+     owner + 'Write(xs); System.Console.WriteLine(xs[0]);', '43', None),
+    ('inferred-ordinary-caller', 'Write(xs:array[int]):void {xs[0]=42;}',
+     'def raw=array[0];Write(raw);System.Console.WriteLine(raw[0]);', '42', None),
+    ('inferred-exclusive-blocks-shared', 'Write(xs:array[int]):void {xs[0]=0;}',
+     owner + 'let view[Reader]:array[int]=xs;Write(view);', None, 'exclusive borrow cannot be made from a shared borrow'),
+    ('inferred-conditional-write', 'Read(xs:array[int],update:bool):int {when(update) xs[0]=0;xs[0]}',
+     owner + 'let view[Reader]:array[int]=xs;_=Read(view,false);', None, 'exclusive borrow cannot be made from a shared borrow'),
+    ('inferred-scalar-field', 'sealed class Box {public Value:int;public this(value:int) {Value=value;}} ' +
+     'Read(box:Box):int {box.Value}',
+     'let box[Owner]:Box=Box(42);System.Console.WriteLine(Read(box));', '42', None),
+    ('inferred-use-is-per-argument', 'CopyFirst(target:array[int], source:array[int]):void {target[0]=source[0];}',
+     owner + 'CopyFirst(xs,xs);', None, 'exclusive borrow is still active'),
+    ('inferred-effect-capture-rejected', 'effect Ask {def ask():int;} ' +
+     'Read(xs:array[int]):int {xs[0]+perform Ask.ask()}',
+     owner + '_=handle {Read(xs)} with {Ask.ask(resume)=>resume(0)};', None, 'ownership-consuming call'),
+    ('inferred-closed-instance-method', 'sealed class Probe {public Read(xs:array[int]):int {xs[0]}}',
+     owner + 'System.Console.WriteLine(Probe().Read(xs));', '42', None),
+    ('inferred-open-dispatch-rejected', 'class Probe {public virtual Read(xs:array[int]):int {xs[0]}}',
+     owner + '_=Probe().Read(xs);', None, 'ownership-consuming call'),
     ('redundant-let-parameter', 'Read(let xs[Reader]:array[int]):int {xs[0]}', '', None, 'without a binding keyword'),
     ('old-decl-parameter', 'Read(decl xs[Reader]:array[int]):int {xs[0]}', '', None, 'without a binding keyword'),
     ('empty-parameter-policy', 'Read(xs[]:array[int]):int {xs[0]}', '', None, 'exactly one ownership policy'),
@@ -255,6 +277,8 @@ for name, declarations, body, expected, error in cases:
 library = work / 'borrowed.n'
 library.write_text('rule Owner {owned;} public rule Reader {shared;} public rule Writer {exclusive;}\n'
                    'public Read(xs[Reader]:array[int]):int {xs[0]}\n'
+                   'public InferredRead(xs:array[int]):int {xs[0]}\n'
+                   'public InferredWrite(xs:array[int]):void {xs[0]=42;}\n'
                    'public Write(xs[Writer]:array[int]):void {xs[0]=42;}\n'
                    '[Nemerle.Internal.BorrowedResult(0)] public Borrow(xs[Reader]:array[int]):array[int] {xs}\n'
                    '[Nemerle.Internal.BorrowedResult(0)] public BorrowExclusive(xs[Writer]:array[int]):array[int] {xs}\n'
@@ -274,6 +298,10 @@ result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:l
 assert result.returncode == 0, result.stdout + result.stderr
 library.rename(work / 'borrowed.source')
 for name, source, error in [
+    ('library-inferred-read', rules + 'using borrowed; Run():void {' + owner +
+     'let view[Reader]:array[int]=xs;System.Console.WriteLine(InferredRead(view));}Run();', None),
+    ('library-inferred-write', rules + 'using borrowed; Run():void {let xs[Owner]:array[int]=array[0];'
+     'InferredWrite(xs);System.Console.WriteLine(xs[0]);}Run();', None),
     ('library-read', rules + 'using borrowed; Run():void {' + owner + 'System.Console.WriteLine(Read(xs));} Run();', None),
     ('library-mask-input', 'using borrowed; System.Console.WriteLine(ReadForClr(array[42]));', None),
     ('library-mask-view', 'using borrowed; def xs=array[0]; def view=ViewForClr(xs); view[0]=42; System.Console.WriteLine(xs[0]);', None),
@@ -318,7 +346,7 @@ for line in subprocess.run(['dotnet', '--list-sdks'], capture_output=True, text=
     if candidate.exists():
         csc = candidate
 assert csc, 'the C# compiler is required to verify the ownership boundary'
-for call, accepted in [('borrowed.Read(new int[] {42})', False), ('borrowed.Take(42)', False), ('borrowed.Write(new int[] {42})', False), ('borrowed.Fresh()', False), ('borrowed.Borrow(new int[] {42})', False), ('borrowed.Bridge(42)', True)]:
+for call, accepted in [('borrowed.Read(new int[] {42})', False), ('borrowed.Take(42)', False), ('borrowed.Write(new int[] {42})', False), ('borrowed.Fresh()', False), ('borrowed.Borrow(new int[] {42})', False), ('borrowed.Bridge(42)', True), ('borrowed.InferredRead(new int[] {42})', True)]:
     source = work / 'Consumer.cs'
     statement = call if call.startswith('borrowed.Write') else 'System.Console.WriteLine(' + call + ')'
     source.write_text('public static class Consumer { public static void Main() { ' + statement + '; } }\n')
@@ -354,3 +382,23 @@ shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'OwnedMaskConsumer.runtimecon
 run = subprocess.run(['dotnet', str(work / 'OwnedMaskConsumer.dll')], capture_output=True, text=True, timeout=30)
 assert run.returncode == 0 and run.stdout.strip() == '42\n43\n2', run.stdout + run.stderr
 print('PASS: C# receives and disposes an owned result through an ordinary CLR mask', flush=True)
+
+producer = work / 'producer.n'
+consumer = work / 'main.n'
+consumer.write_text(rules + 'using producer; Run():int {' + owner +
+                    'let view[Reader]:array[int]=xs; Read(view)}\nSystem.Console.WriteLine(Run());\n')
+command = ['dotnet', str(tc / 'ncc.exe'), str(consumer), str(producer), '-launcher-', '-no-color',
+           '-out:' + str(work / 'program.dll'), '-target-references:' + str(tc / 'references'),
+           '-incremental:' + str(work / 'state')]
+for parallel, writes in [('-parallel-', False), ('-parallel', False),
+                         ('-parallel-', True), ('-parallel', False)]:
+    producer.write_text('public Read(xs:array[int]):int {' + ('xs[0]=0;' if writes else '') + 'xs[0]}\n')
+    result = subprocess.run(command + [parallel], capture_output=True, text=True, timeout=120)
+    diagnostic = result.stdout + result.stderr
+    if writes:
+        assert result.returncode != 0 and 'exclusive borrow cannot be made from a shared borrow' in diagnostic, diagnostic
+    else:
+        assert result.returncode == 0, diagnostic
+        run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
+print('PASS: inferred borrows recheck a changed callee in serial, parallel, and incremental builds', flush=True)

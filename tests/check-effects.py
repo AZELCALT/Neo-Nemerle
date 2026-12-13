@@ -17,6 +17,27 @@ shutil.copy2(tc / 'Nemerle.dll', work / 'Nemerle.dll')
 shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'program.runtimeconfig.json')
 main = work / 'main.n'
 cases = [
+    ('named-region-array', r'Answer():int \ effect{} {region scratch {def a=array[41] @ scratch;a[0]+=1;a[0]}} System.Console.WriteLine(Answer());', '42', None),
+    ('named-region-nested', r'Answer():int \ effect{} {region outer {def a=array[40] @ outer;region inner {def b=array[1] @ inner;def c=array[1] @ outer;a[0]+=b[0]+c[0];}a[0]}} System.Console.WriteLine(Answer());', '42', None),
+    ('named-region-shadowed', r'Answer():int \ effect{} {region r {def a=array[40] @ r;region r {def b=array[2] @ r;a[0]+=b[0];}a[0]}} System.Console.WriteLine(Answer());', '42', None),
+    ('named-region-unknown', 'Answer():int {region r {def a=array[42] @ wrong;a[0]}}', None, 'unknown region: wrong'),
+    ('named-region-unbound', 'Make():array[int] {region r {array[42] @ r}}', None, 'bound directly to a local'),
+    ('named-region-captured-allocator', 'Make():void->int {region r {fun() {def a=array[42] @ r;a[0]}}}',
+     None, 'closure cannot allocate storage in a region outside its body'),
+    ('named-region-ordinary-array-state', r'Answer():int \ effect{} {region r {def a=array[42];a[0]}}',
+     None, 'declared effect'),
+    ('named-region-helper', r'Bump(a:RegionArray[int,r]):void {a[0]+=1;} Answer():int \ effect{} '
+     '{region scratch {def a=array[41] @ scratch;Bump(a);a[0]}} System.Console.WriteLine(Answer());', '42', None),
+    ('named-region-helper-ordinary-argument', 'Bump(a:RegionArray[int,r]):void {a[0]+=1;} Bump(array[41]);',
+     None, 'requires arguments from the same named region'),
+    ('named-region-helper-mixed-identities', 'Update(a:RegionArray[int,r],b:RegionArray[int,r]):void {a[0]+=b[0];} '
+     'Run():void {region outer {def a=array[41] @ outer;region inner {def b=array[1] @ inner;Update(a,b);}}}Run();',
+     None, 'requires arguments from the same named region'),
+    ('named-region-helper-escape', 'mutable saved:array[int]; Save(a:RegionArray[int,r]):void {saved=a;}',
+     None, 'direct access to one region'),
+    ('named-region-helper-method-group', 'Bump(a:RegionArray[int,r]):void {a[0]+=1;} '
+     'Run():void {def action:array[int]->void=Bump;action(array[41]);}Run();',
+     None, 'a region helper '),
     ('region-local-array', r'Answer():int \ effect{} {region {def scratch=array[41];scratch[0]+=1;scratch[0]}} System.Console.WriteLine(Answer());', '42', None),
     ('region-array-length', r'Answer():int \ effect{} {region {def scratch=array[41];scratch[0]+scratch.Length}} System.Console.WriteLine(Answer());', '42', None),
     ('region-nested', r'Answer():int \ effect{} {region {def x=array[40];region {def y=array[1];x[0]+=y[0];}x[0]+1}} System.Console.WriteLine(Answer());', '42', None),
@@ -291,6 +312,7 @@ effect PrivateIO {IO}
 public effect PublicIO {PrivateIO + (State & Throw)}
 public Log():void \ effect{PublicIO} { System.Console.WriteLine(42); }
 public interface IMasked { Log():void \ effect{PublicIO}; }
+public Bump(values:RegionArray[int,r]):void { values[0] += 1; }
 ''')
 compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(mask_lib), '-target:library',
                            '-out:' + str(work / 'effects_masks.dll'),
@@ -324,3 +346,32 @@ for effect, accepted in [('IO', True), ('', False)]:
     if not accepted:
         assert 'declared effect' in diagnostic, diagnostic
 print('PASS: abstract mask contracts survive separate compilation', flush=True)
+
+regional_consumer = r'''
+using effects_masks;
+Answer():int \ effect{}
+{
+  region scratch {
+    def values = array[41] @ scratch;
+    Bump(values);
+    values[0]
+  }
+}
+System.Console.WriteLine(Answer());
+'''
+main.write_text(regional_consumer)
+compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(main), '-r:' + str(work / 'effects_masks.dll'),
+                           '-out:' + str(work / 'program.dll'), '-launcher-',
+                           '-target-references:' + str(tc / 'references'), '-no-color'],
+                          capture_output=True, text=True, timeout=120)
+assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=30)
+assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
+print('PASS: a named region discharges a checked helper effect across a DLL', flush=True)
+if (tc / 'nscript.exe').exists():
+    script = work / 'region_consumer.ns'
+    script.write_text('[assembly: DependsOn("effects_masks.dll")]\n' + regional_consumer)
+    run = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), '--no-cache'],
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
+    print('PASS: a named region discharges a checked helper effect across a DLL as a script', flush=True)

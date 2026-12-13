@@ -122,10 +122,9 @@ run = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True,
 assert run.returncode == 0 and run.stdout.strip() == '42', run.stdout + run.stderr
 print('PASS: rules imported from compiled library', flush=True)
 
-# An ordinary CLR signature does not prove that a callee consumes ownership
-# safely. Keep that boundary closed until ownership call contracts are wired.
+# An inferred borrow cannot allow a callee to retain the argument.
 callee = work / 'unqualified_calls.n'
-callee.write_text('public Sink(value:array[int]):void { value[0]=0; }\n')
+callee.write_text('mutable retained:array[int]; public Sink(value:array[int]):void { retained=value; }\n')
 result = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(callee), '-target:library',
                          '-out:' + str(work / 'unqualified_calls.dll'),
                          '-target-references:' + str(tc / 'references'), '-no-color'],

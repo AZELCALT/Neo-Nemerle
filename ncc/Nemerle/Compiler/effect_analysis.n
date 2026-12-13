@@ -15,6 +15,7 @@ using Nemerle.Compiler.effect_unification;
 using Nemerle.Compiler.effect_types;
 using Nemerle.Compiler.effect_generic_metadata;
 using Nemerle.Compiler.effect_type_metadata;
+using Nemerle.Compiler.effect_regions;
 using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.fixed_type;
 using Nemerle.Compiler.type_var;
@@ -536,17 +537,18 @@ internal sealed class EffectAnalysis
     }
   }
 
-  Summarize(body : TExpr, freshThis : bool = false, regional : SCG.HashSet[TExpr] = null) : EffectTerm
+  Summarize(body : TExpr, freshThis : bool = false, regional : RegionUses = null) : EffectTerm
   {
     mutable terms : list[EffectTerm] = [];
     def comparisons : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    def regionTargets : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
     _=body.Walk(node=>
     {
       match(node)
       {
         | TExpr.DebugInfo(inner,_) when node.IsEffectRegion =>
           manager.Incremental?.OnUserMacro();
-          terms ::= Summarize(inner,freshThis,Nemerle.Compiler.effect_regions.EffectRegions.Check(inner,regional));
+          terms ::= Summarize(inner,freshThis,Nemerle.Compiler.effect_regions.EffectRegions.Check(inner,regional,node.RegionIdentity));
           node
         | TExpr.HandleEffect(protectedBody,clauses) =>
           when(clauses.IsEmpty || clauses.Exists(clause=>clause.Header==null))
@@ -582,8 +584,16 @@ internal sealed class EffectAnalysis
             terms ::= At(EffectTerm.Require(DescribeCallable(value),ExpressionType(value),local.Type),value.Location);
           when(!local.IsMutable && IsCallable(local.Type)) callableAliases[local]=DescribeCallable(value);
           null
-        | TExpr.Call when node.IsOwnershipBookkeeping || regional!=null && regional.Contains(node) => null
+        | TExpr.Call when node.IsOwnershipBookkeeping || regional!=null && regional.Accesses.Contains(node) => null
         | TExpr.Call(func, arguments, _) | TExpr.SelfTailCall(func, arguments) =>
+          def regionParameters=EffectRegions.RegionParameters(
+            Nemerle.Compiler.ownership_contracts.OwnershipContracts.For(manager).CalledMethod(func));
+          unless(regionParameters.IsEmpty)
+          {
+            _=regionTargets.Add(Nemerle.Compiler.ownership.Ownership.Strip(func));
+            when(regional==null || !regional.Calls.Contains(node))
+              Message.Error(node.Location,"a region helper requires arguments from the same named region");
+          }
           def nullComparison=NullComparison(func,arguments,comparisons);
           // T2 introduces calls such as property setters after overload typing.
           // Their new arguments need not carry Parm.required_type, but the
@@ -621,7 +631,9 @@ internal sealed class EffectAnalysis
             | TExpr.OpCode(name) =>
               when((name=="==.ref" || name=="!=.ref") && !arguments.Exists(argument=>NullLiteral(argument.expr)))
                 terms ::= At(EffectTerm.Atom("State"),node.Location);
-            | _ => terms ::= At(EffectTerm.Apply(DescribeCallable(func),arguments.Map(argument=>DescribeCallable(argument.expr))),node.Location);
+            | _ =>
+              def applied=EffectTerm.Apply(DescribeCallable(func),arguments.Map(argument=>DescribeCallable(argument.expr)));
+              terms ::= At(if(regional!=null && regional.Discharged.Contains(node)) EffectTerm.Remove(applied,"State") else applied,node.Location);
           }
           match(func,node.Type.Hint)
           {
@@ -639,6 +651,10 @@ internal sealed class EffectAnalysis
           }
           null
         | TExpr.Throw => terms ::= At(EffectTerm.Atom("Throw"),node.Location); null
+        | TExpr.StaticRef(_,method is IMethod,_) | TExpr.MethodRef(_,method,_,_) =>
+          when(!regionTargets.Contains(node) && !EffectRegions.RegionParameters(method).IsEmpty)
+            Message.Error(node.Location,"a region helper must be called directly");
+          null
         | TExpr.Array(values,_) =>
           match(ExpressionHint(node))
           {
@@ -676,14 +692,14 @@ internal sealed class EffectAnalysis
           match(target)
           {
             | TExpr.LocalRef(local) when !local.InClosure && !ByReference(local) => ();
-            | _ when regional!=null && regional.Contains(Nemerle.Compiler.ownership.Ownership.Strip(target)) => ();
+            | _ when regional!=null && regional.Accesses.Contains(Nemerle.Compiler.ownership.Ownership.Strip(target)) => ();
             | _ => terms ::= At(EffectTerm.Atom("State"),node.Location);
           }
           null
         | TExpr.LocalRef(local) when local.IsMutable && local.InClosure
             && (local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable") || ByReference(local) =>
           terms ::= At(EffectTerm.Atom("State"),node.Location); null
-        | TExpr.ArrayIndexer when regional!=null && regional.Contains(node) => null
+        | TExpr.ArrayIndexer when regional!=null && regional.Accesses.Contains(node) => null
         | TExpr.ArrayIndexer | TExpr.PointerIndexer => terms ::= At(EffectTerm.Atom("State"),node.Location); null
         | TExpr.StaticRef(_, field is IField, _) | TExpr.FieldMember(_, field) when field.IsMutable =>
           terms ::= At(EffectTerm.Atom("State"),node.Location); null

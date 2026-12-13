@@ -92,6 +92,56 @@ Access to external storage and ordinary IO and throw effects still count.
 Potentially resumable calls conservatively keep the region's state effect.
 The CLR manages the array's memory as usual.
 
+Use `region name { ... }` to name a region and `array[...] @ name` to
+associate an allocation with it. Leave a space after `@` and bind the fresh
+array directly to a local.
+Within a named block, an ordinary array allocation keeps its ordinary
+`State` effect. Nested scopes can use an enclosing region's name. Reusing
+a name inside a nested region selects the inner region.
+
+```nemerle
+Answer():int \ effect{}
+{
+  region scratch {
+    def values = array[41] @ scratch;
+    values[0] += 1;
+    values[0]
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+```
+
+Pass the array to a helper with a region-qualified parameter. The name
+`r` in the signature stands for the caller's region. If several
+parameters use `r`, their arguments must come from the same region.
+
+```nemerle
+Bump(values:RegionArray[int,r]):void { values[0] += 1; }
+
+Answer():int \ effect{}
+{
+  region scratch {
+    def values = array[41] @ scratch;
+    Bump(values);
+    values[0]
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+```
+
+The compiler checks the helper's direct reads and writes and rejects access
+that could retain the array or reach outside its region. The caller can
+discharge the helper's `State` effect when that region closes. The helper
+uses an ordinary CLR array parameter.
+
 ## Effects belong to callable types too
 
 `int -> int` describes arguments and results. Add a qualification to constrain
