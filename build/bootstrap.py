@@ -14,6 +14,7 @@ A compile whose inputs did not change is reused from ~/.cache/nemerle/build (bui
 compiles everything again.
 """
 import argparse
+import filecmp
 import os, pathlib, re, shutil, subprocess, sys, time
 from tooling import artifact_path, remove_readonly_tree
 
@@ -116,7 +117,13 @@ if os.name == 'nt':
     ensure_windows_codedom(seed)
 step('platform', [py, build / 'build-coreclr-platform.py', '--toolchain', seed, '--references', refs])
 # 2. compiler, two stages from the seed
-text = step('compiler', [py, build / 'build-coreclr-toolchain.py', '--bootstrap', seed, '--references', refs])
+compiler_command = [py, build / 'build-coreclr-toolchain.py', '--bootstrap', seed, '--references', refs]
+pinned_compiler = repo / 'boot/coreclr/Nemerle.Compiler.dll'
+if pinned_compiler.is_file() and filecmp.cmp(seed / 'Nemerle.Compiler.dll', pinned_compiler, shallow=False):
+    # The pinned compiler needs the macros shipped with it for stage one.
+    # Match the compiler by content because the installer copies the seed.
+    compiler_command += ['--early-macros', seed / 'Nemerle.Macros.dll']
+text = step('compiler', compiler_command)
 stage2 = artifact_path(text, 'Verified CoreCLR source toolchain: ').parent
 shutil.copytree(stage2, toolchain)
 if not (toolchain / 'references').exists(): shutil.copytree(boot / 'references', toolchain / 'references')
