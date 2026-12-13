@@ -1,17 +1,73 @@
 using Nemerle.Compiler;
 using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
 using Nemerle.Compiler.Parsetree;
 using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.expr_walker;
 using Nemerle.Compiler.fixed_type;
 using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.ownership_contracts;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
 using Nemerle.Compiler.Utility;
 using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
 
+internal sealed class RegionUses
+{
+  public Accesses : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  public Calls : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  public Discharged : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+}
+
+internal sealed class RegionSignature
+{
+  public Parameters : list[string];
+  public this(parameters : list[string]) { Parameters=parameters; }
+}
+
 internal module EffectRegions
 {
+  signatures : System.Runtime.CompilerServices.ConditionalWeakTable[IMethod,RegionSignature]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public RegionParameters(method : IMethod) : list[string]
+  {
+    when(method==null || !method.GetParameters().Exists(parameter=>parameter.Type.Hint is Some(FixedType.Array))) return [];
+    signatures.GetValue(method, fun(key : IMethod)
+    {
+      def slots=match(ManagerClass.Instance.CoreEnv.LookupType(["Nemerle","Internal","RegionParameterAttribute"]))
+      {
+        | Some(marker) =>
+          match(key)
+          {
+            | source is MethodBuilder =>
+              source.Header.Parameters.Map(parameter=>
+                match(parameter.modifiers.FindAttributesWithArgs(marker,source.GlobalEnv))
+                {
+                  | [(_, [PExpr.Literal(Literal.String(name))])] => name
+                  | _ => null
+                })
+            | _ when !(marker is TypeBuilder) =>
+              def handle=key.GetMethodBase();
+              if(handle==null) []
+              else Nemerle.Collections.NList.FromArray(handle.GetParameters()).Map(parameter=>
+              {
+                foreach(attribute in parameter.GetCustomAttributesData())
+                  when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+                    return attribute.ConstructorArguments[0].Value :> string;
+                null
+              })
+            | _ => []
+          }
+        | _ => []
+      };
+      RegionSignature(if(slots.Exists(slot=>slot!=null)) slots else [])
+    }).Parameters
+  }
+
   ScratchArray(value : TExpr) : bool
   {
     when(!(Ownership.Strip(value) is TExpr.Array)) return false;
@@ -33,15 +89,50 @@ internal module EffectRegions
     }
   }
 
-  public Check(body : TExpr, inherited : SCG.HashSet[TExpr]) : SCG.HashSet[TExpr]
+  Allocation(value : TExpr) : TExpr
+  {
+    match(value)
+    {
+      | TExpr.DebugInfo when value.RegionIdentity!=null && !value.IsEffectRegion => value
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => Allocation(inner)
+      | _ => null
+    }
+  }
+
+  public Check(body : TExpr, inherited : RegionUses, identity : string) : RegionUses
   {
     def arrays : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
+    def allocations : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     ExprWalker().Walk(body,info=>
       match(info.Node)
       {
-        | _ is PExpr | _ is TFunHeader => info.Skip();
-        | TExpr.DebugInfo as node when node.IsEffectRegion => info.Skip();
-        | TExpr.DefValIn(local,value,_) when ScratchArray(value) => arrays[local]=value;
+        | _ is PExpr => info.Skip();
+        | function is TFunHeader =>
+          when(identity!=null && function.TypedBody!=null)
+            ExprWalker().Walk(function.TypedBody, inner=>
+              match(inner.Node)
+              {
+                | _ is PExpr => inner.Skip();
+                | TExpr.DebugInfo as node when !node.IsEffectRegion && node.RegionIdentity==identity =>
+                  Message.Error(node.Location,"a closure cannot allocate storage in a region outside its body");
+                | _ => ();
+              });
+          info.Skip();
+        | TExpr.DebugInfo as node when node.IsEffectRegion && identity==null => info.Skip();
+        | TExpr.DefValIn(local,value,_) =>
+          def allocation=Allocation(value);
+          if(identity==null)
+          {
+            when(allocation==null && ScratchArray(value)) arrays[local]=value;
+          }
+          else when(allocation!=null && allocation.RegionIdentity==identity && ScratchArray(value))
+          {
+            _=allocations.Add(allocation);
+            arrays[local]=value;
+          }
+        | TExpr.DebugInfo as node when identity!=null && !node.IsEffectRegion && node.RegionIdentity==identity =>
+          unless(allocations.Contains(node))
+            Message.Error(node.Location,"region storage requires a fresh scalar array bound directly to a local");
         | _ => ();
       });
     when(arrays.Count==0) return inherited;
@@ -56,6 +147,7 @@ internal module EffectRegions
     }
     def invalid : SCG.HashSet[LocalValue]=SCG.HashSet();
     def accesses : SCG.Dictionary[TExpr,LocalValue]=SCG.Dictionary.[TExpr,LocalValue](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    def calls : SCG.Dictionary[TExpr,list[LocalValue]]=SCG.Dictionary.[TExpr,list[LocalValue]](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     def escape(local : LocalValue, location : Location) : void
     {
       when(invalid.Add(local))
@@ -86,10 +178,28 @@ internal module EffectRegions
             info.Skip();
             foreach(argument in arguments) info.Walk(argument.expr);
           }
-          else match(Ownership.Strip(function))
+          else
           {
-            | TExpr.OpCode => ();
-            | _ => canSuspend=true;
+            mutable manager=ManagerClass.Instance;
+            def method=OwnershipContracts.For(manager).CalledMethod(function);
+            def slots=if(identity==null) [] else RegionParameters(method);
+            if(!slots.IsEmpty && arguments.Length==slots.Length &&
+               Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).HasRegionProof(method))
+            {
+              def pairs=Nemerle.Collections.NList.Map2(slots,arguments,(slot,argument)=>(slot,argument.expr));
+              def sources=pairs.Filter(pair=>pair[0]!=null).Map(pair=>candidate(pair[1]));
+              when(sources.ForAll(source=>source!=null))
+              {
+                calls[node]=sources;
+                info.Skip();
+                match(Ownership.Strip(function))
+                { | TExpr.MethodRef(receiver,_,_,_) => info.Walk(receiver); | _ => (); }
+                foreach((slot,argument) in pairs) when(slot==null) info.Walk(argument);
+              }
+            }
+            else unless(Ownership.Strip(function) is TExpr.OpCode ||
+                        inherited!=null && inherited.Calls.Contains(node))
+              canSuspend=true;
           }
         | argument is Parm when argument.kind!=ParmKind.Normal =>
           match(Ownership.Strip(argument.expr))
@@ -104,10 +214,21 @@ internal module EffectRegions
         | _ => ();
       });
     // Unknown calls and handlers can retain and replay the current frame.
-    when(canSuspend) return inherited;
-    def allowed=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-    when(inherited!=null) allowed.UnionWith(inherited);
-    foreach(entry in accesses) unless(invalid.Contains(entry.Value)) _=allowed.Add(entry.Key);
+    def allowed=RegionUses();
+    when(inherited!=null)
+    {
+      allowed.Accesses.UnionWith(inherited.Accesses);
+      allowed.Calls.UnionWith(inherited.Calls);
+      allowed.Discharged.UnionWith(inherited.Discharged);
+    }
+    foreach(entry in calls)
+      when(entry.Value.ForAll(source => !invalid.Contains(source)))
+      {
+        _=allowed.Calls.Add(entry.Key);
+        unless(canSuspend) _=allowed.Discharged.Add(entry.Key);
+      }
+    unless(canSuspend)
+      foreach(entry in accesses) unless(invalid.Contains(entry.Value)) _=allowed.Accesses.Add(entry.Key);
     allowed
   }
 }

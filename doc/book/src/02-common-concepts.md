@@ -601,6 +601,15 @@ write through it, store it in an unqualified binding, return it, or capture it i
 an escaping function. The caller can use its original binding again after the
 call, including when an exception unwinds the call.
 
+An ordinary managed function can also borrow a checked argument for a call
+when the compiler proves the parameter stays inside the function. Direct
+reads of scalar array elements or fields require shared access. Writes
+require exclusive access. An inferred access summary is available to
+Nemerle callers through compiled library metadata. Callers with ordinary
+arguments use the same CLR method as before. Use explicit policies for
+ownership transfers, borrowed results, and calls where the compiler cannot
+prove how the callee uses the argument.
+
 ```nemerle
 rule Owner { owned; }
 rule Reader { shared; }
