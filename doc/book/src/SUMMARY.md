@@ -11,6 +11,7 @@
 - [Files are modules](07-files-and-modules.md)
 - [Errors](08-errors.md)
 - [Macros](09-macros.md)
+- [The standard library and macros](16-standard-library.md)
 - [Grammars and spaces](10-grammars.md)
 - [Scripts](11-scripts.md)
 - [Working with .NET](12-dotnet.md)
@@ -19,3 +20,4 @@
 - [Language facilities: intended behavior and implementation status](14-language-facilities.md)
 
 [Appendix: syntax at a glance](appendix-syntax.md)
+[Appendix: coming from classic Nemerle](appendix-classic.md)

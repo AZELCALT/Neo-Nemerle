@@ -47,6 +47,31 @@ foreach (shape in [Shape.Circle(1.0), Shape.Rectangle(2.0, 3.0)])
 - **Classic Nemerle stays Nemerle.** Only `namespace` blocks and `partial` are gone; everything else of the classic
   language works. Where the compiler behaves differently from classic Nemerle in other ways, that's treated as a bug.
 
+## What's in the language
+
+Everything classic Nemerle had, plus what this revival adds. Each item links to its chapter of the book.
+
+- **The classic language:** type inference, variants and pattern matching, functions as values, classes and
+  interfaces, macros and quasi-quotation, and the [standard library and macros](doc/book/src/16-standard-library.md)
+  (collections, contracts, `[Memoize]`, `regexp match`, `late` and the rest). Classic code mostly compiles as it
+  is; [coming from classic Nemerle](doc/book/src/appendix-classic.md) lists what changed.
+- **[Files are modules](doc/book/src/07-files-and-modules.md):** a file is its namespace, with `register` for
+  logical folders, folder modules, `mask` groups, visibility and `extend` for adding to a type.
+- **[Grammars and spaces](doc/book/src/10-grammars.md):** Nitra grammars inside the language, with scopes and dials
+  connecting a space to the program.
+- **[Scripts](doc/book/src/11-scripts.md):** `.ns` files with dependencies declared in the header, a REPL, and an
+  API to embed scripting in an application.
+- **[Working with .NET](doc/book/src/12-dotnet.md):** C# nullable, `init`, `required`, records, `ref`/`in`, spans,
+  extension members and `async`/`await`; output for .NET 10, `netstandard` and .NET Framework 4.8.
+- **Values of several types:** a `mutable` whose type follows the program's flow
+  ([Common concepts](doc/book/src/02-common-concepts.md#values-of-several-types)).
+- **[Effects and handlers](doc/book/src/15-effects.md):** effect contracts on functions, effect masks, regions for
+  local mutation, and algebraic operations with `perform` and `handle`.
+- **Ownership, snapshots and synchronization** (opt-in, in progress): `let x[Policy] : T` bindings with owned,
+  shared, exclusive and immutable policies, borrow checking across calls, `copy` snapshots and automatic scope
+  guards for shared state. [Common concepts](doc/book/src/02-common-concepts.md#ownership-qualified-locals) teaches
+  them and [Language facilities](doc/book/src/14-language-facilities.md) gives their status.
+
 ## Install
 
 Clone the repository and run the installer for your system. On Windows it installs a missing **.NET 10 runtime**
@@ -141,15 +166,17 @@ program, with `Nemerle.dll` and its references, in `out/`. See [Projects](doc/bo
 
 ## Learn more
 
-- **[The Nemerle Book](doc/book/src/SUMMARY.md):** the language from the ground up, from values and functions to
-  pattern matching, files as modules, macros, grammars and scripts. Every example in it is compiled and tested.
+- **[The Nemerle Book](doc/book/src/SUMMARY.md):** the language from the ground up: values and functions, pattern
+  matching, files as modules, the standard macros, grammars, scripts, .NET interop, projects, effects and ownership.
+  Every example in it is compiled and tested.
   Build HTML with `python3 build/build-book.py` (Windows: `py -3 build/build-book.py`); it uses a verified prebuilt
   mdBook executable, with no Rust or Cargo installation. See the [book build instructions](doc/book/README.md).
 - **[CHANGELOG.md](CHANGELOG.md):** what this revival changed compared with upstream Nemerle.
 - **Reference notes:**
   - [doc/FILE-MODULES.md](doc/FILE-MODULES.md) for files as modules;
   - [doc/CONTINUATION.md](doc/CONTINUATION.md) for the continuation section;
-  - [scripting/README.md](scripting/README.md) for the scripting API.
+  - [scripting/README.md](scripting/README.md) for the scripting API;
+  - [doc/GAPS.md](doc/GAPS.md) for what is known to be missing or unfinished.
 
 ## Building from source
 

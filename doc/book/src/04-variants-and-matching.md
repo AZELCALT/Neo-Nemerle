@@ -214,8 +214,7 @@ found at 1
 not there
 ```
 
-Match on a value whose type is `option[T]`, such as a parameter or a return value. A bare `Some(5)` has the narrower
-type `Some[int]`, so a `None` case wouldn't fit it.
+A bare `Some(5)` has the narrower type `Some[int]`. A match on it may still list a `None` case, which then never runs.
 
 ## Variants with members
 

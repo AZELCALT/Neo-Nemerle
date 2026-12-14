@@ -184,6 +184,9 @@ work there (a class `a` beside a namespace `a` would be error CS0434 in C#).
 | `hidden` | the same file, and the modules of the folder of its name (below) |
 | `private` | the same file (inside a mask: the mask) |
 
+The table is for what a file declares at its top level. Inside a class, struct or variant the classic rule holds: a
+member without a modifier is private, and `public`, `protected`, `internal` and `private` mean what they do in C#.
+
 ```nemerle,fail
 // file: vault.n
 public Open() : string { "open" }
