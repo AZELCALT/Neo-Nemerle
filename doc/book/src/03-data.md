@@ -179,6 +179,23 @@ WriteLine(Total([2, 3, 5, 7]))        // an array parameter: `[...]` builds the 
 17
 ```
 
+The same goes for a span or a .NET collection that can be built from a sequence, such as `List[T]`, `HashSet[T]`,
+`Queue[T]` or `ReadOnlySpan[T]`:
+
+```nemerle
+using System.Collections.Generic;
+
+def names : List[string] = ["ada", "alan"];
+def unique : HashSet[int] = [1, 1, 2];
+System.Console.WriteLine($"$(names.Count) $(unique.Count)")
+```
+
+```text
+2 2
+```
+
+When an overloaded method takes either a `list` or another collection, a `[...]` argument picks the `list` overload.
+
 ## Strings
 
 Strings are .NET strings. A `$` in front of a string literal turns on interpolation: `$name` inserts a variable, and

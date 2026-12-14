@@ -36,6 +36,8 @@ computing
 123
 ```
 
+[The standard library and macros](16-standard-library.md) lists every standard macro and the module that opens it.
+
 ## Writing a macro
 
 A macro is declared with `macro` in a library that references `Nemerle.Compiler.dll`. Its body builds code with a

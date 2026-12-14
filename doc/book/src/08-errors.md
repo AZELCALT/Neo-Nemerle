@@ -195,3 +195,6 @@ WriteLine(Average([1.0, 2.0, 6.0]))
 ```text
 3
 ```
+
+`requires`, `ensures` and `[Invariant]` state the checks of a whole function or class, and `[NotNull]` those of a
+parameter: see [Contracts](16-standard-library.md#contracts-requires-ensures-invariant-notnull).
