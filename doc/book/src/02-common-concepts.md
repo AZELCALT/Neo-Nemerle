@@ -75,6 +75,127 @@ A name keeps its kind: a `def` is not bound again as a `mutable`, nor the other 
 without a type can even be given a value of another type later; that comes at the end of this chapter, in
 [Values of several types](#values-of-several-types).
 
+## Three kinds of binding
+
+Nemerle has three ways to bind a name, from the loosest to the strictest:
+
+| | `def` | `mutable` | `let x[Policy] : T` |
+|---|---|---|---|
+| Can be assigned again | no | yes | yes, a value of `T` |
+| Type | its value's, fixed | follows the program: may change with each assignment | always written, fixed |
+| Binding the name again | allowed, also with another type (hides the old one) | allowed, with a warning | allowed, with a warning |
+| Ownership | ordinary .NET reference | ordinary .NET reference | checked: moves, borrows and cleanup follow the policy |
+| Where | anywhere | anywhere | inside a function or block |
+
+A `def` and a `mutable` or `let` of the same name are an error: a name keeps its kind. The first two are classic
+Nemerle; the next sections show the details of `def` and `mutable`.
+
+`def` is rebinding, not changing. Each `def` makes a new name that hides the old one, and code that saw the old one
+keeps it:
+
+```nemerle
+using System.Console;
+
+def x = 10;
+def before = () => x;
+def x = "ten";
+WriteLine(before());
+WriteLine(x)
+```
+
+```text
+10
+ten
+```
+
+A `mutable` without a type is one name whose value may change type. The compiler follows the code and knows which
+type it has at each point ([Values of several types](#values-of-several-types)):
+
+```nemerle
+using System.Console;
+
+mutable value = 42;
+WriteLine(value + 1);
+value = "forty-two";
+WriteLine(value.ToUpper())
+```
+
+```text
+43
+FORTY-TWO
+```
+
+A `let` is the strict one: an *affine* binding. It always names a policy (`rule Owner { owned; }`) and a type, and
+the type never changes. An owned value has one owner at a time: passing it to a function that takes ownership moves
+it, and the old name can't be used after that. When its scope ends, an owned value that is `IDisposable` is disposed:
+
+```nemerle
+using System.Console;
+
+rule Owner { owned; }
+
+class Handle : System.IDisposable
+{
+  public Dispose() : void { WriteLine("closed") }
+}
+
+Run() : void
+{
+  let count[Owner] : int = 1;
+  count = count + 1;
+  WriteLine(count);
+  let handle[Owner] : Handle = Handle();
+  WriteLine("working")
+}
+
+Run()
+```
+
+```text
+2
+working
+closed
+```
+
+```nemerle,fail
+rule Owner { owned; }
+
+Run() : void
+{
+  let count[Owner] : int = 1;
+  count = "two"
+}
+
+Run()
+```
+
+```text
+expected int, got string
+```
+
+```nemerle,fail
+rule Owner { owned; }
+
+class Handle : System.IDisposable { public Dispose() : void { } }
+
+Take(h[Owner] : Handle) : void { _ = h }
+
+Run() : void
+{
+  let handle[Owner] : Handle = Handle();
+  Take(handle);
+  Take(handle)
+}
+
+Run()
+```
+
+```text
+ownership of `handle': moved on at least one path
+```
+
+The next section covers the policies (`owned`, `shared`, `exclusive`, `immutable`) and borrowing.
+
 ## Ownership-qualified locals
 
 A `rule` gives a name to one ownership policy. Its body contains exactly one of

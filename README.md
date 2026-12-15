@@ -63,8 +63,9 @@ Everything classic Nemerle had, plus what this revival adds. Each item links to 
   API to embed scripting in an application.
 - **[Working with .NET](doc/book/src/12-dotnet.md):** C# nullable, `init`, `required`, records, `ref`/`in`, spans,
   extension members and `async`/`await`; output for .NET 10, `netstandard` and .NET Framework 4.8.
-- **Values of several types:** a `mutable` whose type follows the program's flow
-  ([Common concepts](doc/book/src/02-common-concepts.md#values-of-several-types)).
+- **[Three kinds of binding](doc/book/src/02-common-concepts.md#three-kinds-of-binding):** `def` rebinds, a
+  `mutable` without a type follows the program's flow and may change type, and `let x[Policy] : T` is a strict affine
+  binding with a fixed type and ownership checks.
 - **[Effects and handlers](doc/book/src/15-effects.md):** effect contracts on functions, effect masks, regions for
   local mutation, and algebraic operations with `perform` and `handle`.
 - **Ownership, snapshots and synchronization** (opt-in, in progress): `let x[Policy] : T` bindings with owned,

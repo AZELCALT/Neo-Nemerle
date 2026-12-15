@@ -113,7 +113,10 @@ The same file runs without a build step:
 nscript run hello.n
 ```
 
-`nscript` compiles in memory, caches the result, and runs it. Chapter 11 covers scripts in depth.
+`nscript` compiles in memory, caches the result, and runs it. A script file usually ends in `.ns`. Like a program,
+it opens neighboring `.n` files with `using`; it also loads another script, with that script's own state, with
+`import name;` (for `name.ns`), and declares NuGet packages and DLLs in its header with
+`[assembly: DependsOn(...)]`. Chapter 11 covers scripts in depth.
 
 ## Where the source root is
 
