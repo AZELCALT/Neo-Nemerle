@@ -95,6 +95,20 @@ System.Console.WriteLine(defs.Old());
 System.Console.WriteLine(defs.x);
 """
     }, "8\nvisible"),
+    Case("module-void-binding", "module", {"main.n": """
+def x = System.Console.WriteLine("first");
+def _ = System.Console.WriteLine("second");
+Later() : void { x }
+Later();
+System.Console.WriteLine("third");
+"""}, "first\nsecond\nthird"),
+    Case("script-void-binding", "script", {"main.ns": """
+def x = System.Console.WriteLine("first");
+def _ = System.Console.WriteLine("second");
+Later() : void { x }
+Later();
+System.Console.WriteLine("third");
+"""}, "first\nsecond\nthird"),
     Case("module-top-level-closure", "module", {"main.n": """
 def x = 10;
 def earlier = () => x;

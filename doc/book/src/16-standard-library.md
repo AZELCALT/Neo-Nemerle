@@ -17,7 +17,7 @@ renamed when the library became file modules, because a macro module and a runti
 | `Nemerle.Imperative.GoTo` | same | `goto`, `label` |
 | `Nemerle.IOMacros` | `Nemerle.IO` | `printf`, `sprintf`, `fprintf`, `scanf`, `sscanf`, `fscanf`, `print`, `sprint` |
 | `Nemerle.UtilityMacros` | `Nemerle.Utility` | `[Accessor]`, `[FlagAccessor]`, `[ExtensionPattern]`, `ExpandEnv` |
-| `Nemerle.ExtensionsMacros` | `Nemerle.Extensions` | `[StructuralEquality]`, `[EqualsIgnore]`, `[LexicographicCompareTo]`, `<-` initializers, tuple helpers |
+| `Nemerle.ExtensionsMacros` | `Nemerle.Extensions` | `[StructuralEquality]`, `[EqualsIgnore]`, `[LexicographicCompareTo]`, `<-` initializers, anonymous classes, tuple helpers |
 | `NemerleMacros` | `Nemerle` | `[Memoize]`, `lazy`, `[Lazy]`, `[InheritConstructors]`, `[NotImplemented]`, `[Alias]`, `[OverrideObjectEquals]` |
 | `Nemerle.Assertions` | same | `requires`, `ensures`, `[Invariant]`, `expose`, `[NotNull]`, `[NotNullOrEmpty]` |
 | `Nemerle.DesignPatterns` | same | `[Singleton]`, `[ProxyPublicMembers]`, `[Aggregate]`, `[AbstractFactory]` |
@@ -330,7 +330,8 @@ True False
 
 A class compares by reference unless it says otherwise; so does a variant. `[StructuralEquality]` generates `Equals`,
 `GetHashCode` and `==` that compare the fields; `Ignore = [...]` or `[EqualsIgnore]` leaves some out.
-`[LexicographicCompareTo]` generates `CompareTo`, comparing field by field. `[OverrideObjectEquals]` on a typed
+`[StructuralHashCode]` alone generates only the `GetHashCode`. `[LexicographicCompareTo]` generates `CompareTo`,
+comparing field by field. `[OverrideObjectEquals]` on a typed
 `Equals(other : T)` adds the `Equals(object)` override that calls it:
 
 ```nemerle
@@ -350,6 +351,9 @@ variant Shape { | Circle { r : int } | Dot }
 [Record, LexicographicCompareTo]
 class Version { public Major : int; public Minor : int; }
 
+[Record, StructuralHashCode]
+class Key { public Name : string; public Slot : int; }
+
 class Box
 {
   public Value : int;
@@ -363,6 +367,7 @@ WriteLine(Money(5, "EUR") == Money(5, "USD"));
 WriteLine(Item(1, "first") == Item(1, "second"));
 WriteLine(Shape.Circle(1) == Shape.Circle(1));
 WriteLine(Version(1, 2).CompareTo(Version(1, 10)));
+WriteLine(Key("a", 1).GetHashCode() == Key("a", 1).GetHashCode());
 WriteLine(Box(1).Equals(Box(1) : object))
 ```
 
@@ -373,6 +378,32 @@ True
 True
 -1
 True
+True
+```
+
+### Anonymous classes
+
+`new (name = value, ...)` makes an object of a class the compiler writes for that list of field names, with
+read-only properties, structural `==`, `GetHashCode` and a `ToString`. `new [a, b] (x, y)` names the fields of values
+given in order:
+
+```nemerle
+using System.Console;
+using Nemerle.ExtensionsMacros;
+
+def ada = new (name = "ada", age = 36);
+WriteLine($"$(ada.name) is $(ada.age)");
+WriteLine(ada == new (name = "ada", age = 36));
+WriteLine(ada);
+def pair = new [first, second] (1, "two");
+WriteLine(pair.second)
+```
+
+```text
+ada is 36
+True
+{ name = ada, age = 36 }
+two
 ```
 
 ## Methods: `[Memoize]`, `[Lazy]`, `[Alias]`, `[NotImplemented]`
@@ -693,18 +724,26 @@ class Mailbox
   }
 }
 
+async Later() : System.Threading.Tasks.Task[string]
+{
+  await System.Threading.Tasks.Task.Yield();
+  "and from an async function"
+}
+
 def box = Mailbox();
 async box.Put("hello from the pool");
-WriteLine(box.Take())
+WriteLine(box.Take());
+WriteLine(Later().Result)
 ```
 
 ```text
 hello from the pool
+and from an async function
 ```
 
-That `async` is the classic expression form. In a file that opens `Nemerle.ConcurrencyMacros`, `async` cannot also
-start a function declaration, so keep [async functions](12-dotnet.md#async-functions) in other files, or use
-`System.Threading.Tasks.Task.Run` for pool work.
+That `async` is the classic expression form. Before a declaration or a lambda, `async` keeps its meaning of an
+[async function](12-dotnet.md#async-functions), also in a file that opens `Nemerle.ConcurrencyMacros`; classic's
+`async` method modifier is written `[Async]` there.
 
 ## Other macros
 
@@ -719,7 +758,3 @@ These need files or services outside an example, so they are listed only:
 | `[StringTemplateGroup]`, `s"..."` | `StringTemplate` | text templates as methods |
 | `[assembly: GeneratedAssemblyVersion("...")]` | `Nemerle.UtilityMacros` | an assembly version from environment values and the git revision |
 | `Macros.Symbol`, `ImplicitCTX()`, `[Hygienic]`, `pretty_print_expr` | `Nemerle.Macros` | helpers for writing macros |
-
-Two classic macros don't work at the moment: anonymous classes (`new (name = "ada", age = 36)`) fail with an unbound
-`_N_Anonymous_...` name, and `[StructuralHashCode]` on its own generates nothing (`[StructuralEquality]` includes a
-working `GetHashCode`).
