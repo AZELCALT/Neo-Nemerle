@@ -155,11 +155,11 @@ macro LexicographicCompareTo (t : TypeBuilder)
                      Inherited = false, AllowMultiple = false)]
 macro StructuralHashCode(tb : TypeBuilder)
 {
-  match (tb.LookupMember("GetHashCode"))
-  {
-  | [] => ()
-  | _  => Nemerle.Imperative.@Return(null);
-  }
+  // Only a GetHashCode the class declares itself is kept; object's inherited one is what this macro replaces.
+  def declared = tb.GetMethods(BindingFlags.Public %| BindingFlags.NonPublic %| BindingFlags.Instance
+                               %| BindingFlags.DeclaredOnly);
+  when (declared.Exists(m => m.Name == "GetHashCode" && m.GetParameters().IsEmpty))
+    Nemerle.Imperative.@Return(null);
   
   def fields = tb.GetFields(BindingFlags.Public %| BindingFlags.NonPublic %|
                             BindingFlags.Instance %| BindingFlags.DeclaredOnly);
@@ -365,6 +365,13 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
           }
       }
 
+      // The class built for the caller, named by the type itself: its namespace is the compiler's, not one the caller's
+      // file can see or name (files are modules), and a call of the type is its constructor, which infers the class's
+      // type arguments from the values.
+      private Constructor(ty : TypeInfo) : PT.PExpr {
+          PT.PExpr.TypedType(FixedType.Class(ty, []))
+      }
+
       public MakeNormalCtor(ctor_def : list[PT.PExpr]) : PT.PExpr {
           def fields = ctor_def.FoldRight([], fun(cd, acc) {
               def append_field_info(field_init) {
@@ -380,7 +387,7 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
               }
           });
           def ty = FindOrBuildClass(fields);
-          <[ $(AnonymousClassNamespace : usesite).$(ty.Name : usesite) ( ..$(fields.Map(f => f.Value) ) ) ]>
+          <[ $(Constructor(ty)) ( ..$(fields.Map(f => f.Value) ) ) ]>
       }
 
       public MakeTupleCtor(ctor_def : list[PT.PExpr], args : list[PT.PExpr]) : PT.PExpr {
@@ -398,11 +405,11 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
           def ty = FindOrBuildClass(fields);
           match(args, fields) {
               | ([], []) =>
-                  <[ $(AnonymousClassNamespace : usesite).$(ty.Name : usesite) ( ) ]>
+                  <[ $(Constructor(ty)) ( ) ]>
               | ([one], fields) when (0 < fields.Length) =>
-                  <[ $(AnonymousClassNamespace : usesite).$(ty.Name : usesite) ( $one ) ]>
+                  <[ $(Constructor(ty)) ( $one ) ]>
               | (many, fields) when (many.Length == fields.Length) =>
-                  <[ $(AnonymousClassNamespace : usesite).$(ty.Name : usesite) ( ..$many ) ]>
+                  <[ $(Constructor(ty)) ( ..$many ) ]>
               | _ =>
                   Nemerle.Compiler.MessageMacros.FatalError("Invalid argument list for anonymous class constructor specified.")
           }
@@ -453,7 +460,9 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
 
       private BuildClass(name : string, id : string, fields : list[FieldInfo]) : TypeInfo {
           def generic_args = fields.Map(f => <[ $(f.GenericArg : name) ]>);
-          def ty_name = <[ $(AnonymousClassNamespace : usesite).$(name : usesite) ]>;
+          // (the class names itself by its global path: its environment is the caller's file, which cannot see the
+          // namespace, while the global environment can)
+          def ty_name = <[ $(AnonymousClassNamespace : global).$(name : global) ]>;
           def ty_ref = match(fields) {
               | [] => ty_name
               | _ => <[ $ty_name [ ..$generic_args ] ]>
@@ -481,15 +490,17 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
 
               def attrs = AttributesAndModifiers(VisibilityAttribute %| NemerleModifiers.Sealed, [
                   <[ Record ]>,
-                  <[ StructuralHashCode ]>,
                   <[ System.Diagnostics.DebuggerDisplay( $(debugger_display_fmt : string), @Type = "<Anonymous Type>" )]> ]);
 
               def env = Manager.CoreEnv.EnterIntoNamespace([AnonymousClassNamespace]);
+              // (the class's name carries the namespace's environment, so the class's own code, such as its static
+              // initializer, resolves names there: with the caller's environment, a file module, it cannot see itself)
+              def class_name = PT.Name(name, Manager.MacroColors.UseColor, env);
               env.Define(match(fields) {
                   | [] =>
                       <[ decl:
                           ..$attrs
-                          class $(name : usesite) : $anonymous_ref, System.IEquatable[ $ty_ref ] {
+                          class $(class_name : name) : $anonymous_ref, System.IEquatable[ $ty_ref ] {
                               ..$members
                           }
                       ]>
@@ -497,12 +508,16 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
                       def generic_args_decl = fields.Map(f => PT.Splicable.Name(f.GenericArg));
                       <[ decl:
                           ..$attrs
-                          class $(name : usesite) [ ..$generic_args_decl ] : $anonymous_ref, System.IEquatable[ $ty_ref ] {
+                          class $(class_name : name) [ ..$generic_args_decl ] : $anonymous_ref, System.IEquatable[ $ty_ref ] {
                               ..$members
                           }
                       ]>
               })
           }
+          // From here on the members name the class by the type itself, over its own type parameters: a dotted name of
+          // the compiler's namespace is resolved as a value in expressions and patterns, where the caller's file cannot
+          // see it.
+          def ty_ref = PT.PExpr.TypedType(ty.GetMemType());
 
           // GetFields() implementation
           {
@@ -613,6 +628,14 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
               ]>);
           }
 
+          // GetHashCode: the fields' hashes combined (a class made while bodies are typed is past the phase of an attribute
+          // macro such as [StructuralHashCode], so it is written here)
+          {
+              def combine = fields.FoldLeft(<[ 17 ]>, (f, acc) =>
+                  <[ unchecked($acc * 31 + $(equality_comparer(PT.PExpr.Ref(f.GenericArg))).GetHashCode(this.$(f.FieldName : usesite))) ]>);
+              ty.Define(<[ decl: public override GetHashCode() : int { $combine } ]>);
+          }
+
           // Typed Equals implementation
           {
               def body = match(fields) {
@@ -648,7 +671,7 @@ macro CompilerMutable (_ : TypeBuilder, fld : ParsedField)
 
           // External anonymous classes implicit conversions
           foreach(ext_ty in external_anonymous_types) {
-              def ext_ty_name = <[ $(AnonymousClassNamespace : usesite).$(ext_ty.Name : usesite) ]>;
+              def ext_ty_name = <[ $(AnonymousClassNamespace : global).$(ext_ty.Name : global) ]>;
               def ext_ty_ref = match(fields) {
                   | [] => ext_ty_name
                   | _ => <[ $ext_ty_name [ ..$generic_args ] ]>
