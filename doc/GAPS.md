@@ -89,10 +89,11 @@ it violates the type system, the same way generic types were "not here yet" befo
 - **Owned values and handlers.** A handler takes them with `resume[Owner]`, which is called at most once. Open: a
   function value or an interface method that holds one across an effect it leaves to its caller. An `async` function
   cannot leave an effect to its caller at all. A value held across an `await` whose task never ends is not disposed of.
-- **Flix-inspired regions.** Named regions cover fresh scalar arrays, loops and branches, and helpers that read, write
-  or allocate in the caller's region and return the array. Open: storage other than scalar arrays, allocating with `@`
-  inside a loop body or a local function, and `State(r)` as an effect of its own. Today it is a checked label for
-  `State`, so a helper that also uses state outside its region keeps the whole effect.
+- **Flix-inspired regions.** Named regions cover fresh arrays of any element (struct element fields too), loops and
+  branches, `@` in loops and in local functions that are only called, and helpers that read, write or allocate in the
+  caller's region. `State(r)` is an effect of its own: a helper may do IO and other work, and the caller's region ends
+  only `State(r)`. Open: objects other than arrays as region storage (a class allocated `@ r`, method calls on a
+  struct element), and a helper with more than one region.
 - **Effects of .NET calls.** An ordinary .NET call counts as `IO`. Looking inside such calls is a later experiment.
 - **Testing.** Planned: random programs checked against an oracle, a comparison with `rustc`, and switching the
   checker's rules off one at a time to see which no test notices.

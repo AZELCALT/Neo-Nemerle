@@ -111,12 +111,17 @@ System.Console.WriteLine(Answer());
 42
 ```
 
-Bind a fresh array of scalar elements directly inside the region. Read or
-write its elements, in loops and branches too, and return computed values. Returning the array itself,
+Bind a fresh array directly inside the region. Read or write its elements, in
+loops and branches too, and return computed values. Returning the array itself,
 capturing it in a closure, or passing its storage by reference is an error.
 Access to external storage and ordinary IO and throw effects still count.
-Potentially resumable calls conservatively keep the region's state effect.
 The CLR manages the array's memory as usual.
+
+A call that can leave the region to an effect handler keeps the region's state
+effect, as the handler could resume it more than once: calling a function value,
+a function without a written effect, or one whose written effect has more than
+`IO`, `State` and `Throw`. A CLR method that is given no function counts as `IO`
+only, so a region can print.
 
 Use `region name { ... }` to name a region and `array[...] @ name` to
 associate an allocation with it. Leave a space after `@` and bind the fresh
@@ -196,13 +201,70 @@ System.Console.WriteLine(Answer());
 42
 ```
 
-Bind the returned array directly to a local, as any other allocation. `State(r)`
-says whose state the helper uses. It counts as `State` in formulas, and `r` has to
-be a region of the signature. Helpers may call other region helpers. A helper that
-also uses state outside its region keeps its whole `State` effect.
+Bind the returned array directly to a local, as any other allocation.
 
-Regions hold arrays of scalar elements. Allocating with `@` inside a loop body or a
-local function is an error.
+`State(r)` is an effect of its own: the state of the caller's region, and only
+that. `r` has to be a region of the signature. A helper may do other work too,
+and its caller's region ends only `State(r)`; the rest stays its effect:
+
+```nemerle
+Log(values:RegionArray[int,r]):void \ {State(r), IO}
+{
+  values[0] += 1;
+  System.Console.WriteLine(values[0]);
+}
+
+Answer():int \ IO
+{
+  region scratch {
+    def values = array[41] @ scratch;
+    Log(values);
+    values[0]
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+42
+```
+
+`\ State` does not cover `State(r)`, and `\ State(r)` allows no other state. A
+helper may call other helpers with its region's storage. It keeps that storage to
+itself: storing it, giving it to another call, or capturing it is an error.
+
+Regions hold arrays of any element. A field of a struct element (`a[i].X`) is the
+region's; what a reference element points to is not. `@` works in loops and in
+local functions that are only called; each pass allocates fresh storage:
+
+```nemerle
+[Record] struct Point { public mutable X:int; public mutable Y:int; }
+
+Sum(n:int):int \ {}
+{
+  region scratch {
+    mutable total = 0;
+    for (mutable i = 0; i < n; i++)
+    {
+      def points : array[Point] = array(2) @ scratch;
+      points[0].X = i;
+      points[1].Y += i;
+      total += points[0].X + points[1].Y;
+    }
+    total
+  }
+}
+System.Console.WriteLine(Sum(4));
+```
+
+```text
+12
+```
+
+A lambda, or a local function used as a value, cannot allocate in a region
+outside its own body. A method call on a struct element (`a[i].Bump()`) gives the
+element's storage away and is an error.
 
 ## Effects belong to callable types too
 

@@ -34,7 +34,7 @@ cases = [
      'Run():void {region outer {def a=array[41] @ outer;region inner {def b=array[1] @ inner;Update(a,b);}}}Run();',
      None, 'requires arguments from the same named region'),
     ('named-region-helper-escape', 'mutable saved:array[int]; Save(a:RegionArray[int,r]):void {saved=a;}',
-     None, 'direct access to one region'),
+     None, 'a region helper requires'),
     ('named-region-helper-method-group', 'Bump(a:RegionArray[int,r]):void {a[0]+=1;} '
      'Run():void {def action:array[int]->void=Bump;action(array[41]);}Run();',
      None, 'a region helper '),
@@ -181,8 +181,8 @@ Answer():int { region s { Make(3)[0] } } _=Answer();""",
 System.Console.WriteLine(1);""",
      None, 'a region helper requires'),
     ('region-alloc-helper-io', r"""Make(n:int):RegionArray[int,r] { def a=array(n) @ r; System.Console.WriteLine(n); a }
-System.Console.WriteLine(1);""",
-     None, 'a region helper requires'),
+Answer():int \ IO { region s { def a=Make(3) @ s; a[0]=42; a[0] } } System.Console.WriteLine(Answer());""",
+     '3\n42', None),
     ('region-alloc-helper-captured', r"""Make(n:int):RegionArray[int,r] { def a=array(n) @ r; a[0]=41; a }
 Answer():(void->int) { region s { def a=Make(3) @ s; fun() { a[0] } } } _=Answer();""",
      None, 'cannot escape its region'),

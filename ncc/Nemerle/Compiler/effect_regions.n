@@ -20,6 +20,17 @@ internal sealed class RegionUses
   public Accesses : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
   public Calls : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
   public Discharged : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  // a helper's own region `r' (its parameters and what it allocates with `@ r'): their use is the effect `State(r)'
+  public SignatureAccesses : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  public SignatureCalls : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  public Include(other : RegionUses) : void
+  {
+    when(other!=null)
+    {
+      Accesses.UnionWith(other.Accesses); Calls.UnionWith(other.Calls); Discharged.UnionWith(other.Discharged);
+      SignatureAccesses.UnionWith(other.SignatureAccesses); SignatureCalls.UnionWith(other.SignatureCalls);
+    }
+  }
 }
 
 internal sealed class RegionSignature
@@ -127,15 +138,56 @@ internal module EffectRegions
     }
   }
 
+  /// Region storage is an array of any element: its elements are the region's, what they refer to is not.
+  public StorageArray(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  { type!=null && type.Hint is Some(FixedType.Array) }
+
   public ScratchArray(value : TExpr) : bool
-  { Ownership.Strip(value) is TExpr.Array && ScalarArray(value.Type) }
+  { Ownership.Strip(value) is TExpr.Array && StorageArray(value.Type) }
+
+  /// `a[i].X.Y', a field of a struct element: the element's indexer and the field nodes on the way (null if not one)
+  public ElementField(node : TExpr, caches : SCG.Dictionary[LocalValue,TExpr] = null) : TExpr * list[TExpr]
+  {
+    def valueType(type : Nemerle.Compiler.type_var.TypeVar)
+    { type!=null && match(type.Hint) { | Some(FixedType.Class(info,_)) => info.IsValueType | _ => false } }
+    def walk(current : TExpr, chain : list[TExpr]) : TExpr * list[TExpr]
+    {
+      match(current)
+      {
+        | TExpr.FieldMember(receiver,_) when valueType(receiver.Type) => walk(Ownership.Strip(receiver),current :: chain)
+        // (`a[i].X += 1' keeps the element's address in a cache)
+        | TExpr.LocalRef(local) when caches!=null && !chain.IsEmpty && caches.ContainsKey(local) => walk(caches[local],current :: chain)
+        | TExpr.ArrayIndexer when !chain.IsEmpty => (current,chain)
+        | _ => (null,[])
+      }
+    }
+    walk(node,[])
+  }
+
+  /// The array of `a[i].X', or null.
+  public ElementObject(node : TExpr, caches : SCG.Dictionary[LocalValue,TExpr] = null) : TExpr
+  { match(ElementField(node,caches)[0]) { | TExpr.ArrayIndexer(array_,_) => array_ | _ => null } }
+
+  /// The compiler's caches of an element (`a[i].X += 1'), by their local.
+  public Caches(body : TExpr) : SCG.Dictionary[LocalValue,TExpr]
+  {
+    def caches=SCG.Dictionary();
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.DefValIn(local,value,_) when local.IsCache && Ownership.Strip(value) is TExpr.ArrayIndexer => caches[local]=Ownership.Strip(value);
+        | _ => ();
+      });
+    caches
+  }
 
   /// The call of a helper that allocates its result in the caller's region, or null.
   public HelperAllocation(value : TExpr) : TExpr
   {
     match(Ownership.Strip(value))
     {
-      | TExpr.Call(function,_,_) as call when ScalarArray(value.Type)
+      | TExpr.Call(function,_,_) as call when StorageArray(value.Type)
           && RegionResult(OwnershipContracts.For(ManagerClass.Instance).CalledMethod(function))!=null => call
       | _ => null
     }
@@ -162,6 +214,85 @@ internal module EffectRegions
     }
   }
 
+  /// Whether a call can leave its frame to a handler that may resume it more than once: one of a function value, of
+  /// code without a written effect, or of one whose effect is more than IO, state and throwing.
+  public MaySuspend(function : TExpr) : bool
+  {
+    match(Ownership.Strip(function))
+    {
+      | TExpr.OpCode => false
+      | TExpr.MethodRef(_,method,_,_) | TExpr.StaticRef(_,method is IMethod,_) =>
+        if(RegionResult(method)!=null || !RegionParameters(method).IsEmpty)
+          Nemerle.Compiler.inferred_borrows.InferredBorrows.For(ManagerClass.Instance).MaySuspend(method)
+        else Nemerle.Compiler.effect_analysis.EffectAnalysis.MaySuspend(ManagerClass.Instance,method)
+      | _ => true
+    }
+  }
+
+  /// A region helper's own region: the storage of its region parameters and what it allocates with `@ r'.
+  public Signature(method : IMethod, body : TExpr) : RegionUses
+  {
+    def resultRegion=RegionResult(method);
+    def slots=RegionParameters(method);
+    when(resultRegion==null && slots.IsEmpty) return null;
+    def storage : SCG.HashSet[LocalValue]=SCG.HashSet();
+    match(method)
+    {
+      | source is MethodBuilder =>
+        mutable at=0;
+        foreach(parameter in source.Header.Parameters)
+        {
+          when(at<slots.Length && slots.Nth(at)!=null) _=storage.Add(parameter.Declaration);
+          at++;
+        }
+      | _ => ();
+    }
+    def candidate(value : TExpr) : bool
+    {
+      match(Ownership.Strip(value)) { | TExpr.LocalRef(local) => storage.Contains(local) | _ => false }
+    }
+    def uses=RegionUses();
+    def caches=Caches(body);
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.DefValIn(local,value,_) =>
+          def allocation=Allocation(value);
+          when(allocation!=null && allocation.RegionIdentity!=null && allocation.RegionIdentity.EndsWith("#signature")
+               && (ScratchArray(value) || HelperAllocation(value)!=null))
+          {
+            _=storage.Add(local);
+            def helper=HelperAllocation(value);
+            when(helper!=null) _=uses.SignatureCalls.Add(helper);
+          }
+        | _ => ();
+      });
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.FieldMember as node when ElementObject(node,caches)!=null && candidate(ElementObject(node,caches)) =>
+          def (indexer,chain)=ElementField(node,caches);
+          foreach(item in indexer :: chain) _=uses.SignatureAccesses.Add(item);
+          info.Skip();
+          foreach(index in (indexer :> TExpr.ArrayIndexer).args) info.Walk(index);
+        | TExpr.ArrayIndexer(place,_) as node when candidate(place) && !node.NeedAddress => _=uses.SignatureAccesses.Add(node);
+        | TExpr.Call(function,arguments,_) as node =>
+          if(candidate(ArraySize(function))) _=uses.SignatureAccesses.Add(node);
+          else
+          {
+            def callee=OwnershipContracts.For(ManagerClass.Instance).CalledMethod(function);
+            def calleeSlots=RegionParameters(callee);
+            when(!calleeSlots.IsEmpty && calleeSlots.Length==arguments.Length
+                 && Nemerle.Collections.NList.ForAll2(calleeSlots,arguments,(slot,argument)=>slot==null || candidate(argument.expr)))
+              _=uses.SignatureCalls.Add(node);
+          }
+        | _ => ();
+      });
+    uses
+  }
+
   public Check(body : TExpr, inherited : RegionUses, identity : string) : RegionUses
   {
     def arrays : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
@@ -176,6 +307,8 @@ internal module EffectRegions
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
+        // (a local function that is only called, as a loop is, allocates for the code around it)
+        | function is TFunHeader when function.usage!=FunctionUsage.UsedAsFirstClass => ();
         | function is TFunHeader =>
           when(identity!=null && function.TypedBody!=null)
             ExprWalker().Walk(function.TypedBody, inner=>
@@ -231,10 +364,17 @@ internal module EffectRegions
       when(entry.Key.InClosure) escape(entry.Key,entry.Value.Location);
 
     mutable canSuspend=false;
+    def caches=Caches(body);
     ExprWalker().Walk(body,info=>
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
+        | TExpr.FieldMember as node when ElementObject(node,caches)!=null && candidate(ElementObject(node,caches))!=null =>
+          def (indexer,chain)=ElementField(node,caches);
+          def local=candidate((indexer :> TExpr.ArrayIndexer).obj);
+          foreach(item in indexer :: chain) accesses[item]=local;
+          info.Skip();
+          foreach(index in (indexer :> TExpr.ArrayIndexer).args) info.Walk(index);
         | TExpr.ArrayIndexer(storage,indices) as node =>
           def local=candidate(storage);
           when(local!=null)
@@ -267,14 +407,17 @@ internal module EffectRegions
               when((resultRegion==null || made.Contains(node)) && sources.ForAll(source=>source!=null))
               {
                 calls[node]=sources;
+                when(Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).MaySuspend(method)) canSuspend=true;
                 info.Skip();
                 match(Ownership.Strip(function))
                 { | TExpr.MethodRef(receiver,_,_,_) => info.Walk(receiver); | _ => (); }
                 foreach((slot,argument) in pairs) when(slot==null) info.Walk(argument);
               }
             }
+            else if(inherited!=null && inherited.SignatureCalls.Contains(node))
+            { when(Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).MaySuspend(method)) canSuspend=true; }
             else unless(Ownership.Strip(function) is TExpr.OpCode || CallsLocal(function,functions) ||
-                        inherited!=null && inherited.Calls.Contains(node))
+                        inherited!=null && inherited.Calls.Contains(node) || !MaySuspend(function))
               canSuspend=true;
           }
         | argument is Parm when argument.kind!=ParmKind.Normal =>
@@ -291,12 +434,7 @@ internal module EffectRegions
       });
     // Unknown calls and handlers can retain and replay the current frame.
     def allowed=RegionUses();
-    when(inherited!=null)
-    {
-      allowed.Accesses.UnionWith(inherited.Accesses);
-      allowed.Calls.UnionWith(inherited.Calls);
-      allowed.Discharged.UnionWith(inherited.Discharged);
-    }
+    allowed.Include(inherited);
     foreach(entry in calls)
       when(entry.Value.ForAll(source => !invalid.Contains(source)))
       {
