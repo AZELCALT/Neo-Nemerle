@@ -42,6 +42,8 @@ p.add_argument('--update-boot', action='store_true', help='replace boot/coreclr 
 p.add_argument('--no-cache', action='store_true', help='compile everything again (no reuse of unchanged compiles)')
 p.add_argument('--jobs', type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)),
                help='test suites run at once (default: half the processors, at most 8; 1 runs them in order)')
+p.add_argument('--fresh-compilers', action='store_true',
+               help="start a compiler for every test program (default: the suites' small programs share open ones, tests/warm_compiler.py)")
 p.add_argument('--build-only', action='store_true', help='build the toolchain and tools without running the test suites (installer performs smoke checks)')
 a = p.parse_args()
 if a.no_cache: os.environ['NEMERLE_BUILD_CACHE'] = 'off'   # (read by every build step it starts)
@@ -239,7 +241,11 @@ if not a.quick:
         suites.append(('nitra-comparison', ['check-nitra-comparison.py', '--toolchain', T, '--references', R,
                                             '--no-benchmarks', '--timeout', '120', '--output', out / 'comparison.json']))
 def run_suite(name, command):
-    step(name, [py, tests / command[0], *command[1:]], env={'NITRA_VERIFY': '1'} if name == 'nitra-comparison' else None,
+    env = {'NITRA_VERIFY': '1'} if name == 'nitra-comparison' else {}
+    if not a.fresh_compilers:
+        env.update(NEMERLE_WARM_COMPILER='1',
+                   PYTHONPATH=os.pathsep.join([str(tests / 'warm'), *filter(None, [os.environ.get('PYTHONPATH')])]))
+    step(name, [py, tests / command[0], *command[1:]], env=env,
          required=False)
 
 # The suites are independent (each in a folder of its own; the build cache writes through a rename), so they run
