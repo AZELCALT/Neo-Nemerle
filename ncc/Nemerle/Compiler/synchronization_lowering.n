@@ -8,6 +8,7 @@ using Nemerle.Compiler.type_var;
 using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.Utility;
 using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.lock_planning;
 using Nemerle.Compiler.Parsetree;
 using Nemerle.Collections;
 using Nemerle.Imperative;
@@ -28,12 +29,14 @@ internal sealed class SynchronizationLowering
   resumeTargets : SCG.HashSet[int]=SCG.HashSet();
   persistentOperands : SCG.HashSet[LocalValue]=SCG.HashSet();
   mutable stateMachine : bool;
+  // a constructor whose object no other code has seen before it returns
+  mutable unshared : bool;
 
   public this(manager : ManagerClass, owner : TFunHeader, declaringType : TypeInfo, tailEntry : int, emittedMethod : IMethod)
   {
     this.manager=manager; this.owner=owner; this.declaringType=declaringType; this.tailEntry=tailEntry;
     this.emittedMethod=emittedMethod;
-    runtime=match(manager.CoreEnv.LookupType(["Nemerle","synchronization_runtime","SynchronizationSegment"]))
+    runtime=match(manager.CoreEnv.LookupType(["Nemerle","synchronization_runtime","SegmentGuard"]))
     { | Some(type) => type | _ => null };
   }
 
@@ -89,7 +92,7 @@ internal sealed class SynchronizationLowering
     def fields : SCG.Dictionary[LocalValue,IField]=SCG.Dictionary();
     def builder=declaringType :> TypeBuilder;
     foreach(local in persistentOperands)
-      unless(local.IsManagedPtr || match(local.Type.Hint)
+      unless(HoldsAddress(local) || match(local.Type.Hint)
         { | Some(type) => Nemerle.Compiler.typer.Typer.IsSpanType(type) | _ => false })
       {
         // These fields are introduced after ordinary coroutine hoisting, so
@@ -161,9 +164,21 @@ internal sealed class SynchronizationLowering
     when(roots!=null) roots.Add(boxed);
   }
 
+  TouchType(owner : TExpr, steps : SCG.List[LocalValue*TExpr], roots : SCG.List[TExpr]) : void
+  {
+    steps.Add((null,RuntimeCall("TouchType",[owner])));
+    when(roots!=null) roots.Add(TExpr.TypeConversion(manager.InternalType.Object,owner,manager.InternalType.Object,ConversionKind.UpCast()));
+  }
+
+  // `root.Count += 1' keeps the struct `root' it assigns in as an address (Typer4 marks the local as one, later)
+  static HoldsAddress(local : LocalValue) : bool
+  {
+    local.IsManagedPtr || local.IsCache && local.Type.Fix().IsValueType
+  }
+
   Indirect(local : LocalValue) : bool
   {
-    local.IsManagedPtr || local.ValKind is LocalValue.Kind.FunParm(ParmKind.Ref)
+    HoldsAddress(local) || local.ValKind is LocalValue.Kind.FunParm(ParmKind.Ref)
       || local.ValKind is LocalValue.Kind.FunParm(ParmKind.Out)
   }
 
@@ -219,11 +234,7 @@ internal sealed class SynchronizationLowering
         // This exact runtime type keeps its backing vector private and only
         // publishes recursively immutable elements. An arbitrary readonly
         // array field, including one on a user class, has no such guarantee.
-        match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime","FrozenArray"]))
-        {
-          | Some(type) => !field.DeclaringType.Equals(type)
-          | _ => true
-        }
+        !Nemerle.Compiler.ownership.Ownership.IsFrozenArray(manager,field.DeclaringType)
       | _ => true
     }
   }
@@ -276,6 +287,34 @@ internal sealed class SynchronizationLowering
     CheckLocalArrayUses(body);
   }
 
+  // A constructor that uses its object only for its fields: other code sees the object once it is complete. The base
+  // constructor must be one that cannot show it, Object's.
+  BuildsUnshared(body : TExpr) : bool
+  {
+    if(emittedMethod==null || !emittedMethod.IsConstructor || emittedMethod.IsStatic || declaringType.IsValueType) false
+    else
+    {
+      mutable escapes=false;
+      def check(part : TExpr) : void
+      {
+        ExprWalker().Walk(part,info=>
+          match(info.Node)
+          {
+            | _ is PExpr => info.Skip();
+            | TExpr.Base(constructor) when constructor==null || constructor.DeclaringType.FullName!="System.Object" => escapes=true;
+            | TExpr.FieldMember(TExpr.This,_) => info.Skip();
+            // (a reference to a field may outlive this method's view of it)
+            | TExpr.Call(function,arguments,_) when arguments.Exists(argument=>argument.kind!=ParmKind.Normal) => escapes=true; ignore(function)
+            | TExpr.DefValIn(local,_,_) when HoldsAddress(local) => escapes=true;
+            | TExpr.This => escapes=true;
+            | _ => ();
+          })
+      }
+      check(body);
+      !escapes
+    }
+  }
+
   ValueReceiver(value : TExpr) : bool
   {
     match(value.Type.Hint)
@@ -283,6 +322,20 @@ internal sealed class SynchronizationLowering
       | Some(FixedType.StaticTypeVarRef) | None => true
       | Some(type) => type.IsValueType
     }
+  }
+
+  // Whether the code a call runs may be Nemerle's, which consumes the roots of its references. Other code never does.
+  TakesRoots(method : IMethod) : bool
+  {
+    if(method.DeclaringType is TypeBuilder
+       || method.Attributes %&& NemerleModifiers.Virtual && !method.IsFinal && !method.DeclaringType.IsSealed) true
+    else try
+    {
+      def assembly=method.DeclaringType.SystemType.Assembly;
+      def name=assembly.GetName().Name;
+      name=="Nemerle" || assembly.GetReferencedAssemblies().:Exists(reference=>reference.Name=="Nemerle")
+    }
+    catch { | _ => true }
   }
 
   ReturnsReference(method : IMethod) : bool
@@ -333,11 +386,11 @@ internal sealed class SynchronizationLowering
         else
         {
           def target=if(receiver is TExpr.This) receiver else Capture(receiver,steps);
-          when(MutableField(field)) Touch(target,steps,roots);
+          when(MutableField(field) && !(unshared && receiver is TExpr.This)) Touch(target,steps,roots);
           TExpr.FieldMember(value.Location,value.Type,target,field)
         }
       | TExpr.StaticRef(from,field is IField,arguments) =>
-        when(MutableField(field)) Touch(TExpr.TypeOf(manager.InternalType.Type,from),steps,roots);
+        when(MutableField(field)) TouchType(TExpr.TypeOf(manager.InternalType.Type,from),steps,roots);
         TExpr.StaticRef(value.Location,value.Type,from,field,arguments)
       | TExpr.ArrayIndexer(arrayValue,indices) =>
         def target=Capture(arrayValue,steps);
@@ -529,12 +582,10 @@ internal sealed class SynchronizationLowering
     }
     else
     {
-      steps.Add((null,RuntimeCall("EndSegment")));
-      // EndSegment forgets all old identities. Reactivate the empty guard
-      // before the call: no monitor is held while the callee runs, and a
-      // throwing call leaves the caller ready for its catch/finally accesses.
+      steps.Add((null,RuntimeCall("End")));
+      // No monitor is held while the callee runs, and a throwing call leaves
+      // the caller's guard empty, ready for its catch/finally accesses.
       // In particular this must not introduce EH regions inside CLR filters.
-      steps.Add((null,RuntimeCall("Resume")));
       when(!singleDelegate && method!=null && method.Name=="Invoke" && method.DeclaringType.IsDelegate
            && call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal))
       {
@@ -554,7 +605,7 @@ internal sealed class SynchronizationLowering
         }
         when(addressSteps==null) return DelegateCall(call,function :> TExpr.MethodRef,arguments,storage,steps);
       }
-      if(method!=null && (indirectReceiver || call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal)))
+      if(method!=null && TakesRoots(method) && (indirectReceiver || call.parms.Exists(parameter=>parameter.kind!=ParmKind.Normal)))
       {
         def token=match(call.func)
         {
@@ -599,7 +650,7 @@ internal sealed class SynchronizationLowering
     value.Walk(node=>
       match(node)
       {
-        | TExpr.DefValIn(local,initializer,rest) when local.IsManagedPtr =>
+        | TExpr.DefValIn(local,initializer,rest) when HoldsAddress(local) =>
           def steps : SCG.List[LocalValue*TExpr]=SCG.List();
           def roots : SCG.List[TExpr]=SCG.List();
           def incoming=IncomingAddress(initializer);
@@ -623,8 +674,7 @@ internal sealed class SynchronizationLowering
           Wrap(steps,TExpr.Assign(node.Location,node.Type,destination,Wrap(valueSteps,assigned)))
         | TExpr.Call as call => Call(call)
         | TExpr.Goto(id,_) when id==tailEntry =>
-          TExpr.Sequence(node.Type,RuntimeCall("EndSegment"),
-            TExpr.Sequence(node.Type,RuntimeCall("Resume"),node))
+          TExpr.Sequence(node.Type,RuntimeCall("End"),node)
         | TExpr.LocalRef(local) when Indirect(local)
         | TExpr.This when declaringType.IsValueType
         | TExpr.ArrayIndexer | TExpr.FieldMember | TExpr.StaticRef(_, _ is IField, _) =>
@@ -635,14 +685,64 @@ internal sealed class SynchronizationLowering
       })
   }
 
+  // A stretch that may hold several locks says which where it starts, so that it takes them together.
+  TakeTogether(body : TExpr) : TExpr
+  {
+    def planner=Nemerle.Compiler.lock_planning.LockPlanner(guard);
+    planner.Plan(body);
+    def asObject(value : TExpr) : TExpr
+    { TExpr.TypeConversion(manager.InternalType.Object,value,manager.InternalType.Object,ConversionKind.UpCast()) }
+    body.Walk(node=>
+    {
+      def name=planner.GuardCall(node);
+      if(name==null || !Nemerle.Compiler.lock_planning.LockPlanner.Takes(name)) null
+      else match(node)
+      {
+        | TExpr.Call(_,arguments,_) =>
+          def own=Nemerle.Compiler.lock_planning.LockPlanner.TouchedBy(name,arguments);
+          def after=planner.After(node);
+          def rest=if(own==null) after else after.Without(own);
+          if(rest.Roots.IsEmpty && !rest.Unknown) null
+          else
+          {
+            // (a machine's locals do not outlive a suspension, so its stretches do not name them ahead)
+            def unnamed=rest.Unknown || stateMachine || rest.Roots.Length>16;
+            def plan=if(unnamed) RuntimeCall("PlanUnknown")
+            else
+            {
+              mutable incoming=name=="TouchIndirect";
+              mutable values=if(incoming) [] else [asObject(arguments.Head.expr)];
+              foreach(root in rest.Roots)
+                match(root)
+                {
+                  | LockRoot.Local(local) => values ::= asObject(Ref(local))
+                  | LockRoot.This => values ::= asObject(TExpr.This(declaringType.GetMemType()))
+                  | LockRoot.Owner(_,type) => values ::= asObject(type)
+                  | LockRoot.Incoming => incoming=true
+                };
+              RuntimeCall("Plan",[TExpr.Array(FixedType.Array(manager.InternalType.Object,1),values,
+                  [TExpr.Literal(manager.InternalType.Int32,Literal.FromInt(values.Length))]),
+                TExpr.Literal(manager.InternalType.Boolean,Literal.Bool(incoming))])
+            };
+            def starts=if(name=="TouchType") RuntimeCall("StartsType",[arguments.Head.expr]) else RuntimeCall("Starts");
+            TExpr.Sequence(node.Type,
+              TExpr.If(manager.InternalType.Void,starts,plan,Void(),Location.Default,Location.Default),node)
+          }
+        | _ => null
+      }
+    })
+  }
+
   public Run(body : TExpr) : TExpr
   {
+    unless(manager.Options.SharedGuards) return body;
     def type=declaringType;
     when(type!=null && (type.FullName.StartsWith("Nemerle.synchronization_runtime")
                        || type.FullName.StartsWith("Nemerle.ownership_runtime")
                        || type.FullName.StartsWith("lib.Nemerle.synchronization_runtime")
                        || type.FullName.StartsWith("lib.Nemerle.ownership_runtime"))) return body;
     ProveLocalArrays(body);
+    unshared=BuildsUnshared(body);
     mutable needed=false;
     ExprWalker().Walk(body,info=>
       match(info.Node)
@@ -652,6 +752,7 @@ internal sealed class SynchronizationLowering
         | TExpr.Call(TExpr.MethodRef(storage,method,_,_),_,_)
             when ArrayDataInstruction(method) && NeedsArrayStorageGuard(storage) => needed=true;
         | TExpr.LocalRef(local) when Indirect(local) => needed=true;
+        | TExpr.FieldMember(TExpr.This,field) when unshared && MutableField(field) => ();
         | TExpr.FieldMember(_,field) when MutableField(field)
         | TExpr.StaticRef(_,field is IField,_) when MutableField(field) => needed=true;
         | _ => ();
@@ -666,6 +767,9 @@ internal sealed class SynchronizationLowering
     {
       manager.CheckShared("synchronization runtime declarations");
       def builder=runtime :> TypeBuilder;
+      // (a field of the guard has this type)
+      match(manager.CoreEnv.LookupType(["Nemerle","synchronization_runtime","SynchronizationCall"]))
+      { | Some(call is TypeBuilder) => call.CreateEmitBuilder() | _ => () }
       builder.CreateEmitBuilder();
       builder.UpdateEmittedInheritance();
       builder.CreateEmitDeclarations();
@@ -679,8 +783,8 @@ internal sealed class SynchronizationLowering
           | TExpr.Goto(id,_) when id!=tailEntry => _=resumeTargets.Add(id);
           | _ => ();
         });
-    guard=NewLocal(runtime.GetMemType(),"scope_segment");
-    def result=PersistOperands(Rewrite(body));
+    guard=NewLocal(runtime.GetMemType(),"scope_segment",true);
+    def result=PersistOperands(TakeTogether(Rewrite(body)));
     owner.uses_try_block=true;
     def attach=if(emittedMethod.GetParameters().Exists(parameter=>parameter.kind!=ParmKind.Normal)
       || declaringType.IsValueType && !emittedMethod.IsConstructor && emittedMethod.Name!=".cctor")
@@ -690,7 +794,7 @@ internal sealed class SynchronizationLowering
       RuntimeCall("Attach",[identity])
     }
     else Void();
-    TExpr.DefValIn(body.Type,guard,RuntimeCall(".ctor"),
+    TExpr.DefValIn(body.Type,guard,TExpr.ImplicitValueTypeCtor(runtime.GetMemType()),
       TExpr.TryFinally(body.Type,
         TExpr.Sequence(body.Type,attach,result),RuntimeCall("Dispose")))
   }

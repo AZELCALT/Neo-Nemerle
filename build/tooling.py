@@ -67,6 +67,18 @@ def parallel_flag(ncc_exe):
     return _parallel[key]
 
 
+_guards = {}
+def guards_flag(ncc_exe, output):
+    """['-shared-guards-'] for the compiler's own assemblies when the compiler at ncc_exe has the option, else []. The
+    compiler keeps its typing threads apart itself; guards on its every mutable field made it six times slower."""
+    if pathlib.Path(output).name not in ('Nemerle.Compiler.dll', 'Nemerle.Macros.dll', 'ncc.exe'): return []
+    key = str(pathlib.Path(ncc_exe).resolve())
+    if key not in _guards:
+        shown = subprocess.run(['dotnet', key, '-help'], capture_output=True, text=True).stdout
+        _guards[key] = ['-shared-guards-'] if '-shared-guards' in shown else []
+    return _guards[key]
+
+
 def artifact_path(log, marker):
     """Read an explicit build marker, preserving spaces and Windows drive letters/separators."""
     paths = [line[len(marker):].strip() for line in log.splitlines() if line.startswith(marker)]

@@ -17,6 +17,8 @@ internal module AccessIdentity
 internal sealed class SynchronizationCall : System.IDisposable
 {
   [System.ThreadStatic] internal static mutable Current : SynchronizationCall;
+  // storage whose root the caller could not name
+  internal static UnknownReference : object=object();
   parent : SynchronizationCall;
   method : System.Reflection.MethodBase;
   internal Roots : array[object];
@@ -105,6 +107,9 @@ internal sealed class SynchronizationCall : System.IDisposable
     SynchronizationCall(Prepare(method,receiver,virtualDispatch),roots)
   }
 
+  internal static Install(target : System.Reflection.MethodBase, roots : array[object]) : SynchronizationCall
+  { SynchronizationCall(target,roots) }
+
   internal static Take(method : System.Reflection.MethodBase) : array[object]
   {
     mutable frame=Current;
@@ -137,7 +142,6 @@ public sealed class SynchronizationSegment : System.IDisposable
   mutable disposed : bool;
   mutable incoming : array[object];
   mutable pending : System.IDisposable;
-  static unknownReference : object=object();
 
   public this() {}
   public Attach(method : System.Reflection.MethodBase) : void { incoming=SynchronizationCall.Take(method); }
@@ -164,7 +168,7 @@ public sealed class SynchronizationSegment : System.IDisposable
     CloseCall();
     def all : System.Collections.Generic.List[object]=System.Collections.Generic.List(roots);
     when(forward)
-      if(incoming==null) all.Add(unknownReference);
+      if(incoming==null) all.Add(SynchronizationCall.UnknownReference);
       else foreach(root in incoming) all.Add(root);
     pending=SynchronizationCall.Begin(method,receiver,all.ToArray(),virtualDispatch);
   }
@@ -173,7 +177,7 @@ public sealed class SynchronizationSegment : System.IDisposable
   public TouchIndirect() : void
   {
     CloseCall();
-    if(incoming==null) Enter(unknownReference);
+    if(incoming==null) Enter(SynchronizationCall.UnknownReference);
     else foreach(root in incoming) when(root!=null) Enter(root);
   }
 
@@ -257,4 +261,322 @@ public sealed class SynchronizationSegment : System.IDisposable
       disposed = true;
     }
   }
+}
+
+// While a single thread runs Nemerle code nothing can interfere with it, so its segments take no monitors. The first
+// other thread to touch shared storage ends that for good: it waits for the segment the lone thread is in, and from
+// then on every segment locks. A segment holds nothing across a call, so the lone thread never waits inside one.
+internal module Alone
+{
+  // the lone thread's id; 0: no thread yet, -2: ending, -1: several threads
+  static mutable Owner : int;
+  static mutable Active : int;
+  static Gate : object=object();
+
+  internal Enter() : bool
+  {
+    if(Owner== -1) false
+    else if(Owner==System.Environment.CurrentManagedThreadId)
+    {
+      System.Threading.Volatile.Write(ref Active,1);
+#if NETSTANDARD2_0
+      // (without a process-wide barrier for the other side, this side needs its own)
+      System.Threading.Thread.MemoryBarrier();
+#endif
+      if(System.Threading.Volatile.Read(ref Owner)>0) true
+      else { System.Threading.Volatile.Write(ref Active,0); false }
+    }
+    else Join(System.Environment.CurrentManagedThreadId)
+  }
+
+  internal Leave() : void { System.Threading.Volatile.Write(ref Active,0) }
+
+  Join(id : int) : bool
+  {
+    def owner=System.Threading.Volatile.Read(ref Owner);
+    if(owner== -1) false
+    else if(owner==0 && System.Threading.Interlocked.CompareExchange(ref Owner,id,0)==0) Enter()
+    else
+    {
+      System.Threading.Monitor.Enter(Gate);
+      try
+      {
+        when(System.Threading.Volatile.Read(ref Owner)!= -1)
+        {
+          System.Threading.Volatile.Write(ref Owner,-2);
+#if !NETSTANDARD2_0
+          System.Threading.Interlocked.MemoryBarrierProcessWide();
+#else
+          System.Threading.Thread.MemoryBarrier();
+#endif
+          mutable spin=System.Threading.SpinWait();
+          while(System.Threading.Volatile.Read(ref Active)!=0) spin.SpinOnce();
+          System.Threading.Volatile.Write(ref Owner,-1);
+        }
+      }
+      finally { System.Threading.Monitor.Exit(Gate); }
+      false
+    }
+  }
+}
+
+// What a call by reference reaches, remembered for its method and receiver type: finding it needs reflection.
+internal sealed class SynchronizationTarget
+{
+  internal Method : System.Reflection.MethodBase;
+  // Nemerle code consumes the handoff; other code never looks for it
+  internal TakesRoots : bool;
+
+  static direct : System.Runtime.CompilerServices.ConditionalWeakTable[System.Reflection.MethodBase, System.Runtime.CompilerServices.ConditionalWeakTable[System.Type, SynchronizationTarget]]
+    =System.Runtime.CompilerServices.ConditionalWeakTable();
+  static dispatched : System.Runtime.CompilerServices.ConditionalWeakTable[System.Reflection.MethodBase, System.Runtime.CompilerServices.ConditionalWeakTable[System.Type, SynchronizationTarget]]
+    =System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  this(method : System.Reflection.MethodBase)
+  {
+    Method=method;
+    def assembly=method.Module.Assembly;
+    def own=typeof(SynchronizationTarget).Assembly;
+    TakesRoots=assembly.IsDynamic || assembly.Equals(own)
+      || System.Array.Exists(assembly.GetReferencedAssemblies(),name=>name.Name==own.GetName().Name);
+  }
+
+  internal static Of(method : System.Reflection.MethodBase, receiver : object, virtualDispatch : bool) : SynchronizationTarget
+  {
+    if(receiver is System.Delegate || receiver==null && !method.IsStatic)
+      SynchronizationTarget(SynchronizationCall.Prepare(method,receiver,virtualDispatch))
+    else
+    {
+      mutable types;
+      def table=if(virtualDispatch) dispatched else direct;
+      unless(table.TryGetValue(method,out types)) types=table.GetOrCreateValue(method);
+      def type=if(receiver==null) typeof(object) else receiver.GetType();
+      mutable target;
+      unless(types.TryGetValue(type,out target))
+      {
+        target=SynchronizationTarget(SynchronizationCall.Prepare(method,receiver,virtualDispatch));
+        target=types.GetValue(type,_=>target);
+      }
+      target
+    }
+  }
+}
+
+// The compiler's scope-segment guard: SynchronizationSegment without an allocation. It is a local of the method it
+// guards, so it never moves between threads. `End' is written before each call, `Dispose' in the method's finally.
+public struct SegmentGuard
+{
+  // 0: nothing held, 1: running alone, 2: monitors held
+  mutable state : int;
+  // it holds `Order': the one stretch at a time that finds its locks as it goes
+  mutable ordered : bool;
+  mutable first : object;
+  mutable second : object;
+  mutable more : System.Collections.Generic.List[object];
+  mutable incoming : array[object];
+  mutable pending : SynchronizationCall;
+
+  public Attach(method : System.Reflection.MethodBase) : void { incoming=SynchronizationCall.Take(method); }
+
+  public static Delegates(callback : object) : array[System.Delegate]
+  { (callback :> System.Delegate).GetInvocationList() }
+
+  public static DelegateAt(callbacks : array[System.Delegate], index : int) : System.Delegate
+  { if(index<callbacks.Length) callbacks[index] else null }
+
+  static Order : object=object();
+  // locks taken while others were held that no plan named: each could wait in a circle. Tests expect none.
+  internal static mutable Unplanned : int;
+
+  // types whose initializer has run
+  static initialized : System.Runtime.CompilerServices.ConditionalWeakTable[System.Type, object]=System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  static Ready(storage : System.Type) : bool
+  { mutable found; storage.ContainsGenericParameters || initialized.TryGetValue(storage,out found) }
+
+  static Initialize(storage : System.Type) : void
+  {
+    System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(storage.TypeHandle);
+    _=initialized.GetValue(storage,_=>object())
+  }
+
+  // Whether a stretch starts here that takes monitors.
+  [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+  public Starts() : bool
+  {
+    when(pending!=null) CloseCall();
+    state==0 && StartsShared()
+  }
+
+  public StartsType(storage : System.Type) : bool
+  {
+    when(pending!=null) CloseCall();
+    when(state==0 && !Ready(storage)) Initialize(storage);
+    state==0 && StartsShared()
+  }
+
+  StartsShared() : bool { if(Alone.Enter()) { state=1; false } else true }
+
+  // Everything the stretch may lock, taken before it reads or writes anything: all of it, or none while one is busy.
+  // So no thread waits for a lock while it holds another of these.
+  public Plan(roots : array[object], incomingToo : bool) : void
+  {
+    def all=System.Collections.Generic.List.[object]();
+    for(mutable index=0;index<roots.Length;index++) Include(all,roots[index]);
+    when(incomingToo)
+      if(incoming==null) Include(all,SynchronizationCall.UnknownReference)
+      else for(mutable index=0;index<incoming.Length;index++) Include(all,incoming[index]);
+    TakeAll(all)
+  }
+
+  static Include(all : System.Collections.Generic.List[object], root : object) : void
+  {
+    mutable index=all.Count-1;
+    while(index>=0 && !System.Object.ReferenceEquals(all[index],root)) index--;
+    when(root!=null && index<0) all.Add(root)
+  }
+
+  TakeAll(all : System.Collections.Generic.List[object]) : void
+  {
+    mutable busy=0;
+    mutable done=all.Count==0;
+    while(!done)
+    {
+      System.Threading.Monitor.Enter(all[busy]);
+      Keep(all[busy]);
+      mutable waited=busy;
+      mutable index=0;
+      while(index<all.Count && (index==waited || System.Threading.Monitor.TryEnter(all[index])))
+      {
+        when(index!=waited) Keep(all[index]);
+        index++
+      }
+      if(index==all.Count) done=true else { busy=index; Release() }
+    }
+  }
+
+  // The locks are not known ahead: one such stretch runs at a time. The others never wait while they hold a lock.
+  public PlanUnknown() : void
+  {
+    System.Threading.Monitor.Enter(Order);
+    ordered=true; state=2
+  }
+
+  Keep(storage : object) : void
+  {
+    state=2;
+    if(first==null) first=storage
+    else if(second==null) second=storage
+    else
+      try { when(more==null) more=System.Collections.Generic.List(); more.Add(storage) }
+      catch { | e => System.Threading.Monitor.Exit(storage); throw e }
+  }
+
+  CloseCall() : void { mutable call=pending; pending=null; call.Close(); }
+
+  // Null is left to the original field/index operation, which raises its own exception.
+  [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+  public Touch(storage : object) : void
+  {
+    when(pending!=null) CloseCall();
+    when(state!=1 && storage!=null) Acquire(storage);
+  }
+
+  // A static field's owner. Its initializer is code like a call is: nothing is held while it runs, the first time.
+  public TouchType(storage : System.Type) : void
+  {
+    when(pending!=null) CloseCall();
+    if(Ready(storage)) when(state!=1) Acquire(storage)
+    else
+    {
+      def again=ordered;
+      def held=System.Collections.Generic.List.[object]();
+      when(first!=null) held.Add(first);
+      when(second!=null) held.Add(second);
+      when(more!=null) held.AddRange(more);
+      when(state!=0) Release();
+      Initialize(storage);
+      if(again) { PlanUnknown(); foreach(item in held) Lock(item); Lock(storage) }
+      else if(held.Count==0) Acquire(storage)
+      else { unless(held.Contains(storage)) held.Add(storage); TakeAll(held) }
+    }
+  }
+
+  public TouchIndirect() : void
+  {
+    when(pending!=null) CloseCall();
+    when(state!=1)
+      if(state==0 && Alone.Enter()) state=1
+      else if(incoming==null) Lock(SynchronizationCall.UnknownReference)
+      else foreach(root in incoming) when(root!=null) Lock(root);
+  }
+
+  Acquire(storage : object) : void
+  {
+    if(state==0 && Alone.Enter()) state=1 else Lock(storage)
+  }
+
+  Lock(storage : object) : void
+  {
+    unless(System.Object.ReferenceEquals(first,storage) || System.Object.ReferenceEquals(second,storage)
+           || more!=null && Held(storage))
+    {
+      when(state==2 && !ordered) _=System.Threading.Interlocked.Increment(ref Unplanned);
+      System.Threading.Monitor.Enter(storage);
+      Keep(storage)
+    }
+  }
+
+  Held(storage : object) : bool
+  {
+    mutable index=more.Count-1;
+    while(index>=0 && !System.Object.ReferenceEquals(more[index],storage)) index--;
+    index>=0
+  }
+
+  public BeginCall(method : System.Reflection.MethodBase, receiver : object, roots : array[object], forward : bool, virtualDispatch : bool) : void
+  {
+    when(pending!=null) CloseCall();
+    mutable target=SynchronizationTarget.Of(method,receiver,virtualDispatch);
+    when(target.TakesRoots)
+    {
+      mutable all=roots;
+      when(forward)
+      {
+        mutable more=if(incoming==null) array[SynchronizationCall.UnknownReference] else incoming;
+        all=array(roots.Length+more.Length);
+        roots.CopyTo(all,0); more.CopyTo(all,roots.Length);
+      }
+      pending=SynchronizationCall.Install(target.Method,all);
+    }
+  }
+
+  public EndCall() : void { when(pending!=null) CloseCall(); }
+
+  // Accesses after the call take their storage again.
+  [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+  public End() : void
+  {
+    when(pending!=null) CloseCall();
+    when(state!=0) Release();
+  }
+
+  Release() : void
+  {
+    if(state==1) { state=0; Alone.Leave() }
+    else
+    {
+      when(more!=null)
+      {
+        for(mutable index=more.Count-1;index>=0;index--) System.Threading.Monitor.Exit(more[index]);
+        more.Clear();
+      }
+      when(second!=null) { mutable held=second; second=null; System.Threading.Monitor.Exit(held); }
+      when(first!=null) { mutable held=first; first=null; System.Threading.Monitor.Exit(held); }
+      when(ordered) { ordered=false; System.Threading.Monitor.Exit(Order); }
+      state=0;
+    }
+  }
+
+  public Dispose() : void { End(); }
 }
