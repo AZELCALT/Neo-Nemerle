@@ -1,0 +1,306 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.global_env;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// Types that store a borrow. `File[x]' is a `File' borrowed as `x': `File' takes no type argument, and `x' names
+/// a borrow (a type parameter of the holder declaring the field, or, in a signature, a name that is no type).
+/// `struct LineReader[x] { file : File[x]; }' declares a holder: its type parameter `x' is a borrow parameter
+/// (a phantom one in the CLR type), and `LineReader[x]' outside it names a holder of the borrow `x'.
+/// Only programs that were errors before (a type given too many arguments, an unbound type name) mean borrows.
+internal sealed class BorrowLabels { public Names : list[string]; public this(names : list[string]) { Names=names; } }
+
+internal sealed class BorrowTypeState
+{
+  public located : SCG.Dictionary[string,list[string]]=SCG.Dictionary();
+  public parameters : SCG.Dictionary[TypeInfo,list[int]]=SCG.Dictionary();
+  public busy : SCG.HashSet[TypeInfo]=SCG.HashSet();
+  public fields : SCG.Dictionary[IField,list[string]]=SCG.Dictionary();
+  public external : SCG.Dictionary[TypeInfo,list[int]*SCG.Dictionary[string,list[string]]]=SCG.Dictionary();
+}
+
+internal module BorrowTypes
+{
+  // (one compilation's: a warm compiler runs many)
+  states : System.Runtime.CompilerServices.ConditionalWeakTable[Nemerle.Compiler.manager_class.ManagerClass,BorrowTypeState]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  State : BorrowTypeState { get { states.GetValue(Nemerle.Compiler.manager_class.ManagerClass.Instance,_=>BorrowTypeState()) } }
+
+  /// The borrows a type expression names, by the expression.
+  labels : System.Runtime.CompilerServices.ConditionalWeakTable[PExpr,BorrowLabels]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  // (and by where they are written: macros copy type expressions)
+  static Place(location : Location) : string
+  { location.File+":"+location.Line.ToString()+":"+location.Column.ToString()+":"+location.EndLine.ToString()+":"+location.EndColumn.ToString() }
+  // a holder's borrow parameters, by its type
+  // (types being worked out now)
+
+  /// The borrows `type' names, positionally (null for none).
+  public Labels(type : PExpr) : list[string]
+  {
+    when(type==null) return null;
+    mutable found;
+    if(labels.TryGetValue(type,out found)) found.Names
+    else lock(State.located) { mutable byPlace; if(type.Location.IsSourceAvailable && State.located.TryGetValue(Place(type.Location),out byPlace)) byPlace else null }
+  }
+
+  /// The borrows written at a place (a parameter's or result's type location).
+  public LabelsAt(location : Location) : list[string]
+  {
+    lock(State.located) { mutable found; if(location.IsSourceAvailable && State.located.TryGetValue(Place(location),out found)) found else null }
+  }
+
+  // fields' borrows, kept when they are bound
+  public NoteField(field : IField, type : PExpr) : void
+  {
+    mutable box;
+    def found=if(type!=null && labels.TryGetValue(type,out box)) box.Names else null;
+    when(found!=null) lock(State.fields) State.fields[field]=found;
+  }
+  public FieldLabels(field : IField) : list[string]
+  {
+    lock(State.fields) { mutable found; if(State.fields.TryGetValue(field,out found)) found else null }
+  }
+
+  /// Whether a parsed type names a borrow (without binding it).
+  public Names(type : PExpr) : bool { Labels(type)!=null }
+
+  Record(type : PExpr, names : list[string]) : void
+  {
+    lock(labels)
+    {
+      _=labels.Remove(type);
+      labels.Add(type,BorrowLabels(names));
+      when(type.Location.IsSourceAvailable) lock(State.located) State.located[Place(type.Location)]=names;
+    }
+  }
+
+  static Simple(argument : PExpr) : string
+  {
+    match(argument)
+    {
+      | PExpr.Ref(name) => name.Id
+      | _ => null
+    }
+  }
+
+  static Lookup(env : GlobalEnv, from : TypeBuilder, idl : list[string], count : int) : TypeInfo
+  {
+    // (as the binder finds types, without its messages)
+    def (members,aliases)=try { env.LookupSymbolPriority(idl,from) } catch { | _ is System.Exception => (SCG.List(),SCG.List()) };
+    mutable found : TypeInfo=null;
+    foreach(info is TypeInfo in members) when(found==null && info.SourceTyparmsCount==count && (from==null || info.CanAccess(from))) found=info;
+    foreach(info is TypeInfo in aliases) when(found==null && info.SourceTyparmsCount==count && (from==null || info.CanAccess(from))) found=info;
+    found
+  }
+
+  /// The arguments `T[args]' binds with: a borrow named in an extra trailing argument is left out, and one given to a
+  /// holder's borrow parameter outside it is the phantom `object'. `typeVariable' tells a type parameter in scope.
+  public Split(env : GlobalEnv, from : TypeBuilder, type : PExpr, idl : list[string], arguments : list[PExpr],
+               typeVariable : PExpr -> bool) : list[PExpr]
+  {
+    when(arguments.IsEmpty || env==null) return arguments;
+    // a name that is a borrow, not a type: a type parameter in scope, or a simple name no type has
+    def label(argument : PExpr) : bool
+    {
+      def name=Simple(argument);
+      name!=null && (typeVariable(argument) || Lookup(env,from,[name],0)==null && !Exists(env,from,name))
+    }
+    def unbound(argument : PExpr) : bool { Simple(argument)!=null && !typeVariable(argument) && Lookup(env,from,[Simple(argument)],0)==null && !Exists(env,from,Simple(argument)) }
+    def count=arguments.Length;
+    def phantom(info : TypeInfo, given : list[PExpr]) : list[PExpr] * list[string]
+    {
+      def borrows=BorrowParameters(info);
+      if(borrows.IsEmpty) (given,[])
+      else
+      {
+        mutable names=[];
+        mutable index=0;
+        def result=given.Map(argument=>
+        {
+          def at=index; index++;
+          if(borrows.Contains(at) && unbound(argument)) { names ::= Simple(argument); <[ object ]> }
+          else { when(borrows.Contains(at) && Simple(argument)!=null) names ::= Simple(argument); argument }
+        });
+        (result,names.Rev())
+      }
+    }
+    def exact=Lookup(env,from,idl,count);
+    if(exact!=null)
+    {
+      def (result,names)=phantom(exact,arguments);
+      unless(names.IsEmpty) Record(type,names);
+      result
+    }
+    else
+    {
+      mutable taken=count-1;
+      mutable result=arguments;
+      mutable searching=true;
+      while(searching && taken>=0)
+      {
+        def extra=arguments.ChopFirstN(taken);
+        def info=if(extra.ForAll(label)) Lookup(env,from,idl,taken) else null;
+        if(info!=null)
+        {
+          def (kept,names)=phantom(info,arguments.FirstN(taken));
+          Record(type,names+extra.Map(Simple));
+          result=kept;
+          searching=false;
+        }
+        else taken--;
+      }
+      result
+    }
+  }
+
+  static Exists(env : GlobalEnv, from : TypeBuilder, name : string) : bool
+  {
+    mutable any=false;
+    foreach(count in [1,2,3,4]) when(!any && Lookup(env,from,[name],count)!=null) any=true;
+    any
+  }
+
+  /// A holder's borrow parameters: the type parameters its fields name as borrows.
+  public BorrowParameters(info : TypeInfo) : list[int]
+  {
+    when(info==null || info.TyparmsCount==0) return [];
+    lock(State.parameters)
+    {
+      mutable known;
+      when(State.parameters.TryGetValue(info,out known)) return known;
+      when(State.busy.Contains(info)) return [];
+      _=State.busy.Add(info);
+    }
+    def result=try
+    {
+      match(info)
+      {
+        | builder is TypeBuilder => SourceParameters(builder)
+        | _ => External(info)[0]
+      }
+    }
+    finally lock(State.parameters) _=State.busy.Remove(info);
+    lock(State.parameters) State.parameters[info]=result;
+    result
+  }
+
+  // a library holder: its constructors' signatures name its borrow parameters and its fields' borrows
+  static External(info : TypeInfo) : list[int]*SCG.Dictionary[string,list[string]]
+  {
+    lock(State.external) { mutable known; when(State.external.TryGetValue(info,out known)) return known; }
+    mutable borrows=[];
+    def labelled=SCG.Dictionary();
+    match(info.Manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowSignatureAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) && info.SystemType!=null =>
+        def constructors=try { info.SystemType.GetConstructors(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance) } catch { | _ is System.Exception => array(0) };
+        foreach(constructor in constructors)
+        {
+          def attributes=try { constructor.GetCustomAttributesData() } catch { | _ is System.Exception => null };
+          when(attributes!=null)
+            foreach(attribute in attributes)
+              when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+                foreach(part in (attribute.ConstructorArguments[0].Value :> string).Split(';'))
+                {
+                  def equals=part.IndexOf('=');
+                  when(equals>0)
+                  {
+                    def words=part.Substring(equals+1).Split(',');
+                    if(part.StartsWith("t="))
+                      foreach(word in words) when(word.Length>0 && !borrows.Contains(int.Parse(word))) borrows ::= int.Parse(word);
+                    else when(part.StartsWith("f."))
+                    {
+                      mutable names=[];
+                      foreach(word in words) when(word.Length>0) names ::= word;
+                      labelled[part.Substring(2,equals-2)]=names.Rev();
+                    }
+                  }
+                }
+        }
+      | _ => ();
+    }
+    def result=(borrows.Rev(),labelled);
+    lock(State.external) State.external[info]=result;
+    result
+  }
+
+  public ExternalFieldLabels(owner : TypeInfo, name : string) : list[string]
+  {
+    if(owner==null || owner is TypeBuilder) []
+    else { mutable found; if(External(owner)[1].TryGetValue(name,out found)) found else [] }
+  }
+
+  static SourceParameters(builder : TypeBuilder) : list[int]
+  {
+    def names=builder.Typarms.Map(parameter=>parameter.Name);
+    mutable found=[];
+    foreach(part in builder.AstParts)
+    {
+      def members=match(part)
+      {
+        | TopDeclaration.Class(_,decls) | TopDeclaration.Variant(_,decls) => decls
+        | _ => []
+      };
+      foreach(member in members)
+        match(member)
+        {
+          | ClassMember.Field(ty=type) =>
+            foreach(name in FieldBorrows(builder,type,names)) unless(found.Contains(name)) found ::= name;
+          | _ => ();
+        }
+    }
+    mutable index=0;
+    mutable result=[];
+    foreach(name in names) { when(found.Contains(name)) result ::= index; index++; }
+    result.Rev()
+  }
+
+  // the type parameters a field's type names as borrows
+  static FieldBorrows(builder : TypeBuilder, type : PExpr, names : list[string]) : list[string]
+  {
+    match(type)
+    {
+      | PExpr.Indexer(head,arguments) | PExpr.GenericSpecifier(head,arguments) =>
+        match(Nemerle.Compiler.Utility.Util.QidOfExpr(head))
+        {
+          | Some((idl,_)) =>
+            def count=arguments.Length;
+            def env=builder.GlobalEnv;
+            def exact=Lookup(env,builder,idl,count);
+            if(exact!=null)
+            {
+              def borrows=BorrowParameters(exact);
+              mutable index=0;
+              mutable result=[];
+              foreach(argument in arguments)
+              {
+                when(borrows.Contains(index) && Simple(argument)!=null && names.Contains(Simple(argument))) result ::= Simple(argument);
+                index++;
+              }
+              result
+            }
+            else
+            {
+              mutable result=[];
+              mutable taken=count-1;
+              while(result.IsEmpty && taken>=0)
+              {
+                def extra=arguments.ChopFirstN(taken);
+                when(extra.ForAll(argument=>Simple(argument)!=null && names.Contains(Simple(argument))) && Lookup(env,builder,idl,taken)!=null)
+                  result=extra.Map(Simple);
+                taken--;
+              }
+              result
+            }
+          | None => []
+        }
+      | _ => []
+    }
+  }
+}

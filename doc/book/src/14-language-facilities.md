@@ -132,6 +132,58 @@ an exclusive borrow is lent, and a plain function type accepts a function that
 only reads. Interfaces, overrides and libraries keep the rules. A function type
 cannot take ownership of its argument (`x[Owner]`) yet.
 
+A type can store a borrow without rules. `File[x]` is a `File` borrowed as `x`,
+and a type whose fields name `x` holds that borrow, `LineReader[x]`. A function
+that names the same borrow in a parameter and its result hands it on:
+
+```nemerle
+class File
+{
+  public mutable N : int;
+  public Close() : void { N = 0; }
+  public Read() : int { N }
+}
+
+struct LineReader[x]
+{
+  public file : File[x];
+  public mutable line : int;
+  public this(file : File[x]) { this.file = file; }
+  public Next() : int { line++; file.Read() + line }
+}
+
+Open(f : File[x]) : LineReader[x] { LineReader(f) }
+
+Use(f : File) : int
+{
+  def reader = Open(f);
+  def first = reader.Next();
+  f.Close();          // `reader' is not used after this
+  first
+}
+
+def file = File();
+file.N = 41;
+System.Console.WriteLine(Use(file));
+```
+
+```text
+42
+```
+
+While `reader` is used, changing `f` (`f.Close()`, `f.N = 3`) is an error,
+reading it is fine, and loops count every pass. A holder stays in the function
+that has it: as a local, a receiver, or an argument for a parameter that names
+a borrow. Returning it needs a result that names its borrow (`R[x]`), and
+storing it in a field, capturing it or giving it to a plain parameter is an
+error. What it borrows is read-only through it, and its borrow fields are set
+in its constructors from parameters borrowed as they are. A holder can be a
+class or a struct, and can hold another holder. Libraries keep all of this.
+
+Only programs that were errors before mean borrows here: `File` takes no type
+argument, or `x` is no type. `class Box[x] { items : list[x]; }` is the classic
+generic type it always was.
+
 A checked library function can return a borrow of an owned field. The
 `BorrowedResult(0)` contract ties the result to the first parameter; the compiler
 checks the returned field's origin and keeps that storage borrowed at the caller.
