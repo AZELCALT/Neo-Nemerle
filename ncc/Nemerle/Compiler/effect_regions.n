@@ -258,6 +258,16 @@ internal module EffectRegions
     if(valid) keys else null
   }
 
+  /// A call of a constructor or method that keeps to its object: it cannot leave its frame.
+  public ProvenCall(function : TExpr, proofs : RegionProofs) : bool
+  {
+    match(Ownership.Strip(function))
+    {
+      | TExpr.MethodRef(_,method,_,_) | TExpr.StaticRef(_,method is IMethod,_) => proofs.Proven(method)
+      | _ => false
+    }
+  }
+
   /// `Counter()': a fresh object of a class (any class: what its code may do counts as its effects).
   public FreshObject(value : TExpr) : bool
   {
@@ -545,6 +555,42 @@ internal module EffectRegions
 
     mutable canSuspend=false;
     def caches=Caches(body);
+    // objects whose constructor keeps to them: their fields are the region's, and so is what their checked methods do
+    def proofs=RegionProofs.For(ManagerClass.Instance);
+    def ownRoots : SCG.HashSet[LocalValue]=SCG.HashSet();
+    // calls of checked methods on region storage, by the storage's root: their state is the region's
+    def ownCalls=SCG.Dictionary.[TExpr,LocalValue](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    foreach(entry in arrays)
+      when(roots[entry.Key]==entry.Key)
+        match(Ownership.Strip(match(Allocation(entry.Value)) { | TExpr.DebugInfo(fresh,_) => fresh | _ => entry.Value }))
+        {
+          | TExpr.Call(TExpr.StaticRef(_,constructor is IMethod,_),_,_) as call when constructor.IsConstructor && proofs.Proven(constructor) =>
+            _=ownRoots.Add(entry.Key);
+            ownCalls[call]=entry.Key;
+          | _ => ();
+        }
+    def ownLocal(value : TExpr) : LocalValue
+    {
+      mutable found;
+      match(Ownership.Strip(value))
+      { | TExpr.LocalRef(local) when roots.TryGetValue(local,out found) && ownRoots.Contains(found) => found | _ => null }
+    }
+    // the own object a field is of (through its struct fields), or null
+    def ownField(node : TExpr) : LocalValue
+    {
+      match(Ownership.Strip(node))
+      {
+        | TExpr.FieldMember(receiver,_) =>
+          def direct=ownLocal(receiver);
+          if(direct!=null) direct
+          else match(Ownership.Strip(receiver))
+          {
+            | TExpr.FieldMember as inner when RegionProofs.ValueType(inner.Type) => ownField(inner)
+            | _ => null
+          }
+        | _ => null
+      }
+    }
     // a `def' or `mutable' of the region that holds tagged storage
     def regionLocal(target : TExpr) : bool
     { match(Ownership.Strip(target)) { | TExpr.LocalRef(local) => defined.Contains(local) && roots.ContainsKey(local) | _ => false } }
@@ -560,10 +606,43 @@ internal module EffectRegions
         | _ => info.Walk(value);
       }
     }
+    // the root of the storage a checked method is called on (an own object, a field of one, a struct element)
+    def ownReceiver(info : ExprWalkInfo, receiver : TExpr, method : IMethod) : LocalValue
+    {
+      def direct=ownLocal(receiver);
+      if(direct!=null) direct
+      else if(ownField(receiver)!=null) { accesses[Ownership.Strip(receiver)]=ownField(receiver); ownField(receiver) }
+      else match(Ownership.Strip(receiver))
+      {
+        | TExpr.ArrayIndexer(container,indices) as indexer when method.DeclaringType.IsValueType && root(container)!=null =>
+          accesses[indexer]=root(container); kept(info,container); foreach(index in indices) info.Walk(index);
+          root(container)
+        | _ => null
+      }
+    }
+    // storage a checked method may be called on
+    def ownTarget(receiver : TExpr, method : IMethod) : bool
+    {
+      ownLocal(receiver)!=null || ownField(receiver)!=null
+        || method.DeclaringType.IsValueType && match(Ownership.Strip(receiver)) { | TExpr.ArrayIndexer(container,_) => root(container)!=null | _ => false }
+    }
     ExprWalker().Walk(body,info=>
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
+        | TExpr.Call(TExpr.MethodRef(receiver,method,_,_),arguments,_) as node
+            when ownTarget(receiver,method) && proofs.Proven(method) =>
+          ownCalls[node]=ownReceiver(info,receiver,method);
+          info.Skip();
+          foreach(argument in arguments) info.Walk(argument.expr);
+        | TExpr.FieldMember as node when ownField(node)!=null && root(node)==null =>
+          mutable at=Ownership.Strip(node);
+          while(at is TExpr.FieldMember)
+          {
+            accesses[at]=ownField(node);
+            at=match(at) { | TExpr.FieldMember(receiver,_) => Ownership.Strip(receiver) | _ => null };
+          }
+          info.Skip();
         | TExpr.FieldMember as node when ElementObject(node,caches)!=null && candidate(ElementObject(node,caches))!=null =>
           def (indexer,chain)=ElementField(node,caches);
           def local=candidate((indexer :> TExpr.ArrayIndexer).obj);
@@ -638,7 +717,7 @@ internal module EffectRegions
             else if(inherited!=null && inherited.Plans.ContainsKey(node))
             { when(Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).MaySuspend(method)) canSuspend=true; }
             else unless(Ownership.Strip(function) is TExpr.OpCode || CallsLocal(function,functions) ||
-                        inherited!=null && inherited.Plans.ContainsKey(node) || !MaySuspend(function))
+                        inherited!=null && inherited.Plans.ContainsKey(node) || !MaySuspend(function) || ProvenCall(function,proofs))
               canSuspend=true;
           }
         | argument is Parm when argument.kind!=ParmKind.Normal =>
@@ -661,6 +740,8 @@ internal module EffectRegions
       allowed.Ends[identity] = !canSuspend;
       foreach(entry in roots) unless(invalid.Contains(entry.Value)) allowed.Storage[entry.Key]=identity;
     }
+    unless(canSuspend)
+      foreach(entry in ownCalls) unless(invalid.Contains(entry.Value)) allowed.Plans[entry.Key]=[("State","")];
     foreach(entry in pending)
     {
       def (method,keys,sources)=entry.Value;
@@ -669,5 +750,142 @@ internal module EffectRegions
     unless(canSuspend)
       foreach(entry in accesses) unless(invalid.Contains(entry.Value)) _=allowed.Accesses.Add(entry.Key);
     allowed
+  }
+}
+
+/// Which constructors and methods use `this' only for their object's own fields and their own checked methods, and no
+/// other state: as region storage, such an object's state is its region's. A body is checked when it is typed; the
+/// proof of one that calls its object's other methods holds when theirs do (and recursion among them is fine).
+internal sealed class RegionProofs
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,RegionProofs]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  public static For(manager : ManagerClass) : RegionProofs { instances.GetValue(manager,value=>RegionProofs(value)) }
+
+  manager : ManagerClass;
+  // the body's own proof, and the methods of its object it calls
+  bodies : SCG.Dictionary[IMethod,bool*list[IMethod]*list[IMethod]]=SCG.Dictionary();
+  // (methods being proved now: assumed to hold)
+  busy : SCG.HashSet[IMethod]=SCG.HashSet();
+  this(manager : ManagerClass) { this.manager=manager; }
+
+  public static ValueType(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  { type!=null && match(type.Hint) { | Some(FixedType.Class(info,_)) => info.IsValueType | _ => false } }
+
+  public static Candidate(method : IMethod) : bool
+  {
+    method!=null && !method.IsStatic && !method.IsAbstract && method.DeclaringType!=null && !method.DeclaringType.IsInterface
+      && !(method.Attributes %&& NemerleModifiers.Extern)
+      && (method.IsConstructor || !(method.Attributes %&& NemerleModifiers.Virtual) || method.IsFinal || method.DeclaringType.IsSealed
+          || method.DeclaringType.IsValueType)
+  }
+
+  public Record(method : MethodBuilder, body : TExpr) : void
+  {
+    when(!Candidate(method)) return;
+    def proof=if(method.HasAsyncBody || method.Header.yield_type!=null) (false,[],[]) else Prove(method,body);
+    manager.OnCommit(()=>lock(bodies) bodies[method]=proof);
+  }
+
+  Prove(method : MethodBuilder, body : TExpr) : bool*list[IMethod]*list[IMethod]
+  {
+    mutable own=true;
+    mutable calls=[];
+    // (other calls: checked when the proof is asked, after typing)
+    mutable others=[];
+    def owner=method.DeclaringType;
+    // `this', or a field of a struct field of it
+    def self(value : TExpr) : bool
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.This => true
+        | TExpr.LocalRef(local) => local.ValKind is LocalValue.Kind.ClosurisedThisPointer || local.Name=="_N_closurised_this_ptr"
+        | TExpr.FieldMember(receiver,_) when ValueType(receiver.Type) => self(receiver)
+        | _ => false
+      }
+    }
+    def fail(info : ExprWalkInfo) : void { own=false; info.Stop(); }
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | function is TFunHeader when function.usage==FunctionUsage.UsedAsFirstClass => fail(info);
+        | TExpr.FieldMember(receiver,_) when self(receiver) => info.Skip();
+        | TExpr.Call(TExpr.MethodRef(receiver,callee,_,_),arguments,_) when self(receiver) =>
+          if(callee.DeclaringType.Equals(owner) && Candidate(callee))
+          { calls ::= callee; info.Skip(); foreach(argument in arguments) info.Walk(argument.expr); }
+          else fail(info);
+        | TExpr.Call(TExpr.Base(constructor),arguments,_) =>
+          unless(constructor.DeclaringType.FullName=="System.Object") calls ::= constructor;
+          info.Skip(); foreach(argument in arguments) info.Walk(argument.expr);
+        | TExpr.Call(function,_,_) =>
+          match(Ownership.Strip(function))
+          {
+            | TExpr.OpCode | TExpr.LocalFunRef => ();
+            | TExpr.MethodRef(_,callee,_,_) | TExpr.StaticRef(_,callee is IMethod,_) => others ::= callee;
+            | _ => fail(info);
+          }
+        | TExpr.This | TExpr.Base | TExpr.ArrayIndexer | TExpr.PointerIndexer | TExpr.HandleEffect | TExpr.CoroutineSuspend
+        | TExpr.MethodAddress | TExpr.ClosureObjectOf | TExpr.ClosureFieldOf => fail(info);
+        | TExpr.FieldMember(_,field) | TExpr.StaticRef(_,field is IField,_) when field.IsMutable => fail(info);
+        | TExpr.LocalRef as node when self(node) => fail(info);
+        | argument is Parm when argument.kind!=ParmKind.Normal => fail(info);
+        | _ => ();
+      });
+    (own,calls,others)
+  }
+
+  /// Whether a constructor or method keeps to its object (see above).
+  public Proven(method : IMethod) : bool
+  {
+    when(!Candidate(method)) return false;
+    lock(bodies) when(busy.Contains(method)) return true;
+    match(method)
+    {
+      | source is MethodBuilder =>
+        mutable proof;
+        unless(lock(bodies) bodies.ContainsKey(method))
+        {
+          manager.CheckShared("region proof");
+          Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).TypeNow(source);
+        }
+        unless(lock(bodies) bodies.TryGetValue(method,out proof)) return false;
+        def (own,calls,others)=proof;
+        if(!own || others.Exists(callee=>Nemerle.Compiler.effect_analysis.EffectAnalysis.MayTouchState(manager,callee))) false
+        else
+        {
+          lock(bodies) _=busy.Add(method);
+          try calls.ForAll(Proven) finally lock(bodies) _=busy.Remove(method);
+        }
+      | _ =>
+        match(manager.CoreEnv.LookupType(["Nemerle","Internal","RegionOwnAttribute"]))
+        {
+          | Some(marker) when !(marker is TypeBuilder) =>
+            def handle=method.GetMethodBase();
+            mutable found=false;
+            when(handle!=null)
+              foreach(attribute in handle.GetCustomAttributesData())
+                when(attribute.AttributeType==marker.SystemType) found=true;
+            found
+          | _ => false
+        }
+    }
+  }
+
+  /// Marks the proved code of this compilation, for the libraries that use it.
+  public static Emit(manager : ManagerClass) : void
+  {
+    mutable proofs;
+    unless(instances.TryGetValue(manager,out proofs)) return;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","RegionOwnAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        def methods=lock(proofs.bodies) SCG.List(proofs.bodies.Keys);
+        foreach(method is MethodBuilder in methods)
+          when(proofs.bodies[method][0] && proofs.Proven(method))
+            manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType));
+      | _ => ();
+    }
   }
 }
