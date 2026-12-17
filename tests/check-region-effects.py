@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Regions: `State(r)' is an effect of its own, so a helper may do other work and its caller's region ends only that;
+region storage is an array of any element, also allocated in loops and local functions that are only called."""
+import argparse
+import pathlib
+import shutil
+import subprocess
+import tempfile
+
+p = argparse.ArgumentParser()
+p.add_argument('--toolchain', type=pathlib.Path, required=True)
+p.add_argument('--case', action='append', default=[], help='run only the named cases')
+a = p.parse_args()
+tc = a.toolchain.resolve()
+work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-region-effects-'))
+print('Region effect checks:', work, flush=True)
+shutil.copy(tc / 'Nemerle.dll', work)
+
+PRE = '''W(x:object):void { System.Console.WriteLine(x) }
+'''
+# (name, source, what it prints with `|' between the lines, or `!' and a part of an error)
+CASES = [
+    ('helper-calls-helper','Bump(a:RegionArray[int,r]):void \\ State(r) { a[0]+=1; } Twice(a:RegionArray[int,r]):void { Bump(a); Bump(a); } Answer():int \\ {} { region s { def a=array[40] @ s; Twice(a); a[0] } } W(Answer());','42'),
+    ('helper-io','Log(a:RegionArray[int,r]):void { a[0]+=1; System.Console.WriteLine(a[0]); } Answer():int \\ IO { region s { def a=array[41] @ s; Log(a); a[0] } } W(Answer());','42|42'),
+    ('written-state-r','Fill(a:RegionArray[int,r],v:int):void \\ State(r) { a[0]=v; } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a,42); a[0] } } W(Answer());','42'),
+    ('written-state-r-io','Fill(a:RegionArray[int,r],v:int):void \\ {State(r), IO} { a[0]=v; System.Console.WriteLine(v); } Answer():int \\ IO { region s { def a=array(1) @ s; Fill(a,42); a[0] } } W(Answer());','42|42'),
+    ('written-other-name','Fill(a:RegionArray[int,q],v:int):void \\ State(q) { a[0]=v; } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a,42); a[0] } } W(Answer());','42'),
+    ('outer-state-kept','mutable count=0; Fill(a:RegionArray[int,r]):void { a[0]=1; count+=1; } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a); a[0] } } W(Answer());','!declared effect formula {} does not match inferred {State}'),
+    ('outer-state-written','mutable count=0; Fill(a:RegionArray[int,r]):void { a[0]=41; count+=1; } Answer():int \\ State { region s { def a=array(1) @ s; Fill(a); a[0]+count } } W(Answer());','42'),
+    ('plain-state-is-not-region','Fill(a:RegionArray[int,r]):void \\ State { a[0]=1; } W(1);','!does not match inferred {State(r)}'),
+    ('pure-helper-writes','Fill(a:RegionArray[int,r]):void \\ {} { a[0]=1; } W(1);','!does not match inferred {State(r)}'),
+    ('both-written','mutable count=0; Fill(a:RegionArray[int,r]):void \\ {State, State(r)} { a[0]=41; count+=1; } Answer():int \\ State { region s { def a=array(1) @ s; Fill(a); a[0]+count } } W(Answer());','42'),
+    ('unknown-callee-suspends','Twice(n:int):int { n*2 } Fill(a:RegionArray[int,r]):void { a[0]=Twice(21); } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a); a[0] } } W(Answer());','!does not match inferred {State}'),
+    ('written-callee','Twice(n:int):int \\ {} { n*2 } Fill(a:RegionArray[int,r]):void { a[0]=Twice(21); } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a); a[0] } } W(Answer());','42'),
+    ('math-callee','Fill(a:RegionArray[int,r]):void { a[0]=System.Math.Max(42,1); } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a); a[0] } } W(Answer());','42'),
+    ('callback-suspends','Fill(a:RegionArray[int,r], f:int->int):void { a[0]=f(41); } Answer():int \\ {} { region s { def a=array(1) @ s; Fill(a, x=>x+1); a[0] } } W(Answer());','!does not match'),
+    ('helper-saves','mutable saved:array[int]=null; Fill(a:RegionArray[int,r]):void { saved=a; } W(1);','!a region helper requires'),
+    ('helper-prints-array','Fill(a:RegionArray[int,r]):void { System.Console.WriteLine(a); } W(1);','!a region helper requires'),
+    ('helper-closure','Fill(a:RegionArray[int,r]):void { def f=()=>a[0]; _=f(); } W(1);','!a region helper requires'),
+    ('local-region-io','Answer():int \\ IO { region s { def a=array[41] @ s; a[0]+=1; System.Console.WriteLine(a[0]); a[0] } } W(Answer());','42|42'),
+    ('local-region-closure-call','Answer(f:int->int):int \\ {} { region s { def a=array[41] @ s; a[0]=f(a[0]); a[0] } } W(1);','!does not match'),
+    ('alloc-helper-io','Make(n:int):RegionArray[int,r] { def a=array(n) @ r; System.Console.WriteLine(n); a } Answer():int \\ IO { region s { def a=Make(3) @ s; a[0]=42; a[0] } } W(Answer());','3|42'),
+    ('helper-local-region','Bump(a:RegionArray[int,r]):void { a[0]+=1; } Use(a:RegionArray[int,r]):void { region t { def b=array[1] @ t; Bump(b); a[0]+=b[0]; } } Answer():int \\ {} { region s { def a=array[40] @ s; Use(a); Bump(a); a[0] } } W(Answer());','43'),
+    ('helper-other-params','Fill(a:RegionArray[int,r], xs:list[int], name:string):void { foreach(x in xs) a[0]+=x; _=name; } Answer(xs:list[int]):int \\ {} { region s { def a=array(1) @ s; Fill(a,xs,"n"); a[0] } } W(Answer([40,2]));','42'),
+    ('helper-perform','effect Ask { def ask():int; } Fill(a:RegionArray[int,r]):void { a[0]=perform Ask.ask(); } Answer():int \\ Ask { region s { def a=array(1) @ s; Fill(a); a[0] } } W(1);','!does not match inferred'),
+    ('helper-length','Sum(a:RegionArray[int,r]):int \\ State(r) { mutable t=0; for(mutable i=0;i<a.Length;i++) t+=a[i]; t } Answer():int \\ {} { region s { def a=array[40,2] @ s; Sum(a) } } W(Answer());','42'),
+    ('message-renders','Fill(a:RegionArray[int,r]):void \\ IO { a[0]=1; } W(1);','!does not match inferred {State(r)}'),
+    ('outside-region-call','Bump(a:RegionArray[int,r]):void { a[0]+=1; } Bump(array[1]);','!same named region'),
+    ('strings','Answer():string \\ {} { region s { def a=array["a","b"] @ s; a[0]=a[1]; a[0] } } W(Answer());','b'),
+    ('objects','class P { public mutable N:int; } Answer(p:P):int \\ {} { region s { def a=array[p,p] @ s; a[1]=null; if(a[1]==null) 1 else 0 } } W(Answer(P()));','1'),
+    ('object-field-write-is-state','class P { public mutable N:int; } Answer(p:P):int \\ {} { region s { def a=array[p] @ s; a[0].N=42; a[0].N } } W(1);','!does not match inferred {State}'),
+    ('structs','[Record] struct Pt { public mutable X:int; public mutable Y:int; } Answer():int \\ {} { region s { def a : array[Pt]=array(2) @ s; a[0].X=40; a[1].Y=2; a[0].X+a[1].Y } } W(Answer());','42'),
+    ('nested-structs','[Record] struct In { public mutable V:int; } [Record] struct Out { public mutable I:In; } Answer():int \\ {} { region s { def a : array[Out]=array(1) @ s; a[0].I.V=42; a[0].I.V } } W(Answer());','42'),
+    ('anonymous-structs','[Record] struct Pt { public mutable X:int; } Answer():int \\ {} { region { def a=array(1) : array[Pt]; a[0].X=42; a[0].X } } W(Answer());','42'),
+    ('struct-method-escapes','struct Pt { public mutable X:int; public Bump():void { X++ } } Answer():int \\ {} { region s { def a : array[Pt]=array(1) @ s; a[0].Bump(); a[0].X } } W(1);','!'),
+    ('two-dimensional','Answer():int \\ {} { region s { def a : array.[2][int]=array(2,2) @ s; a[1,1]=42; a[1,1] } } W(Answer());','42'),
+    ('jagged-escape','Answer():int \\ {} { region s { def b=array[1] @ s; def a=array[b] @ s; a[0][0] } } W(1);','!cannot escape its region'),
+    ('alloc-in-while','Answer():int \\ {} { region s { mutable t=0; mutable i=0; while(i<3) { def b=array[i] @ s; b[0]+=1; t+=b[0]; i++ } t } } W(Answer());','6'),
+    ('alloc-in-for','Answer():int \\ {} { region s { mutable t=0; for(mutable i=0;i<4;i++) { def b=array(i+1) @ s; b[i]=i; t+=b[i]; } t } } W(Answer());','6'),
+    ('alloc-in-local-function','Answer():int \\ {} { region s { def make(n) { def b=array[n] @ s; b[0]+1 } make(20)+make(20) } } W(Answer());','42'),
+    ('alloc-in-recursion','Answer():int \\ {} { region s { def go(n:int):int { if(n==0) 0 else { def b=array[n] @ s; b[0]+go(n-1) } } go(8)+6 } } W(Answer());','42'),
+    ('alloc-in-lambda','Answer():int { region s { def f=fun(n:int) { def b=array[n] @ s; b[0] }; f(42) } } W(1);','!closure cannot allocate'),
+    ('loop-array-escapes','Answer():int { region s { mutable keep:array[int]=null; for(mutable i=0;i<2;i++) { def b=array[i] @ s; keep=b; } 0 } } W(1);','!cannot escape its region'),
+    ('loop-helper','Make(n:int):RegionArray[int,r] { def a=array(n) @ r; a } Answer():int \\ {} { region s { mutable t=0; for(mutable i=1;i<=3;i++) { def b=Make(i) @ s; b[0]=i; t+=b[0]; } t } } W(Answer());','6'),
+    ('helper-strings','Join(a:RegionArray[string,r]):string \\ State(r) { a[1] } Answer():string \\ {} { region s { def a=array["4","2"] @ s; Join(a) } } W(Answer());','2'),
+    ('helper-structs','[Record] struct Pt { public mutable X:int; } Bump(a:RegionArray[Pt,r]):void \\ State(r) { a[0].X+=1; } Answer():int \\ {} { region s { def a : array[Pt]=array(1) @ s; a[0].X=41; Bump(a); a[0].X } } W(Answer());','42'),
+    ('helper-alloc-strings','Make(n:int):RegionArray[string,r] { def a=array(n) @ r; a[0]="x"; a } Answer():string \\ {} { region s { def a=Make(2) @ s; a[0] } } W(Answer());','x'),
+    ('helper-loop-alloc','Sum(n:int):int \\ {} { region s { mutable t=0; for(mutable i=0;i<n;i++) { def b=array[i] @ s; t+=b[0]; } t } } W(Sum(10));','45'),
+    ('helper-alloc-in-loop','Fill(a:RegionArray[int,r]):void { for(mutable i=0;i<2;i++) { def b=array[i] @ r; a[i]=b[0]+20+i; } } Answer():int \\ {} { region s { def a=array(2) @ s; Fill(a); a[0]+a[1] } } W(Answer());','42'),
+    ('generic-element','Count[T](a:RegionArray[T,r]):int \\ {} { a.Length } Answer():int \\ {} { region s { def a=array["x"] @ s; Count(a)+41 } } W(Answer());','42'),
+    ('scalar-unchanged','Answer():int \\ {} { region s { def a=array[41] @ s; a[0]+=1; a[0] } } W(Answer());','42'),
+]
+
+def ncc(path, out, *extra):
+    r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(path), '-out:' + str(out), '-launcher-',
+                        '-target-references:' + str(tc / 'references'), '-no-color', *extra],
+                       capture_output=True, text=True, timeout=180)
+    return r.returncode, r.stdout + r.stderr
+
+
+def check(name, want, code, text, out):
+    assert 'internal compiler error' not in text.lower(), (name, text)
+    if want.startswith('!'):
+        assert code != 0 and want[1:] in text, (name, want, text)
+    else:
+        assert code == 0, (name, text)
+        out.with_suffix('.runtimeconfig.json').write_text((tc / 'ncc.runtimeconfig.json').read_text())
+        r = subprocess.run(['dotnet', str(out)], capture_output=True, text=True, timeout=60)
+        got = r.stdout.strip().replace('\n', '|')
+        assert got == want, (name, want, got, r.stderr)
+
+
+for name, source, want in CASES:
+    if a.case and name not in a.case: continue
+    main, out = work / 'main.n', work / 'main.dll'
+    main.write_text(PRE + source + '\n')
+    code, text = ncc(main, out)
+    check(name, want, code, text, out)
+    print('PASS:', name, flush=True)
+    if (tc / 'nscript.exe').exists():
+        script = work / 'main.ns'
+        script.write_text(main.read_text())
+        r = subprocess.run(['dotnet', str(tc / 'nscript.exe'), 'run', str(script), '--no-cache'], capture_output=True, text=True, timeout=180)
+        if want.startswith('!'): assert r.returncode != 0 and want[1:] in r.stdout + r.stderr, (name, 'script', r.stdout + r.stderr)
+        else: assert r.stdout.strip().replace('\n', '|') == want, (name, 'script', r.stdout, r.stderr)
+        print('PASS:', name, 'as script', flush=True)
+
+
+# A library's helpers keep their effects and their proof: the consumer does not see their source.
+if not a.case or 'library' in a.case:
+    library, dll = work / 'helpers.n', work / 'helpers.dll'
+    library.write_text('''[Record] public struct Pt { public mutable X:int; }
+public Log(a:RegionArray[int,r]):void \\ {State(r), IO} { a[0]+=1; System.Console.WriteLine(a[0]); }
+public Bump(a:RegionArray[Pt,r]):void { a[0].X+=1; }
+public Make(n:int):RegionArray[string,r] { def a=array(n) @ r; a[0]="made"; a }
+public Twice(n:int):int { n*2 }
+public Call(a:RegionArray[int,r]):void { a[0]=Twice(a[0]); }
+''')
+    code, text = ncc(library, dll, '-target:library')
+    assert code == 0, text
+    library.unlink()
+    out = work / 'use.dll'
+    for name, source, want in [
+        ('library-io', r'Answer():int \ IO { region s { def a=array[41] @ s; Log(a); a[0] } } System.Console.WriteLine(Answer());', '42|42'),
+        ('library-structs', r'Answer():int \ {} { region s { def a : array[Pt]=array(1) @ s; a[0].X=41; Bump(a); a[0].X } } System.Console.WriteLine(Answer());', '42'),
+        ('library-alloc', r'Answer():string \ {} { region s { def a=Make(1) @ s; a[0] } } System.Console.WriteLine(Answer());', 'made'),
+        ('library-may-suspend', r'Answer():int \ {} { region s { def a=array[21] @ s; Call(a); a[0] } } System.Console.WriteLine(Answer());', '!inferred {State}'),
+        ('library-outside-region', 'Log(array[1]);', '!same named region'),
+    ]:
+        main = work / 'use.n'
+        main.write_text('using helpers;\n' + source + '\n')
+        code, text = ncc(main, out, '-r:' + str(dll))
+        check(name, want, code, text, out)
+        print('PASS:', name, flush=True)

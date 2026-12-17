@@ -39,9 +39,20 @@ internal sealed class InferredBorrows
     }
   }
 
-  static Eligible(method : IMethod) : bool
+  /// A region helper: a function given storage of its caller's region, or allocating its result there.
+  static RegionHelper(method : IMethod) : bool
+  { method!=null && (EffectRegions.RegionResult(method)!=null || !EffectRegions.RegionParameters(method).IsEmpty) }
+
+  static RegionEligible(method : IMethod) : bool
   {
     method!=null && !method.IsConstructor && !method.IsAbstract && !(method.Attributes %&& NemerleModifiers.Extern)
+      && (!OwnershipContracts.For(ManagerClass.Instance).NeedsDispatch(method) || method.IsFinal || method.DeclaringType.IsSealed)
+      && method.GetParameters().ForAll(parameter=>parameter.Kind==ParmKind.Normal)
+  }
+
+  static Eligible(method : IMethod) : bool
+  {
+    if(RegionHelper(method)) RegionEligible(method) else method!=null && !method.IsConstructor && !method.IsAbstract && !(method.Attributes %&& NemerleModifiers.Extern)
       && (!OwnershipContracts.For(ManagerClass.Instance).NeedsDispatch(method) || method.IsFinal || method.DeclaringType.IsSealed)
       && (method.ReturnType.Hint is Some(FixedType.Void) || Ownership.ScalarType(method.ReturnType)
           || EffectRegions.RegionResult(method)!=null && EffectRegions.ScalarArray(method.ReturnType))
@@ -57,7 +68,7 @@ internal sealed class InferredBorrows
     def regionSlots=if(parameterSlots.IsEmpty) method.Header.Parameters.Map(_=>null) else parameterSlots;
     def reportRegionFailure() : void
     {
-      Message.Error(method.Location,"a region helper requires a closed function with scalar arguments and direct access to one region");
+      Message.Error(method.Location,"a region helper requires its parameters by value, one region, and the storage of that region kept in the function: no other variable, field, call or closure may get it");
     }
     when(method.HasAsyncBody || method.Header.yield_type!=null || !Eligible(method))
     {
@@ -71,9 +82,9 @@ internal sealed class InferredBorrows
       foreach(parameter in method.Header.Parameters)
       {
         def slot=regionSlots.Nth(index);
-        def valid=if(slot==null) Ownership.ScalarType(parameter.Type)
+        def valid=if(slot==null) true
           else match(parameter.Type.Hint)
-          { | Some(FixedType.Array(element,_)) => slot==name && Ownership.ScalarType(element) | _ => false };
+          { | Some(FixedType.Array) => slot==name | _ => false };
         unless(valid)
         { reportRegionFailure(); return; }
         index++;
@@ -93,7 +104,7 @@ internal sealed class InferredBorrows
     foreach(parameter in method.Header.Parameters)
     {
       modes[position]='-';
-      when(Storage(parameter.Type)) positions[parameter.Declaration]=position;
+      when(if(scoped) regionSlots.Nth(position)!=null else Storage(parameter.Type)) positions[parameter.Declaration]=position;
       position++;
     }
     def index(value : TExpr) : int
@@ -105,6 +116,8 @@ internal sealed class InferredBorrows
     def use(position : int, write : bool) : void
     { if(write) modes[position]='w'; else when(modes[position]=='-') modes[position]='r'; }
     mutable safe=true;
+    // (a helper that can leave its frame to a handler: its caller cannot end the region's state with the region)
+    mutable suspends=false;
     // arrays the helper allocated in its caller's region (`array[...] @ r'): used like its region parameters, and the
     // only new storage it can return
     def made : SCG.HashSet[LocalValue]=SCG.HashSet();
@@ -152,8 +165,15 @@ internal sealed class InferredBorrows
           else plain ::= argument.expr;
           at++;
         }
+        when(valid && MaySuspend(callee)) suspends=true;
         if(valid) Some(plain) else None()
       }
+    }
+    // `a.Length' of the region's storage
+    def regionSize(function : TExpr) : bool
+    {
+      def sized=EffectRegions.ArraySize(function);
+      sized!=null && (index(sized)>=0 || allocated(sized))
     }
     def scan(value : TExpr) : void
     {
@@ -162,10 +182,17 @@ internal sealed class InferredBorrows
       {
         match(Ownership.Strip(place))
         {
-          | TExpr.ArrayIndexer(receiver,indices) as node when index(receiver)>=0 && Ownership.Scalar(place) && !node.NeedAddress =>
+          | TExpr.ArrayIndexer(receiver,indices) as node when index(receiver)>=0 && (scoped || Ownership.Scalar(place)) && !node.NeedAddress =>
             use(index(receiver),write); foreach(argument in indices) scan(argument); true
-          | TExpr.ArrayIndexer(receiver,indices) as node when allocated(receiver) && Ownership.Scalar(place) && !node.NeedAddress =>
+          | TExpr.ArrayIndexer(receiver,indices) as node when allocated(receiver) && !node.NeedAddress =>
             foreach(argument in indices) scan(argument); true
+          // (a field of a struct element of the region's storage)
+          | TExpr.FieldMember as node when scoped && EffectRegions.ElementObject(node)!=null
+              && (index(EffectRegions.ElementObject(node))>=0 || allocated(EffectRegions.ElementObject(node))) =>
+            def receiver=EffectRegions.ElementObject(node);
+            when(index(receiver)>=0) use(index(receiver),write);
+            foreach(argument in (EffectRegions.ElementField(node)[0] :> TExpr.ArrayIndexer).args) scan(argument);
+            true
           | TExpr.FieldMember(receiver,_) as node when !scoped && index(receiver)>=0 && Ownership.Scalar(place) && !node.NeedAddress =>
             use(index(receiver),write); true
           | _ => false
@@ -176,18 +203,22 @@ internal sealed class InferredBorrows
         {
           | _ is PExpr => info.Skip();
           | TExpr.DefValIn(local,source,_) when allocation(source) => _=made.Add(local);
-          | TExpr.DebugInfo as node when node.RegionIdentity!=null && !node.IsEffectRegion && !allocation(node) => safe=false; info.Stop();
+          | TExpr.DebugInfo as node when node.RegionIdentity!=null && node.RegionIdentity.EndsWith("#signature")
+              && !node.IsEffectRegion && !allocation(node) => safe=false; info.Stop();
           | TExpr.LocalRef(local) when made.Contains(local) => safe=false; info.Stop();
           | TExpr.Assign(target,source) when storage(target,true) => info.Skip(); scan(source);
-          | TExpr.Assign(target,_) when scoped && !(Ownership.Strip(target) is TExpr.LocalRef) =>
-            safe=false; info.Stop();
           | TExpr.ArrayIndexer as node when storage(node,false) => info.Skip();
           | TExpr.FieldMember as node when storage(node,false) => info.Skip();
-          | TExpr.ArrayIndexer | TExpr.FieldMember when scoped => safe=false; info.Stop();
+          // (a helper may do other work too: its effects count as they are, and its region's storage stays in it)
+          | TExpr.Assign | TExpr.ArrayIndexer | TExpr.FieldMember when scoped => ();
+          | TExpr.Call(function,_,_) when scoped && !(Ownership.Strip(function) is TExpr.OpCode)
+              && !regionSize(function) && !(helperCall(info.Node :> TExpr,function,(info.Node :> TExpr.Call).parms) is Some(_))
+              && !EffectRegions.CallsLocal(function,functions) =>
+            when(EffectRegions.MaySuspend(function)) suspends=true;
           | TExpr.Call(function,arguments,_) =>
             def sized=EffectRegions.ArraySize(function);
             def queried=index(sized);
-            if(queried>=0 && !scoped || sized!=null && allocated(sized))
+            if(queried>=0 || sized!=null && allocated(sized))
             {
               when(queried>=0) use(queried,false);
               info.Skip();
@@ -201,13 +232,13 @@ internal sealed class InferredBorrows
                         argument.kind==ParmKind.Normal && Ownership.Scalar(argument.expr)))
             { safe=false; info.Stop(); }
           | TExpr.LocalRef(local) when positions.ContainsKey(local) ||
-              local.ValKind is LocalValue.Kind.ClosurisedThisPointer => safe=false; info.Stop();
-          | TExpr.StaticRef(_,field is IField,_) when !field.IsLiteral => safe=false; info.Stop();
-          | TExpr.DefFunctionsIn | TExpr.SelfTailCall when scoped => ();
+              !scoped && local.ValKind is LocalValue.Kind.ClosurisedThisPointer => safe=false; info.Stop();
+          | TExpr.StaticRef(_,field is IField,_) when !scoped && !field.IsLiteral => safe=false; info.Stop();
+          | TExpr.DefFunctionsIn | TExpr.SelfTailCall | TExpr.This | TExpr.Base | TExpr.LocalFunRef when scoped => ();
           | TExpr.This | TExpr.Base | TExpr.DefFunctionsIn | TExpr.LocalFunRef | TExpr.SelfTailCall
           | TExpr.HandleEffect | TExpr.CoroutineSuspend | TExpr.PointerIndexer | TExpr.MethodAddress
           | TExpr.ClosureObjectOf | TExpr.ClosureFieldOf => safe=false; info.Stop();
-          | argument is Parm when argument.kind!=ParmKind.Normal => safe=false; info.Stop();
+          | argument is Parm when !scoped && argument.kind!=ParmKind.Normal => safe=false; info.Stop();
           | _ => ();
         });
     }
@@ -249,7 +280,7 @@ internal sealed class InferredBorrows
       foreach(local in made) when(local.InClosure) safe=false;
     }
     when(scoped && !safe) reportRegionFailure();
-    def result=if(safe && scoped) "2"+System.String(modes)
+    def result=if(safe && scoped) (if(suspends) "3" else "2")+System.String(modes)
       else if(safe && System.Array.Exists(modes,mode=>mode!='-')) "1"+System.String(modes) else null;
     manager.OnCommit(()=>
     {
@@ -343,6 +374,13 @@ internal sealed class InferredBorrows
     unless(Eligible(method)) return false;
     manager.Incremental?.OnUserMacro();
     def profile=Profile(method);
-    profile!=null && profile.Length==method.GetParameters().Length+1 && profile[0]=='2'
+    profile!=null && profile.Length==method.GetParameters().Length+1 && (profile[0]=='2' || profile[0]=='3')
+  }
+
+  /// Whether a region helper can leave its frame to a handler (see EffectRegions.MaySuspend).
+  public MaySuspend(method : IMethod) : bool
+  {
+    unless(HasRegionProof(method)) return true;
+    Profile(method)[0]!='2'
   }
 }

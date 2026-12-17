@@ -88,7 +88,7 @@ internal sealed class EffectSet
       else
       {
         mutable excluded=EffectFormula.Pure() : EffectFormula;
-        foreach(name in ["IO","State","Throw"])
+        foreach(name in ["IO","State","State(r)","Throw"])
           unless(Names.Contains(name)) excluded=EffectFormula.Union(excluded,EffectFormula.Named(name));
         EffectFormula.Complement(excluded)
       }
@@ -191,7 +191,7 @@ internal sealed class EffectAnalysis
   mutable cacheMembers : SCG.Dictionary[string, IMember];
   universe : EffectUniverse = EffectUniverse();
   operationTypes : SCG.Dictionary[string,TypeInfo]=SCG.Dictionary();
-  mutable names : list[string] = ["IO", "State", "Throw"];
+  mutable names : list[string] = ["IO", "State", "State(r)", "Throw"];
   private this(manager : ManagerClass)
   { this.manager=manager; foreach(name in names) universe.Add(name); }
 
@@ -292,6 +292,40 @@ internal sealed class EffectAnalysis
   { instances.GetValue(manager, value=>EffectAnalysis(value)) }
 
   public static Enable(manager : ManagerClass) : void { _=Get(manager); }
+
+  /// Whether calling `method' can leave the caller's frame to an effect handler, which may resume it more than once
+  /// (and so see a region's storage as it was left): unless its written effect is at most IO, state and throwing, or it
+  /// is a CLR method that is given no function to call.
+  public static MaySuspend(manager : ManagerClass, method : IMethod) : bool
+  {
+    when(method==null) return true;
+    def analysis=Get(manager);
+    lock(analysis.methods)
+    {
+      def owner=method.DeclaringType;
+      if(owner==null || owner.IsDelegate || owner.FullName.StartsWith("Nemerle.Builtins.Function")) true
+      else if(Nemerle.Compiler.effect_operations.EffectOperations.Get(manager,method)!=null) true
+      else
+      {
+        def annotation=try { analysis.Contract(method) }
+          catch { | error is System.Exception => when(error is ManagerClass.ParallelConflict) throw error; null };
+        if(annotation!=null)
+          try
+          {
+            def bindings=analysis.ContractRows(method);
+            mutable plain=EffectFormula.Pure() : EffectFormula;
+            foreach(name in ["IO","State","State(r)","Throw"]) plain=EffectFormula.Union(plain,EffectFormula.Named(name));
+            !bindings.IsEmpty || !analysis.universe.Subset(EffectFormulaParser.Parse(annotation),plain)
+          }
+          catch { | error is System.Exception => when(error is ManagerClass.ParallelConflict) throw error; true }
+        else if(owner.FullName=="System.Math" || owner.FullName=="System.MathF") false
+        else if(method is MethodBuilder || analysis.OpenDispatch(method) && owner is Nemerle.Compiler.type_builder.TypeBuilder) true
+        else method.GetParameters().Exists(parameter=>
+          analysis.IsCallable(parameter.Type) || parameter.Type.TypeInfo!=null && (parameter.Type.TypeInfo.IsDelegate
+            || ["System.Delegate","System.MulticastDelegate"].Contains(parameter.Type.TypeInfo.FullName)))
+      }
+    }
+  }
   public static Prepare(manager : ManagerClass) : void
   {
     // The foundational runtime can bootstrap against an older runtime that has
@@ -371,7 +405,8 @@ internal sealed class EffectAnalysis
         analysis.RegisterRows(method.Header,analysis.ownerScope);
         analysis.methods[method.Header]=EffectMethod(method,if(operation!=null)
           analysis.At(EffectTerm.Atom(operation.Effect.FullName),method.Location)
-          else analysis.Summarize(body,method.MemberKind==MemberKinds.Constructor && !method.IsStatic));
+          else analysis.Summarize(body,method.MemberKind==MemberKinds.Constructor && !method.IsStatic,
+                                  EffectRegions.Signature(method,body)));
         when(analysis.IsCallable(method.ReturnType))
         {
           analysis.callableResults[method.Header]=analysis.ResultCallable(body);
@@ -642,14 +677,14 @@ internal sealed class EffectAnalysis
             terms ::= At(EffectTerm.Require(DescribeCallable(value),ExpressionType(value),local.Type),value.Location);
           when(!local.IsMutable && IsCallable(local.Type)) callableAliases[local]=DescribeCallable(value);
           null
-        | TExpr.Call when node.IsOwnershipBookkeeping || regional!=null && regional.Accesses.Contains(node) => null
+        | TExpr.Call when node.IsOwnershipBookkeeping || regional!=null && (regional.Accesses.Contains(node) || regional.SignatureAccesses.Contains(node)) => null
         | TExpr.Call(func, arguments, _) | TExpr.SelfTailCall(func, arguments) =>
           def calledMethod=Nemerle.Compiler.ownership_contracts.OwnershipContracts.For(manager).CalledMethod(func);
           def allocates=EffectRegions.RegionResult(calledMethod)!=null;
           when(allocates || !EffectRegions.RegionParameters(calledMethod).IsEmpty)
           {
             _=regionTargets.Add(Nemerle.Compiler.ownership.Ownership.Strip(func));
-            when(regional==null || !regional.Calls.Contains(node))
+            when(regional==null || !regional.Calls.Contains(node) && !regional.SignatureCalls.Contains(node))
               Message.Error(node.Location,if(allocates)
                 "a region helper's result is bound directly to a local with `@ region', and its arguments come from that region"
                 else "a region helper requires arguments from the same named region");
@@ -693,7 +728,11 @@ internal sealed class EffectAnalysis
                 terms ::= At(EffectTerm.Atom("State"),node.Location);
             | _ =>
               def applied=EffectTerm.Apply(DescribeCallable(func),arguments.Map(argument=>DescribeCallable(argument.expr)));
-              terms ::= At(if(regional!=null && regional.Discharged.Contains(node)) EffectTerm.Remove(applied,"State") else applied,node.Location);
+              // A helper given storage of a region here: its `State(r)' ends with the region, or is plain state when
+              // the region can be left and resumed. Given its caller's own region, it is the caller's `State(r)'.
+              def regionCall=regional!=null && regional.Calls.Contains(node) && !regional.SignatureCalls.Contains(node);
+              terms ::= At(if(regionCall && regional.Discharged.Contains(node)) EffectTerm.Remove(applied,"State(r)")
+                else if(regionCall) EffectTerm.Remove(applied,"State(r)>State") else applied,node.Location);
           }
           match(func,node.Type.Hint)
           {
@@ -753,14 +792,22 @@ internal sealed class EffectAnalysis
           {
             | TExpr.LocalRef(local) when (!local.InClosure || OwnVariable(local)) && !ByReference(local) => ();
             | _ when regional!=null && regional.Accesses.Contains(Nemerle.Compiler.ownership.Ownership.Strip(target)) => ();
+            | _ when regional!=null && regional.SignatureAccesses.Contains(Nemerle.Compiler.ownership.Ownership.Strip(target)) =>
+              terms ::= At(EffectTerm.Atom("State(r)"),node.Location);
             | _ => terms ::= At(EffectTerm.Atom("State"),node.Location);
           }
           null
+        | TExpr.LocalRef when regional!=null && (regional.Accesses.Contains(node) || regional.SignatureAccesses.Contains(node)) => null
         | TExpr.LocalRef(local) when local.IsMutable && local.InClosure && !OwnVariable(local)
             && (local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable") || ByReference(local) =>
           terms ::= At(EffectTerm.Atom("State"),node.Location); null
         | TExpr.ArrayIndexer when regional!=null && regional.Accesses.Contains(node) => null
+        | TExpr.ArrayIndexer when regional!=null && regional.SignatureAccesses.Contains(node) =>
+          terms ::= At(EffectTerm.Atom("State(r)"),node.Location); null
         | TExpr.ArrayIndexer | TExpr.PointerIndexer => terms ::= At(EffectTerm.Atom("State"),node.Location); null
+        | TExpr.FieldMember when regional!=null && regional.Accesses.Contains(node) => null
+        | TExpr.FieldMember(_, field) when field.IsMutable && regional!=null && regional.SignatureAccesses.Contains(node) =>
+          terms ::= At(EffectTerm.Atom("State(r)"),node.Location); null
         | TExpr.StaticRef(_, field is IField, _) | TExpr.FieldMember(_, field) when field.IsMutable =>
           terms ::= At(EffectTerm.Atom("State"),node.Location); null
         | TExpr.Try(protectedBody, handlers) =>
@@ -2474,6 +2521,18 @@ internal sealed class EffectAnalysis
       | EffectTerm.Require => EffectSet()
       | EffectTerm.GenericCreation => EffectSet()
       | EffectTerm.Join(children) => def result=EffectSet(); foreach(child in children) result.Include(Evaluate(child)); result
+      | EffectTerm.Remove(body,"State(r)>State") =>
+        // (a region that can be resumed again: the state of a helper's region is plain state)
+        def result=Evaluate(body);
+        mutable at;
+        when(result.Names.Remove("State(r)"))
+        {
+          _=result.Names.Add("State");
+          when(result.Origins.TryGetValue("State(r)",out at) && !result.Origins.ContainsKey("State")) result.Origins["State"]=at;
+          _=result.Origins.Remove("State(r)");
+        }
+        when(result.Symbolic!=null) result.Symbolic=EffectFormula.Union(EffectFormula.Difference(result.Symbolic,EffectFormula.Named("State(r)")),EffectFormula.Named("State"));
+        result
       | EffectTerm.Remove(body,name) =>
         def result=Evaluate(body); _=result.Names.Remove(name); _=result.Origins.Remove(name);
         when(result.Symbolic!=null) result.Symbolic=EffectFormula.Difference(result.Symbolic,EffectFormula.Named(name));
@@ -2517,7 +2576,7 @@ internal sealed class EffectAnalysis
   Render(effects : EffectSet) : string
   {
     if(effects.Symbolic!=null) effects.Symbolic.Format()
-    else if(effects.Other) "Any - {" + names.Filter(name => !effects.Names.Contains(name)).ToString(", ") + "}"
+    else if(effects.Other) "Any - {" + names.Filter(name => name!="State(r)" && !effects.Names.Contains(name)).ToString(", ") + "}"
     else "{" + names.Filter(name => effects.Names.Contains(name)).ToString(", ") + "}"
   }
 
