@@ -18,10 +18,12 @@ using Nemerle.Compiler.ownership_contracts;
 using Nemerle.Compiler.ownership;
 using Nemerle.Compiler.effect_cps;
 using Nemerle.Compiler.effect_operations;
+using Nemerle.Compiler.effect_handlers;
 using Nemerle.Compiler.incremental;
 using Nemerle.Compiler.builtin_method;
 using Nemerle.Compiler.Utility;
 using Nemerle.Imperative;
+using System.Linq;
 using SCG=System.Collections.Generic;
 
 internal sealed class EffectCallSite
@@ -30,6 +32,9 @@ internal sealed class EffectCallSite
   public Header : TFunHeader;
   public Handled : SCG.HashSet[string];
   public ResultType : TypeVar;
+  /// The owned value live across the call, else null.
+  public mutable Holder : string;
+  public mutable Location : Location;
   public this(method : IMethod, handled : SCG.HashSet[string], resultType : TypeVar = null)
   {Method=method;Header=method.Header;Handled=SCG.HashSet(handled);ResultType=resultType;}
   public this(header : TFunHeader, handled : SCG.HashSet[string])
@@ -44,6 +49,9 @@ internal class EffectScopePlan
   public mutable HasHandlers : bool;
   public mutable HasCallableCalls : bool;
   public mutable IsCoroutineBody : bool;
+  public mutable Header : TFunHeader;
+  /// The local function is also used as a value, not only called.
+  public mutable IsValue : bool;
 }
 
 internal sealed class EffectMethodPlan : EffectScopePlan
@@ -110,6 +118,63 @@ internal sealed class EffectLowering
     false
   }
 
+  /// In a set of effects beside an effect: it is performed while an owned value is held, which the continuation then
+  /// owns. A handler takes it with `resume[Owner]'.
+  static HeldPrefix : string="owned:";
+  static Held(effect : string) : string {HeldPrefix+effect}
+  static IsHeld(effect : string) : bool {effect.StartsWith(HeldPrefix,System.StringComparison.Ordinal)}
+
+  static ShortName(effect : string) : string {effect.Split('|').:First().Split('.').:Last()}
+
+  static NotOwned(location : Location, effect : string, holder : string) : void
+  {
+    def name=ShortName(effect);
+    Message.Error(location,$"a handler of `$name' around this has a plain `resume', and $holder is held while `$name' is performed: take it as `resume[Owner]' (the rest of the computation owns the value, and continues at most once)");
+  }
+
+  /// `resume[Owner]' is used up by its call: on every path at most one, and nothing else.
+  static CheckOwnedResume(clause : EffectHandlerClause) : void
+  {
+    def resume=clause.Header.Parameters.Last.Declaration;
+    def isResume(value : TExpr) : bool {match(Ownership.Strip(value)) {| TExpr.LocalRef(local) => local.Equals(resume) | _ => false}}
+    mutable reported=false;
+    def report(location : Location, text : string) : void {unless(reported) {reported=true;Message.Error(location,text)}}
+    mutable second : Location=Location.Default;
+    def uses(expression : TExpr, inner : bool) : int
+    {
+      mutable count=0;
+      when(expression!=null) _=expression.Walk(node=>
+        match(node)
+        {
+          | TExpr.If(condition,yes,no,_,_) =>
+            count+=uses(condition,inner)+System.Math.Max(uses(yes,inner),uses(no,inner)); node
+          | TExpr.Match(value,cases) =>
+            mutable most=0;
+            foreach(branch in cases)
+            {
+              foreach((_,guard,_) in branch.patterns) count+=uses(guard,inner);
+              most=System.Math.Max(most,uses(branch.body,inner));
+            }
+            count+=uses(value,inner)+most; node
+          | TExpr.DefFunctionsIn(functions,rest) =>
+            foreach(function in functions) _=uses(function.TypedBody,true);
+            count+=uses(rest,inner); node
+          | TExpr.Call(function,arguments,_) when isResume(function) =>
+            if(inner) report(node.Location,"an owned `resume' is used up by its call, and a loop or a function inside the clause may call it again");
+            else second=node.Location;
+            count++;
+            foreach(argument in arguments) count+=uses(argument.expr,inner);
+            when(count>1) report(node.Location,"`resume' was already used: an owned `resume' continues at most once");
+            node
+          | TExpr.LocalRef(local) when local.Equals(resume) =>
+            report(node.Location,"an owned `resume' can only be called: it cannot be kept, copied or handed on"); node
+          | _ => null
+        });
+      count
+    }
+    when(uses(clause.Header.TypedBody,false)>1) report(second,"`resume' was already used: an owned `resume' continues at most once");
+  }
+
   public static Queue(typer : Typer, second : Typer2) : bool
   {
     def manager=typer.Manager;
@@ -123,8 +188,19 @@ internal sealed class EffectLowering
       plan.Method.SourceEffectsPending=true;
       lowering.scopes[plan.Method.Header]=plan;
       def resumptions : SCG.HashSet[LocalValue]=SCG.HashSet();
-      def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan) : void
+      def called : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+      def values : SCG.HashSet[TFunHeader]=SCG.HashSet();
+      def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan, around : LocalValue = null) : void
       {
+        // the owned value live across a call: here, or where the computation it belongs to is resumed
+        def holder(call : TExpr) : LocalValue {match(call.SourceAffineBindings) {| first :: _ => first | [] => around}}
+        def site(call : TExpr, found : EffectCallSite) : void
+        {
+          def held=holder(call);
+          found.Location=call.Location;
+          when(held!=null) {found.Holder="`"+held.Name+"'";}
+          scope.Sites.Add(found);
+        }
         _=body.Walk(node=>
         {
           match(node)
@@ -132,8 +208,17 @@ internal sealed class EffectLowering
             | TExpr.HandleEffect(body,clauses) =>
               scope.HasHandlers=true;
               def nested=SCG.HashSet(handled);
-              foreach(clause in clauses) _=nested.Add(clause.Operation.EffectIdentity);
-              scan(body,nested,scope);
+              foreach(clause in clauses)
+              {
+                _=nested.Add(clause.Operation.EffectIdentity);
+                // (the nearest handler is the one that answers)
+                _=nested.Remove(Held(clause.Operation.EffectIdentity));
+              }
+              foreach(clause in clauses)
+                when(clause.Owned && clauses.ForAll(other=>other.Owned || other.Operation.EffectIdentity!=clause.Operation.EffectIdentity))
+                  _=nested.Add(Held(clause.Operation.EffectIdentity));
+              scan(body,nested,scope,around);
+              mutable resumedHolding : LocalValue=null;
               // A clause executes under the enclosing handlers.
               foreach(clause in clauses)
               {
@@ -142,8 +227,28 @@ internal sealed class EffectLowering
                 // that forces all callers of a closed handler into CPS.
                 def resume=clause.Header.Parameters.Last.Declaration;
                 def added=resumptions.Add(resume);
-                try {scan(clause.Header.TypedBody,handled,scope);}
+                when(clause.Owned) CheckOwnedResume(clause);
+                try {scan(clause.Header.TypedBody,handled,scope,around);}
                 finally {when(added) _=resumptions.Remove(resume);}
+                // What the resumed body performs, the clause waits for with what it holds itself.
+                _=clause.Header.TypedBody.Walk(node=>
+                {
+                  match(node)
+                  {
+                    | call is TExpr.Call when !call.SourceAffineBindings.IsEmpty =>
+                      match(Ownership.Strip(call.func))
+                      {| TExpr.LocalRef(local) when local.Equals(resume) => resumedHolding=call.SourceAffineBindings.Head; | _ => ();}
+                    | _ => ();
+                  }
+                  null
+                });
+              }
+              when(resumedHolding!=null && around==null)
+              {
+                // (what this handler answers itself is continued up to here only, without the clause)
+                def own=SCG.HashSet(nested);
+                foreach(clause in clauses) _=own.Add(Held(clause.Operation.EffectIdentity));
+                scan(body,own,scope,resumedHolding);
               }
               return node;
             | TExpr.DefFunctionsIn(functions,rest) =>
@@ -154,6 +259,7 @@ internal sealed class EffectLowering
                 {
                   child=EffectScopePlan();child.IsCoroutineBody=function.IsCoroutineBody;
                   lowering.scopes[function]=child;
+                  child.Header=function;
                   when(function.TypedBody!=null) scan(function.TypedBody,SCG.HashSet(),child);
                 }
                 scope.Children.Add(child);
@@ -161,7 +267,10 @@ internal sealed class EffectLowering
               // Creating a function value does not execute its body.
               scan(rest,handled,scope);
               return node;
+            | TExpr.LocalFunRef(local,_) when !called.Contains(node) =>
+              match(local.ValKind) {| LocalValue.Kind.Function(function,_) => _=values.Add(function); | _ => ();}
             | call is TExpr.Call =>
+              _=called.Add(Ownership.Strip(call.func));
               match(Ownership.Strip(call.func))
               {
                 | TExpr.StaticRef(_, _ is IMethod, _) | TExpr.MethodRef | TExpr.OpCode | TExpr.LocalFunRef => ();
@@ -170,25 +279,37 @@ internal sealed class EffectLowering
               }
               when(call.SourceEffectOperation!=null && !handled.Contains(call.SourceEffectOperation.EffectIdentity))
                 _=scope.Effects.Add(call.SourceEffectOperation.EffectIdentity);
+              when(call.SourceEffectOperation!=null && holder(call)!=null)
+              {
+                def effect=call.SourceEffectOperation.EffectIdentity;
+                unless(handled.Contains(Held(effect)))
+                  if(handled.Contains(effect)) NotOwned(call.Location,effect,"`"+holder(call).Name+"'");
+                  else _=scope.Effects.Add(Held(effect));
+              }
               match(Ownership.Strip(call.func))
               {
                 | TExpr.LocalFunRef(local,_) =>
                   match(local.ValKind)
                   {
-                    | LocalValue.Kind.Function(function,_) => scope.Sites.Add(EffectCallSite(function,handled));
+                    | LocalValue.Kind.Function(function,_) => site(call,EffectCallSite(function,handled));
                     | _ => ();
                   }
                 | _ => ();
               }
               def method=OwnershipContracts.For(manager).CalledMethod(call.func);
               when(method!=null)
-              {_=plan.Calls.Add(method.Header);_=plan.References.Add(method);scope.Sites.Add(EffectCallSite(method,handled,call.Type));}
+              {_=plan.Calls.Add(method.Header);_=plan.References.Add(method);site(call,EffectCallSite(method,handled,call.Type));}
             | _ => ();
           }
           null
         });
       }
       scan(plan.Body,SCG.HashSet(),plan);
+      foreach(function in values)
+      {
+        mutable scope;
+        when(lowering.scopes.TryGetValue(function,out scope)) scope.IsValue=true;
+      }
       lowering.methods[plan.Method.Header]=plan;
       manager.Incremental?.OnUserMacro();
     });
@@ -506,6 +627,7 @@ internal sealed class EffectLowering
     try
     {
       mutable changed=true;
+      def reported : SCG.HashSet[EffectCallSite]=SCG.HashSet();
       while(changed)
       {
         changed=false;
@@ -535,8 +657,25 @@ internal sealed class EffectLowering
             when(target!=null && target.HasCallableCalls && !nativeMask && !plan.HasCallableCalls)
             {plan.HasCallableCalls=true;changed=true;}
             when(effects!=null)
-              foreach(effect in effects)
-                when(!site.Handled.Contains(effect) && plan.Effects.Add(effect)) changed=true;
+              foreach(effect in SCG.List(effects))
+              {
+                def carry(name : string, holder : string) : void
+                {
+                  unless(site.Handled.Contains(name))
+                  {
+                    def plain=name.Substring(HeldPrefix.Length);
+                    if(site.Handled.Contains(plain))
+                    {when(reported.Add(site)) NotOwned(site.Location,plain,holder)}
+                    else when(plan.Effects.Add(name)) changed=true;
+                  }
+                }
+                if(IsHeld(effect)) carry(effect,"an owned value")
+                else
+                {
+                  when(!site.Handled.Contains(effect) && plan.Effects.Add(effect)) changed=true;
+                  when(site.Holder!=null) carry(Held(effect),site.Holder);
+                }
+              }
           }
         }
         // Even a pure override needs the computation slot when the base
@@ -555,6 +694,28 @@ internal sealed class EffectLowering
           }
         }
       }
+      // Who calls through a slot or a function value knows its effects, and not that it holds a value while it performs.
+      foreach(plan in scopes.Values)
+        match(plan)
+        {
+          | method is EffectMethodPlan =>
+            foreach(effect in method.Effects)
+              when(IsHeld(effect) && !method.Method.HasAbstractBody)
+                foreach(parent in method.Method.InheritedContractMethods)
+                  if(parent.DeclaringType.FullName.StartsWith("Nemerle.Builtins.Function",System.StringComparison.Ordinal))
+                    Message.Error(method.Method.Location,"a function value cannot hold an owned value while it performs an effect: who calls it cannot know");
+                  else Message.Error(method.Method.Location,"`"+method.Method.Name+"' holds an owned value while it performs an effect, and a caller through `"
+                    +parent.DeclaringType.Name+"."+parent.Name+"' cannot know: end the value before, or perform outside");
+          | _ =>
+            when(plan.Header!=null && plan.IsCoroutineBody)
+              foreach(effect in plan.Effects.:OrderBy(name=>name))
+                unless(IsHeld(effect))
+                  Message.Error(plan.Header.Location,"an async function or an iterator cannot leave `"+ShortName(effect)
+                    +"' to its caller, who has no continuation of it: handle the effect in its body");
+            when(plan.Header!=null && !plan.IsCoroutineBody && plan.IsValue && plan.Effects.:Any(IsHeld))
+              Message.Error(plan.Header.Location,"a function value cannot hold an owned value while it performs an effect: who calls it cannot know");
+        }
+      when(Message.SeenError) return;
       foreach(plan in plans)
       {
         plan.Resumable=plan.Effects.Count>0;

@@ -205,6 +205,7 @@ suites = [
     ('extensions', ['check-extensions.py', '--toolchain', T]),
     ('casts', ['check-casts.py', '--toolchain', T, '--references', R]),
     ('pascal', ['check-pascal.py', '--toolchain', T, '--references', R]),
+    ('effect-ownership', ['check-effect-ownership.py', '--toolchain', T]),
     ('corners', ['check-corners.py', '--toolchain', T, '--references', R]),
     ('index-range', ['check-index-range.py', '--toolchain', T]),
     ('dynamic', ['check-dynamic.py', '--toolchain', T, '--references', R]),
