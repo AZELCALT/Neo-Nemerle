@@ -1,5 +1,7 @@
 """Compiles the suites' small programs in compilers that stay open (`ncc --worker').
 
+Scripts that use nothing but the script itself run the same way (`nscript --worker').
+
 Starting a compiler costs seconds and compiling a test a fraction of one. install() makes subprocess.run send a command
 `dotnet .../ncc.exe ...' to a worker of this process when nothing of it can outlive the compilation: no library or macro
 of the test is loaded (an assembly is loaded once for a process, also when the file changes), the environment is the
@@ -25,6 +27,8 @@ PER_WORKER = 150      # compilations before a worker is replaced: its assemblies
 idle = {}             # toolchain -> workers waiting
 guard = threading.Lock()
 counts = {'warm': 0, 'fallback': 0}
+# what a suite leaves beside its scripts that no script loads
+OWN = {'Nemerle.dll', 'main.dll', 'program.dll'}
 OPTIONS = ('-parallel', '-out:', '-target-references:', '-no-color', '-launcher', '-nowarn', '-warn', '-target:', '-define:', '-d:',
            '-source-root:', '-debug', '-no-continuation-section', '-g+', '-g-')
 
@@ -62,16 +66,30 @@ class Worker:
 def suits(command, options):
     if not isinstance(command, (list, tuple)) or len(command) < 3: return False
     if any(not isinstance(c, (str, os.PathLike)) for c in command): return False
-    if command[0] != 'dotnet' or pathlib.Path(command[1]).name != 'ncc.exe': return False
+    tool = pathlib.Path(command[1]).name
+    if command[0] != 'dotnet' or tool not in ('ncc.exe', 'nscript.exe'): return False
     if set(options) - {'capture_output', 'text', 'timeout', 'cwd', 'check', 'stdout', 'stderr', 'env'}: return False
     if not options.get('text') or options.get('env') not in (None, dict(os.environ)): return False
     if not options.get('capture_output') and not (options.get('stdout') == subprocess.PIPE
                                                   and options.get('stderr') in (subprocess.PIPE, subprocess.STDOUT)): return False
+    if tool == 'nscript.exe': return suits_script(command, options)
     for argument in map(os.fspath, command[2:]):
         if argument.startswith('-'):
             if not argument.startswith(OPTIONS): return False
         elif not argument.endswith(('.n', '.ns')): return False
     return True
+
+
+def suits_script(command, options):
+    """`run one.ns', with a cache of its own or none, and no library in reach: beside it or named in it."""
+    arguments = list(map(os.fspath, command[2:]))
+    if arguments[:1] == ['--cache-dir']: arguments = arguments[2:]
+    if len(arguments) not in (2, 3) or arguments[0] != 'run' or arguments[2:] not in ([], ['--no-cache']): return False
+    if 'NEMERLE_SCRIPT_PATH' in os.environ: return False
+    script = pathlib.Path(options.get('cwd') or '.') / arguments[1]
+    if script.name.count('.') != 1 or not script.is_file(): return False
+    if any(line.lstrip().startswith(('#', 'package ', 'reference ')) for line in script.read_text(errors='replace').splitlines()): return False
+    return {f.name for f in script.parent.resolve().glob('*.dll')} <= OWN
 
 
 def warm(command, options):
@@ -91,8 +109,10 @@ def warm(command, options):
 
 
 def named(result):
-    """Without the numbers in made-up names: the compiler's threads take them in the order they come."""
-    return re.sub(r'(_N_\w*?_)\d+', r'\1', repr(result))
+    """Without the numbers in made-up names (the compiler's threads take them in the order they come, and a script's are
+    random) and the runtime's own lines of a stack trace."""
+    text = re.sub(r'(_N_\w*?_)\d+', r'\1', repr(result))
+    return re.sub(r'(\\n)   at System\.(?:(?!\\n).)*', '', re.sub(r'(__script_)[0-9a-f]{32}', r'\1', text))
 
 
 def written(command, options):

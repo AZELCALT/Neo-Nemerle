@@ -28,6 +28,7 @@ def compile(label, command):   # (an unchanged compile is reused)
 compile('scripting', command)
 compile('nscript', ['dotnet', str(toolchain / 'ncc.exe'), str(repo / 'scripting-cli/main.n'), '-source-root:' + str(repo / 'scripting-cli'),
     '-out:' + str(toolchain / 'nscript.exe'), '-launcher-', '-r:' + str(toolchain / 'Nemerle.Scripting.dll'),
+    '-r:' + str(toolchain / 'Nemerle.Compiler.dll'),
     '-target-references:' + str(a.references.resolve()), '-no-color'])
 (toolchain / 'nscript.runtimeconfig.json').write_text((toolchain / 'ncc.runtimeconfig.json').read_text())
 (toolchain / 'nscript').write_text('#!/bin/sh\nexec dotnet "$(dirname "$0")/nscript.exe" "$@"\n')
