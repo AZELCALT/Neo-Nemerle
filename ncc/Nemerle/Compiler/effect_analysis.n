@@ -160,6 +160,7 @@ internal sealed class EffectAnalysis
   methods : SCG.Dictionary[TFunHeader, EffectMethod] = SCG.Dictionary();
   locals : SCG.Dictionary[TFunHeader, EffectTerm] = SCG.Dictionary();
   localEffects : SCG.Dictionary[TFunHeader, EffectSet] = SCG.Dictionary();
+  usesOuterState : SCG.HashSet[TFunHeader] = SCG.HashSet();
   cachedLocals : SCG.Dictionary[string, EffectTerm] = SCG.Dictionary(System.StringComparer.Ordinal);
   cachedEffects : SCG.Dictionary[string, EffectSet] = SCG.Dictionary(System.StringComparer.Ordinal);
   rows : SCG.Dictionary[TFunHeader,list[int * string]] = SCG.Dictionary();
@@ -179,6 +180,8 @@ internal sealed class EffectAnalysis
   foreignRows : SCG.Dictionary[IMethod,list[int * string]] = SCG.Dictionary();
   finalizers : SCG.Dictionary[TypeInfo,bool] = SCG.Dictionary();
   mutable ownerScope : string;
+  // the function being summarized and those around it that it runs as a part of
+  mutable holders : list[TFunHeader]=[];
   mutable collectingLocals : SCG.HashSet[TFunHeader];
   contracts : SCG.Dictionary[IMethod, string] = SCG.Dictionary();
   sourceContracts : SCG.Dictionary[MethodBuilder,string] = SCG.Dictionary();
@@ -349,10 +352,12 @@ internal sealed class EffectAnalysis
     lock(analysis.methods)
     {
       def previous=analysis.ownerScope;
+      def previousHolders=analysis.holders;
       mutable previousLocals=analysis.collectingLocals;
       try
       {
         analysis.collectingLocals=SCG.HashSet();
+        analysis.holders=[method.Header];
         analysis.ownerScope=Incremental.Key(method) ?? method.Name;
         def operation=Nemerle.Compiler.effect_operations.EffectOperations.Get(manager,method);
         when(operation!=null) _=analysis.RegisterOperationEffect(operation.Effect);
@@ -386,7 +391,7 @@ internal sealed class EffectAnalysis
         analysis.methods[method.Header].LocalRoots=NList.FromArray(SCG.List(analysis.collectingLocals).ToArray());
         analysis.methods[method.Header].Safety=analysis.AnalyzeGenericSafety(method,body);
       }
-      finally { analysis.ownerScope=previous; analysis.collectingLocals=previousLocals; }
+      finally { analysis.ownerScope=previous; analysis.collectingLocals=previousLocals; analysis.holders=previousHolders; }
     }
   }
 
@@ -440,9 +445,19 @@ internal sealed class EffectAnalysis
       match(header.body)
       {
         | FunBody.Typed(child) =>
+          // (the cache keeps no written effect of a local function: its file is checked again)
+          when(LocalContract(header)!=null)
+          {
+            manager.Incremental?.OnUserMacro();
+            when(UsesOuterState(header)) _=usesOuterState.Add(header);
+          }
           RegisterRows(header,ownerScope + "::local" + header.id.ToString());
           locals[header]=EffectTerm.Empty(); localEffects[header]=EffectSet();
-          locals[header]=Summarize(child,false,regional);
+          def around=holders;
+          // (one that is only called, as a loop is, belongs to the code around it; a value may outlive that code)
+          holders=header :: (if(header.usage==Nemerle.Compiler.Typedtree.FunctionUsage.UsedAsFirstClass) [] else around);
+          try { locals[header]=Summarize(child,false,regional); }
+          finally { holders=around; }
           when(IsCallable(header.ReturnType)) callableResults[header]=ResultCallable(child);
           when(EffectTypes.Contains(header.ReturnType))
           {
@@ -452,6 +467,43 @@ internal sealed class EffectAnalysis
           }
         | _ => ();
       }
+  }
+
+  // A function's own variables are no state its caller can see. Only a closure that may be kept shares them, and
+  // calling that one counts. (Also the place and the value of a suspended function, which are its machine's.)
+  OwnVariable(local : LocalValue) : bool { MachineName(local) || holders.Exists(holder=>holder.Equals(local.DefinedIn)) }
+  static MachineName(local : LocalValue) : bool { local.Name=="_N_state" || local.Name=="_N_current" }
+
+  // Whether running a local function uses a `mutable' of the code around it. That code infers no effect from it, as the
+  // storage is its own (and is a plain local when the function is called once), but the function itself is not pure.
+  static UsesOuterState(header : TFunHeader) : bool
+  {
+    def visited : SCG.HashSet[TFunHeader]=SCG.HashSet();
+    def own(place : TFunHeader) : bool { place==null || place.Equals(header) || place.GetParents().Exists(parent=>parent.Equals(header)) }
+    def uses(function : TFunHeader) : bool
+    {
+      mutable found=false;
+      when(visited.Add(function))
+        match(function.body)
+        {
+          | FunBody.Typed(body) =>
+            _=body.Walk(node=>
+            {
+              match(node)
+              {
+                | TExpr.LocalRef(local) when local.IsMutable && !MachineName(local) && !own(local.DefinedIn)
+                    && (local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable") => found=true;
+                | TExpr.LocalRef(local) | TExpr.LocalFunRef(local,_) =>
+                  match(local.ValKind) { | LocalValue.Kind.Function(called,_) when uses(called) => found=true; | _ => (); }
+                | _ => ();
+              }
+              null
+            });
+          | _ => ();
+        }
+      found
+    }
+    uses(header)
   }
 
   DescribeCallable(expression : TExpr) : EffectTerm
@@ -577,7 +629,12 @@ internal sealed class EffectAnalysis
 
         | TExpr.DefFunctionsIn(functions, rest) =>
           // (a local function inside a region uses the region's storage as the code around it, as a loop's body does)
-          foreach(function in functions) RegisterLocal(function,regional);
+          foreach(function in functions)
+          {
+            RegisterLocal(function,regional);
+            // The body of an async function or an iterator: nothing calls it here, the state machine made of it runs it.
+            when(function.Name=="_N_yielding_function") terms ::= At(EffectTerm.Apply(EffectTerm.Local(function),[]),node.Location);
+          }
           terms ::= Summarize(rest,freshThis,regional);
           node
         | TExpr.DefValIn(local,value,_) =>
@@ -694,12 +751,12 @@ internal sealed class EffectAnalysis
             terms ::= At(EffectTerm.Require(DescribeCallable(value),valueType,storedType),value.Location);
           match(target)
           {
-            | TExpr.LocalRef(local) when !local.InClosure && !ByReference(local) => ();
+            | TExpr.LocalRef(local) when (!local.InClosure || OwnVariable(local)) && !ByReference(local) => ();
             | _ when regional!=null && regional.Accesses.Contains(Nemerle.Compiler.ownership.Ownership.Strip(target)) => ();
             | _ => terms ::= At(EffectTerm.Atom("State"),node.Location);
           }
           null
-        | TExpr.LocalRef(local) when local.IsMutable && local.InClosure
+        | TExpr.LocalRef(local) when local.IsMutable && local.InClosure && !OwnVariable(local)
             && (local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable") || ByReference(local) =>
           terms ::= At(EffectTerm.Atom("State"),node.Location); null
         | TExpr.ArrayIndexer when regional!=null && regional.Accesses.Contains(node) => null
@@ -2573,6 +2630,37 @@ internal sealed class EffectAnalysis
     when(instances.TryGetValue(manager,out analysis)) analysis.Finish();
   }
 
+  /// The effect a local function's header was written with, null when it is inferred.
+  static LocalContract(header : TFunHeader) : string
+  { if(header.Parsed==null || header.Parsed.header==null) null else header.Parsed.header.Effects }
+
+  // The effects written on local functions mean what they mean on a method.
+  CheckLocalContracts(summary : EffectMethod) : void
+  {
+    foreach(local in summary.LocalRoots)
+    {
+      def annotation=LocalContract(local);
+      when(annotation!=null && localEffects.ContainsKey(local))
+        try
+        {
+          def written=EffectFormulaParser.Parse(annotation,Rows(local).Map(row=>row[1]));
+          def expected=if(HasMask(written)) ExpandFormula(written,summary.Method.DeclaringType :> TypeBuilder,summary.Method.GlobalEnv) else written;
+          def inferred=localEffects[local].Copy();
+          when(usesOuterState.Contains(local)) inferred.Include(Evaluate(At(EffectTerm.Atom("State"),local.Location)));
+          unless(universe.Equivalent(ToFormula(inferred),expected))
+          {
+            Message.Error(local.Location,"the declared effect formula " + annotation + " does not match inferred " + Render(inferred)
+              + (if(string.IsNullOrEmpty(local.Name) || local.Name.StartsWith("_N_")) " for this function" else " for the local function `" + local.Name + "'"));
+            foreach(origin in inferred.Origins)
+              unless(universe.Subset(EffectFormula.Named(origin.Key),expected))
+                Message.Hint(origin.Value,"this operation contributes the " + origin.Key + " effect");
+          }
+        }
+        catch { | error is System.ArgumentException => Message.Error(local.Location,error.Message);
+                | error is System.FormatException => Message.Error(local.Location,error.Message); }
+    }
+  }
+
   Finish() : void
   {
     SolveGenericSafety();
@@ -2624,6 +2712,7 @@ internal sealed class EffectAnalysis
         }
         catch { | error is System.ArgumentException => Message.Error(summary.Method.Location,error.Message);
                 | error is System.FormatException => Message.Error(summary.Method.Location,error.Message); }
+      CheckLocalContracts(summary);
       foreach(implemented in InheritedContracts(summary.Method))
       {
         CheckInheritedTypes(summary,implemented);
