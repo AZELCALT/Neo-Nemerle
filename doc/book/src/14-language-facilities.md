@@ -206,12 +206,12 @@ schemas must preserve these rules across library boundaries.
 
 Default synchronization protects scope segments that access shared mutable
 storage. Calls and coroutine transitions create boundaries between segments.
-Proven exclusive storage can avoid unnecessary guards. These guards do not
-infer an application's transactions, guarantee deadlock freedom, or make a
+Proven exclusive storage can avoid unnecessary guards. These guards do
+not deadlock each other, but they do not infer an application's transactions or make a
 sequence of separate segments atomic; explicit atomic intent remains the
 programmer's responsibility.
 
-Effect annotations use formulas such as `\ effect{}`, `\ effect{IO + State}`
+Effect annotations use formulas such as `\ {}`, `\ IO + State`
 and named effect masks. Unannotated functions retain inference. Callable
 qualifications must survive assignment, generic storage, returns and separate
 compilation. Ordinary eager evaluation remains; laziness is later work.
@@ -235,7 +235,7 @@ For example, this handler resumes the suspended computation twice:
 ```nemerle
 effect Ask { def ask():int; }
 
-Answer():int \ effect{}
+Answer():int \ {}
 {
   handle { perform Ask.ask() + 1 }
   with { Ask.ask(resume) => resume(1) + resume(2) }

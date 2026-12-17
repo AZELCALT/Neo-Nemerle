@@ -774,7 +774,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           && match (current_fun.body)
       {
         | FunBody.Typed(body) => Nemerle.Compiler.ownership.Ownership.Record(body,ownershipContracts)
-             || !ownershipParameters.IsEmpty || checkedOwnedResult || borrowedResult!=null
+             || !ownershipParameters.IsEmpty || ownershipContracts.HandsOver(meth) || checkedOwnedResult || borrowedResult!=null
         | _ => false;
       };
       // (what C# says of its members beside their types: `init', `required', a nullable result, see typer_csharp)
@@ -3139,7 +3139,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               DelayAction(expression,expected,DelayedLambdaAction(desc="logical cell snapshot",fn=last=>
               {
                 unless(place.Creator.PrepareLogicalPlace(place,last)) return None();
-                Some(if(place.Writable) TypeSnapshot(value,expected) else TypeExpr(value,expected))
+                Some(TypeExpr(value,expected))
               }))
             | _ => TypeExpr(value,expected)
           }
@@ -3173,31 +3173,6 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           // Internal macro binders (foreach/using) retain their selected value.
           // Leave the underlying expression visible to ownership/lifetime checks.
           TypeExpr(value,expected)
-
-        | PExpr.Call(PExpr.Ref(name),[value]) when name.Id=="_N_storage_capture" =>
-          // Method groups need the declared callable signature to select an
-          // overload. Other snapshot shapes may differ from their source type.
-          def context=if(expected.Hint.IsSome || expected.ImplicitCastHint==null) expected else expected.ImplicitCastHint;
-          def sourceType=match(context.Hint)
-          {
-            | Some(FixedType.Fun) => context
-            | _ =>
-              def (_,_,arguments,result)=TryExtractFunType(context.Hint);
-              if(arguments!=null && result!=null)
-                FixedType.Fun(TypeVar.FromList(arguments),arguments.Length,result) : TypeVar
-              else FreshTypeVar()
-          };
-          def source=TypeExpr(value,sourceType);
-          DelayAction(expression,expected,DelayedLambdaAction(desc="storage snapshot",fn=_=>
-          {
-            match(StorageSnapshotRequired(source))
-            {
-              | None => None()
-              | Some(required) =>
-                def selected=PExpr.Typed(value.Location,source);
-                Some(if(required) TypeSnapshot(selected,expected) else TypeExpr(selected,expected))
-            }
-          }))
 
         | PExpr.Call(Ref(name = (idl = "_N_skip_write_check")), [parm]) =>
           def e = TypeExpr(parm, expected);
@@ -3301,7 +3276,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                 return Nemerle.Compiler.higher_kind_access.HigherKindAccess.Build(this,typedReceiver,"set",name.Id,
                   [TypeExpr(e2)],expected,expression.Location);
               }
-            | PExpr.Indexer(receiver,indices) when HasValueRoot(receiver) =>
+            | PExpr.Indexer(receiver,indices) when HasValueRoot(receiver) && !IsNamedIndexer(receiver) =>
               def typedReceiver=TypeExpr(receiver);
               when(HasHigherKindReceiver(typedReceiver))
               {
@@ -3489,6 +3464,17 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           {
             match (lst)
             {
+              // `mutable (a, b) = Size()': the value is computed once and taken apart, then each name is a variable of its own
+              | PExpr.DefMutable (PExpr.Tuple (names), value) as definition :: xs when value != null && !(value is PExpr.Tuple) =>
+                def parts = names.Map (_ => Macros.NewSymbol ("part"));
+                def taken = PExpr.Define (definition.Location, PExpr.Tuple (definition.Location, parts.Map (part => PExpr.Ref (definition.Location, part))), value);
+                def variables = names.Zip (parts).Map ((name, part) => match (name)
+                  {
+                    | PExpr.Wildcard => PExpr.Define (name.Location, name, PExpr.Ref (definition.Location, part))
+                    | _ => PExpr.DefMutable (name.Location, name, PExpr.Ref (definition.Location, part))
+                  });
+                loop (res, taken :: (variables + xs))
+
               | [e] =>
                 def e1 = TypeExpr (e, expected);
                 FixupSequence (e1 :: res)
@@ -3886,23 +3872,16 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               Message.Warning (l.Location, "  <-- previously seen here")
           }
 
-          // (a name keeps its kind: a `def' is not redefined as a `mutable', nor the other way, whatever the type)
-          def kept = l.ValKind is LocalValue.Kind.Plain && !l.Name.StartsWith ("_N_") && name.color == 1;
-          def changes (was) {
-            if (kept)
-            {
-              ReportError (messenger, $"`$(l.Name)' is a $was above: a name keeps its kind (def or mutable), whatever its type");
-              Message.Hint (l.Location, "  <-- declared here")
-            }
-            else warn (if (was == "mutable") "mutable" else "non-mutable", if (was == "mutable") "as non-mutable" else "as mutable")
-          }
+          // (a name written again with the other kind is a new variable, as in classic Nemerle)
+          def again = l.ValKind is LocalValue.Kind.Plain && !l.Name.StartsWith ("_N_") && name.color == 1;
+          def changes (was, is_of) { unless (again) warn (was, is_of) }
           match ((is_mutable, l.IsMutable)) {
             | (true, true) =>
               warn ("mutable", "")
             | (false, true) =>
-              changes ("mutable")
+              changes ("mutable", "as non-mutable")
             | (true, false) =>
-              changes ("def")
+              changes ("non-mutable", "as mutable")
             | _ => {}
           }
         | _ => {}
@@ -4169,6 +4148,9 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     }
 
 
+    /// What a `def' is bound to. It names the value it is given, as it always has: the same array, list or object, with
+    /// nothing copied (`copy' asks for a copy). The value of a `let' gets no second name that way, unless it is immutable
+    /// data, which a copy cannot be told from.
     DefaultSnapshot(value : PExpr, location : Location, color : int) : PExpr
     {
       unless(color==1 && WrittenByUser(location)) return value;
@@ -4184,46 +4166,11 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             | Some(source) when source.BindingOwnership!=null && source.BindingOwnership.Mode=="immutable" => value
             | Some(source) when source.LogicalPlace!=null =>
               PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_logical_cell_capture")),[value])
-            | Some(source) when source.IsMutable || source.BindingOwnership!=null =>
+            | Some(source) when source.BindingOwnership!=null && Nemerle.Compiler.ownership.Ownership.ImmutableType(source.Type) =>
               PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_snapshot_copy")),[value])
-            | None => StorageSnapshot(value)
             | _ => value
           }
-        | PExpr.Member | PExpr.Indexer => StorageSnapshot(value)
         | _ => value
-      }
-    }
-
-    StorageSnapshot(value : PExpr) : PExpr
-    {
-      PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_storage_capture")),[value])
-    }
-
-    StorageSnapshotRequired(value : TExpr) : option[bool]
-    {
-      match(value)
-      {
-        | TExpr.Delayed(delayed) =>
-          match(delayed.DtKind)
-          { | DelayedTyping.Kind.Resolved(inner) => StorageSnapshotRequired(inner)
-            | DelayedTyping.Kind.Error => Some(false) | _ => None() }
-        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => StorageSnapshotRequired(inner)
-        | TExpr.TypeConversion(inner,_,_,_) => StorageSnapshotRequired(inner)
-        | TExpr.FieldMember(_,field) | TExpr.StaticRef(_,field is IField,_) => Some(field.IsMutable)
-        | TExpr.PropertyMember(_,property) | TExpr.StaticPropertyRef(_,property) => Some(property.IsMutable)
-        | TExpr.Call(function,_,_) =>
-          // Indexer access still has a property reference here. Ordinary method
-          // calls remain result values, rather than reads of mutable storage.
-          match(LogicalCellTerm(function))
-          {
-            | None => None()
-            | Some(TExpr.PropertyMember(_,property)) | Some(TExpr.StaticPropertyRef(_,property)) => Some(property.IsMutable)
-            | _ => Some(false)
-          }
-        | TExpr.ArrayIndexer | TExpr.PointerIndexer => Some(true)
-        | TExpr.LocalRef(local) => Some((local.BindingOwnership==null || local.BindingOwnership.Mode!="immutable")
-                                      && (local.IsMutable || local.BindingOwnership!=null))
-        | _ => Some(false)
       }
     }
 
@@ -4695,6 +4642,13 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
             when snapshot.Equals(runtime) && element.Hint.IsNone => _=element.Unify(item);
         | _ => ();
       }
+      // (written as an array: an ordinary array of one's own, not a frozen one)
+      match(target.Hint)
+      {
+        | Some(FixedType.Array) when Nemerle.Compiler.ownership.Ownership.Copyable(source.Type) && target.TryUnify(source.Type) =>
+          return TypeExpr(<[ Nemerle.ownership_runtime.OwnershipCopy.Of($(source : typed)) ]>,expected)
+        | _ => ()
+      }
       when(!Nemerle.Compiler.ownership.Ownership.ScalarType(source.Type)
            && Nemerle.Compiler.ownership.Ownership.ImmutableType(source.Type))
       {
@@ -4728,6 +4682,7 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               }
             | _ => ReportError(messenger,"the runtime is missing immutable array copying"); TExpr.Error();
           }
+        | Some(FixedType.Array) when !source.Type.Equals(result)
         | Some(FixedType.Class) when !source.Type.Equals(result)
         | Some(FixedType.Tuple) when !source.Type.Equals(result) =>
           match(Manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime"]))
@@ -5652,6 +5607,14 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                          $ "  trying to access an instance member "
                          "$(mem.DeclaringType).$(mem.Name) from a static "
                          "method");
+          else if (Manager.Options.Script != null && mem.DeclaringType.FullName == Manager.Options.Script.TypeName)
+            ReportError (messenger,
+                         $ "  `$(mem.Name)' belongs to the running script (a value of it, or a function that uses one), "
+                         "which a type the script declares has no reference to: pass it in");
+          else if (Manager.Options.Script != null && Manager.Options.Script.PreviousTypeNames.ContainsValue(mem.DeclaringType.FullName))
+            ReportError (messenger,
+                         $ "  `$(mem.Name)' belongs to the running copy of the script it is imported from (a value of it, or a "
+                         "function that uses one), which a type this script declares has no reference to: pass it in");
           else
             ReportError (messenger,
                          $ "  trying to access an instance member "
@@ -6164,6 +6127,23 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
     }
 
     // Probing a type name as a value leaves unresolved constructor overloads.
+    /// `x.Cells' of `x.Cells[1]', where Cells is a property with parameters: no value of its own
+    IsNamedIndexer(expression : PExpr) : bool
+    {
+      match(expression)
+      {
+        | PExpr.Member(owner,PT.Splicable.Name(name)) =>
+          def info=match(owner)
+          {
+            | PExpr.This | PExpr.Base => current_type : TypeInfo
+            | _ => match(TypeExpr(owner).Type.Hint) { | Some(FixedType.Class(type,_)) => type | _ => null }
+          };
+          info!=null && info.LookupMember(name.Id).Exists(member=>match(member)
+          { | property is IProperty => property.IsIndexer | _ => false })
+        | _ => false
+      }
+    }
+
     HasValueRoot(expression : PExpr) : bool
     {
       match(expression)
@@ -6360,17 +6340,35 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                 for (mutable i = 1; i < target.Length - 1; i++)
                   receiver = <[ $receiver.$(target[i] : usesite) ]>;
                 receiver.Location = expr.Location;
-                def typedReceiver = TypeExpr(receiver);
                 def last = target[target.Length - 1];
                 // a static member of the imported script (an extension method, which is static) is reached through its
                 // type, not the running child: through the child, an extension would take it as its `this' argument.
                 // As a file's `ext.Doubled(5)' is, it is the plain call of the static method.
                 def allStatic(ti : TypeInfo) { def found = ti.LookupMember(last); !found.IsEmpty && found.ForAll(m => m.IsStatic) }
-                def onType = match (typedReceiver.Type.Hint)
+                // (read off the type of the field that holds that script, not off the object: the code here may have none,
+                // in a static function of this script or a class it declares)
+                def ofField(ti : TypeInfo) : FixedType
                 {
-                  | Some(FixedType.Class(ti, _) as ft) when allStatic(ti) => ft
-                  | _ => null
-                };
+                  if (ti == null || target.Length != 2) null
+                  else if (ti.FullName != script.TypeName) ofField(ti.DeclaringType)
+                  else match (ti.LookupMember(target[0]))
+                  {
+                    | [field is IField] => match (field.GetMemType().Hint) { | Some(FixedType.Class(held, _) as ft) when allStatic(held) => ft | _ => null }
+                    | _ => null
+                  }
+                }
+                def held = ofField(current_type);
+                mutable typedReceiver = null;
+                def onType = if (held != null) held
+                  else
+                  {
+                    typedReceiver = TypeExpr(receiver);
+                    match (typedReceiver.Type.Hint)
+                    {
+                      | Some(FixedType.Class(ti, _) as ft) when allStatic(ti) => ft
+                      | _ => null
+                    }
+                  };
                 when (onType != null)
                 {
                   def at = expr.Location.AsGenerated();   // (the call written as a static method's: not the `.'/`.:' rule's)
@@ -6470,6 +6468,23 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
         };
 
       def from_global = InterpretGlobals(obj, globals, expected, dump_errors = false);
+      // (a script's own function hides an imported script's of the same name, as it hides one that is not static; a name a
+      // macro brought from where it is written is none of the script's functions)
+      def from_global =
+        if (script == null || obj != null) from_global
+        else
+        {
+          def imported(o : OverloadPossibility) : bool
+          {
+            o.Member.DeclaringType != null && script.PreviousTypeNames.ContainsValue(o.Member.DeclaringType.FullName)
+              && o.Member.IsCustomAttributeDefined("Nemerle.Internal.ScriptFunctionAttribute")
+          }
+          def brought = match (Util.QidOfExpr(expr)) { | Some((_, name)) => !scriptUseName(name) | None => false };
+          if (brought) from_global.Filter(o => !o.Member.IsCustomAttributeDefined("Nemerle.Internal.ScriptFunctionAttribute"))
+          else if (!from_this.IsEmpty || from_global.Exists(o => o.Member.DeclaringType != null && o.Member.DeclaringType.FullName == script.TypeName))
+            from_global.Filter(o => !imported(o))
+          else from_global
+        };
       //Message.Debug ($ "type name g: $globals $from_global");
       def tryInterpretAsEnumField(expr)
       {

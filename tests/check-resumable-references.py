@@ -108,7 +108,7 @@ cases = [
      'Run():int {mutable target:Base=Derived();mutable value=40;'
      '_=handle {target.Add(ref value)} with {Ask.ask(resume)=>resume(0)};value}'
      'System.Console.WriteLine(Run());', '42', None),
-    ('interface-dispatch', op + r'interface Update {Apply(value:ref int):int \ effect{Ask + State};}'
+    ('interface-dispatch', op + r'interface Update {Apply(value:ref int):int \ {Ask + State};}'
      'class Impl:Update {public Apply(value:ref int):int {value=perform Ask.ask();value}}'
      'Run():int {mutable target:Update=Impl();mutable value=0;'
      '_=handle {target.Apply(ref value)} with {Ask.ask(resume)=>resume(42)};value}'

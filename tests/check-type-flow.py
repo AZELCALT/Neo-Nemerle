@@ -145,8 +145,8 @@ cases = [
      'written', None),
     # a type written down is the type
     ('typed', f'mutable x : int = 1;\nx = "one";\n{W}(x)\n', None, 'expected int'),
-    # a name keeps its kind
-    ('kind', f'Run() : void {{ def a = 1; mutable a = 2; {W}(a) }}\nRun()\n', None, 'keeps its kind'),
+    # a name can be reused as the other kind
+    ('kind', f'Run() : void {{ def a = 1; mutable a = 2; {W}(a) }}\nRun()\n', '2', None),
     # `mutable x;' is NotYet until each way to a read gives it a value
     ('notyet', f'Run() : void {{ mutable x; {W}(x) }}\nRun()\n', None, 'is NotYet here'),
     ('notyet-one-way', f'Run(c : bool) : void {{ mutable x; when (c) x = 1; {W}(x) }}\nRun(true)\n', None, 'is NotYet here'),

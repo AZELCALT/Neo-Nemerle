@@ -14,9 +14,9 @@ Snapshots, ownership policies and synchronization address those separate jobs.
 Write a named function's contract after its return type:
 
 ```nemerle
-Next(value:int):int \ effect{} { value+1 }
+Next(value:int):int \ {} { value+1 }
 
-Report(value:int):void \ effect{IO}
+Report(value:int):void \ IO
 {
   System.Console.WriteLine(Next(value));
 }
@@ -28,9 +28,14 @@ Report(41);
 42
 ```
 
-`effect{}` is the empty set of tracked effects. `Next` computes a value without
-tracked side effects; `Report` performs IO. Without the annotations, the compiler
+The effect follows a `\`: one name (`\ IO`), a set (`\ {IO, State}`), or a formula
+(`\ Work - State`, see [named masks](#named-masks-and-set-formulas)). `\ {}` is the empty
+set: `Next` computes a value without tracked side effects, and `Report` performs IO. Without the annotations, the compiler
 infers those summaries from their bodies and calls, including recursive calls.
+
+A function without an annotation may do anything. The compiler is strict only where
+you write an effect. A local function's effects are always inferred; write them on the
+function around it.
 
 The built-in effect names are:
 
@@ -49,7 +54,7 @@ virtual declaration makes no purity promise about future implementations.
 This definition fails because console output contributes IO:
 
 ```nemerle,fail
-Answer():int \ effect{}
+Answer():int \ {}
 {
   System.Console.WriteLine("calculating");
   42
@@ -70,7 +75,7 @@ caller sees a pure computation. The compiler checks that the array stays in
 the region and discharges the state effect of its recognized accesses.
 
 ```nemerle
-Answer():int \ effect{}
+Answer():int \ {}
 {
   region {
     def scratch = array[41];
@@ -86,7 +91,7 @@ System.Console.WriteLine(Answer());
 ```
 
 Bind a fresh array of scalar elements directly inside the region. Read or
-write its elements and return computed values. Returning the array itself,
+write its elements, in loops and branches too, and return computed values. Returning the array itself,
 capturing it in a closure, or passing its storage by reference is an error.
 Access to external storage and ordinary IO and throw effects still count.
 Potentially resumable calls conservatively keep the region's state effect.
@@ -100,7 +105,7 @@ Within a named block, an ordinary array allocation keeps its ordinary
 a name inside a nested region selects the inner region.
 
 ```nemerle
-Answer():int \ effect{}
+Answer():int \ {}
 {
   region scratch {
     def values = array[41] @ scratch;
@@ -122,7 +127,7 @@ parameters use `r`, their arguments must come from the same region.
 ```nemerle
 Bump(values:RegionArray[int,r]):void { values[0] += 1; }
 
-Answer():int \ effect{}
+Answer():int \ {}
 {
   region scratch {
     def values = array[41] @ scratch;
@@ -142,13 +147,49 @@ that could retain the array or reach outside its region. The caller can
 discharge the helper's `State` effect when that region closes. The helper
 uses an ordinary CLR array parameter.
 
+A helper can also allocate in the caller's region and return the array. Its
+result type names the region, and the caller says which region it means:
+
+```nemerle
+Copy(values:RegionArray[int,r], count:int):RegionArray[int,r] \ State(r)
+{
+  def copy = array(count) @ r;
+  for (mutable i = 0; i < count; i++)
+    copy[i] = values[i];
+  copy
+}
+
+Answer():int \ {}
+{
+  region scratch {
+    def values = array[40, 2] @ scratch;
+    def copy = Copy(values, 2) @ scratch;
+    values[0] = 0;
+    copy[0] + copy[1]
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+```
+
+Bind the returned array directly to a local, as any other allocation. `State(r)`
+says whose state the helper uses. It counts as `State` in formulas, and `r` has to
+be a region of the signature. Helpers may call other region helpers. A helper that
+also uses state outside its region keeps its whole `State` effect.
+
+Regions hold arrays of scalar elements. Allocating with `@` inside a loop body or a
+local function is an error.
+
 ## Effects belong to callable types too
 
 `int -> int` describes arguments and results. Add a qualification to constrain
 what invoking that callable may do:
 
 ```nemerle
-Apply(f:(int -> int \ effect{}), value:int):int \ effect{}
+Apply(f:(int -> int \ {}), value:int):int \ {}
 {
   f(value)
 }
@@ -161,10 +202,10 @@ System.Console.WriteLine(Apply(x => x+1, 41));
 ```
 
 The parentheses put the qualification on the callback type. The second
-`\ effect{}` describes `Apply` itself. Supplying an IO callback is rejected:
+`\ {}` describes `Apply` itself. Supplying an IO callback is rejected:
 
 ```nemerle,fail
-Apply(f:(int -> int \ effect{}), value:int):int { f(value) }
+Apply(f:(int -> int \ {}), value:int):int { f(value) }
 System.Console.WriteLine(Apply(x => { System.Console.WriteLine(x); x+1 }, 41));
 ```
 
@@ -180,7 +221,7 @@ arbitrary IO-qualified argument.
 Creating a callable and invoking it are separate operations:
 
 ```nemerle
-Make():(int -> int \ effect{IO}) \ effect{}
+Make():(int -> int \ IO) \ {}
 {
   x => { System.Console.WriteLine(x); x+1 }
 }
@@ -207,7 +248,7 @@ Name a reusable set with `effect Name { formula }`:
 effect Logging { IO }
 effect Work { Logging + State }
 
-Report():void \ effect{Work - State}
+Report():void \ Work - State
 {
   System.Console.WriteLine(42);
 }
@@ -245,7 +286,7 @@ effect Ask { def ask():int; }
 Read():int { perform Ask.ask() }
 Next():int { Read()+1 }
 
-Answer():int \ effect{}
+Answer():int \ {}
 {
   handle { Next() }
   with { Ask.ask(resume) => resume(41) }
@@ -275,7 +316,7 @@ Operation parameters precede the resumption parameter:
 ```nemerle
 effect ReadValue { def value(seed:int):int; }
 
-Answer():int \ effect{}
+Answer():int \ {}
 {
   handle { perform ReadValue.value(40)+1 }
   with { ReadValue.value(seed, resume) => resume(seed+1) }
@@ -300,7 +341,7 @@ through an interface or virtual method:
 
 ```nemerle
 effect Ask { def ask():int; }
-interface Reader { Read():int \ effect{Ask}; }
+interface Reader { Read():int \ Ask; }
 class Derived : Reader
 {
   public Read():int { perform Ask.ask()+40 }
@@ -330,7 +371,7 @@ A resumption can run the rest of the computation more than once:
 ```nemerle
 effect Ask { def ask():int; }
 
-Answer():int \ effect{}
+Answer():int \ {}
 {
   handle { perform Ask.ask()+1 }
   with { Ask.ask(resume) => resume(1)+resume(2) }
@@ -455,7 +496,7 @@ CLR result:
 public effect Ask { def ask():int; }
 public Read():int { perform Ask.ask()+1 }
 
-public Answer():int \ effect{}
+public Answer():int \ {}
 {
   handle { Read() }
   with { Ask.ask(resume) => resume(41) }

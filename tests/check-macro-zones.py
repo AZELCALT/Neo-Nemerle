@@ -173,7 +173,7 @@ for namespace, declaration in [
     source.rename(source.with_suffix('.source'))
 provider_cases = [
     ('raw-expression', 'using wildcards; Base():int {99} System.Console.WriteLine(<{ Words not ordinary Nemerle !! }>);', '42', None),
-    ('raw-normalizer-isolation', 'using wildcards; System.Console.WriteLine(<{ Words arbitrary; pseudo T; this is not a declaration; fake():int \\ effect{Unregistered}; rule R { unknown } }>);', '42', None),
+    ('raw-normalizer-isolation', 'using wildcards; System.Console.WriteLine(<{ Words arbitrary; pseudo T; this is not a declaration; fake():int \\ Unregistered; rule R { unknown } }>);', '42', None),
     ('raw-statement', 'using wildcards; System.Console.WriteLine(<{ Raw 40+2 }>);', '42', None),
     ('raw-local-binding', 'using wildcards; Run():int { def n=40; <{ Raw n+2 }> } System.Console.WriteLine(Run());', '42', None),
     ('raw-top-binding', 'using wildcards; def n=40; System.Console.WriteLine(<{ Raw n+2 }>);', '42', None),

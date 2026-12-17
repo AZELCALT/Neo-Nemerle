@@ -8,19 +8,19 @@ import subprocess
 import tempfile
 
 cases = {
-    'virtual': 'class Base {public virtual Read():int \\ effect{Ask} {perform Ask.ask()}} class Derived:Base {public override Read():int {perform Ask.ask()+40}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
-    'interface': 'interface Reader {Read():int \\ effect{Ask};} class Derived:Reader {public Read():int {perform Ask.ask()+40}} ReadThrough(value:Reader):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
-    'abstract': 'abstract class Base {public abstract Read():int \\ effect{Ask};} class Derived:Base {public override Read():int {perform Ask.ask()+40}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
-    'pure-override': 'class Base {public virtual Read():int \\ effect{Ask} {perform Ask.ask()}} class Derived:Base {public override Read():int {42}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
-    'override-chain': 'class Base {public virtual Read():int \\ effect{Ask} {perform Ask.ask()}} class Middle:Base {public override Read():int {base.Read()+20}} class Derived:Middle {public override Read():int {base.Read()+20}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
-    'generic-override': 'class Base {public virtual Read[T](value:T):int \\ effect{Ask} {perform Ask.ask()}} class Derived:Base {public override Read[T](value:T):int {perform Ask.ask()+40}} ReadThrough(value:Base):int {value.Read(0)} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
+    'virtual': 'class Base {public virtual Read():int \\ Ask {perform Ask.ask()}} class Derived:Base {public override Read():int {perform Ask.ask()+40}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
+    'interface': 'interface Reader {Read():int \\ Ask;} class Derived:Reader {public Read():int {perform Ask.ask()+40}} ReadThrough(value:Reader):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
+    'abstract': 'abstract class Base {public abstract Read():int \\ Ask;} class Derived:Base {public override Read():int {perform Ask.ask()+40}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
+    'pure-override': 'class Base {public virtual Read():int \\ Ask {perform Ask.ask()}} class Derived:Base {public override Read():int {42}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
+    'override-chain': 'class Base {public virtual Read():int \\ Ask {perform Ask.ask()}} class Middle:Base {public override Read():int {base.Read()+20}} class Derived:Middle {public override Read():int {base.Read()+20}} ReadThrough(value:Base):int {value.Read()} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
+    'generic-override': 'class Base {public virtual Read[T](value:T):int \\ Ask {perform Ask.ask()}} class Derived:Base {public override Read[T](value:T):int {perform Ask.ask()+40}} ReadThrough(value:Base):int {value.Read(0)} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});',
 
 }
 cases['pure-interface'] = cases['interface'].replace('perform Ask.ask()+40', '42')
 cases['sealed-interface'] = cases['interface'].replace('class Derived', 'sealed class Derived')
 cases['sealed-pure-interface'] = cases['sealed-interface'].replace('perform Ask.ask()+40', '42')
 cases['pure-abstract'] = cases['abstract'].replace('perform Ask.ask()+40', '42')
-cases['generic-owner'] = 'class Base[T] {public virtual Read(value:T):int \\ effect{Ask} {perform Ask.ask()}} class Derived:Base[int] {public override Read(value:int):int {perform Ask.ask()+40}} ReadThrough(value:Base[int]):int {value.Read(0)} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});'
+cases['generic-owner'] = 'class Base[T] {public virtual Read(value:T):int \\ Ask {perform Ask.ask()}} class Derived:Base[int] {public override Read(value:int):int {perform Ask.ask()+40}} ReadThrough(value:Base[int]):int {value.Read(0)} System.Console.WriteLine(handle {ReadThrough(Derived())} with {Ask.ask(resume)=>resume(2)});'
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--toolchain', required=True, type=pathlib.Path)
 p.add_argument('--case', choices=cases, action='append')
@@ -89,8 +89,8 @@ for name in ([] if a.negative_only else a.case or cases):
 if a.negative_only or not a.case:
     library = work / 'negative_contract.n'
     library.write_text('public effect Ask {def ask():int;}'
-                       'public interface Reader {Read():int \\ effect{Ask};}'
-                       'public abstract class Base {public abstract Read():int \\ effect{Ask};}'
+                       'public interface Reader {Read():int \\ Ask;}'
+                       'public abstract class Base {public abstract Read():int \\ Ask;}'
                        'public interface Manual {_N_effects_user():int;}\n')
     built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:library',
                             '-launcher-', '-out:' + str(work / 'negative_contract.dll'),

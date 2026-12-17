@@ -21,6 +21,8 @@ owner = 'let xs[Owner]:array[int]=array[42]; '
 resource = ('class Resource : System.IDisposable { public static mutable Drops:int=0; '
             'public static mutable Fail:bool=false; public Dispose():void { Drops++; '
             'when(Fail) throw System.Exception("dispose"); } } ')
+async_resource = ('class Resource : System.IDisposable { public static mutable Drops:int=0; public V:int=42; '
+                  'public Dispose():void { Drops++; } }\nD():void { System.Console.WriteLine(Resource.Drops); }\n')
 owned_resource = 'let x[Owner]:Resource=Resource(); '
 take_resource = 'static Take(value[Owner]:Resource):void {_=value;} '
 show_drops = 'System.Console.WriteLine(Resource.Drops);'
@@ -176,7 +178,7 @@ cases = [
      '', None, 'a borrow cannot transfer ownership'),
     ('owned-result-async', '[Nemerle.Internal.OwnedResult] static async Make():System.Threading.Tasks.Task[int] {await System.Threading.Tasks.Task.Yield(); 42}',
      '', None, 'an owned result needs a synchronous checked method'),
-    ('owned-result-pure-array', r'[Nemerle.Internal.OwnedResult] static Make():array[int] \ effect{} {array[42]}',
+    ('owned-result-pure-array', r'[Nemerle.Internal.OwnedResult] static Make():array[int] \ {} {array[42]}',
      'let xs[Owner]:array[int]=Make(); System.Console.WriteLine(xs[0]);', '42', None),
     ('owned-result-failure-keeps-owner', resource + '[Nemerle.Internal.OwnedResult] static Make():Resource {throw System.Exception(); Resource()}',
      '{' + owned_resource + 'try {x=Make();} catch {| _ => ' + show_drops + '}} ' + show_drops, '0\n1', None),
@@ -226,7 +228,7 @@ cases = [
      owned_resource + 'System.Console.WriteLine(Add(40,Take(x))); ' + show_drops, '42\n1', None),
     ('consume-unused-async', 'static async Take(value[Owner]:array[int]):void {await System.Threading.Tasks.Task.Yield();}', '', None, 'consuming parameters cannot be retained'),
     ('consume-unused-iterator', 'static Take(value[Owner]:array[int]):System.Collections.Generic.IEnumerable[int] {yield 1;}', '', None, 'consuming parameters cannot be retained'),
-    ('consume-pure-scalar', r'static Take(value[Owner]:int):int \ effect{} {value} Answer():int \ effect{} {Take(42)}',
+    ('consume-pure-scalar', r'static Take(value[Owner]:int):int \ {} {value} Answer():int \ {} {Take(42)}',
      'System.Console.WriteLine(Answer());', '42', None),
     ('exclusive-write', 'Write(xs[Writer]:array[int]):void {xs[0]=43;}',
      owner + 'Write(xs); System.Console.WriteLine(xs[0]);', '43', None),
@@ -244,6 +246,47 @@ cases = [
     ('method-contract-erasure', read, 'def f:array[int]->int=Read; _=f(array[42]);', None, 'ownership'),
     ('interface-preserved', 'interface I {Read(xs[Reader]:array[int]):int;} class C:I {public Read(xs[Reader]:array[int]):int {xs[0]}}', owner + 'def target:I=C(); System.Console.WriteLine(target.Read(xs));', '42', None),
     ('interface-erased', 'interface I {Read(xs[Reader]:array[int]):int;} class C:I {public Read(xs:array[int]):int {xs[0]=1;xs[0]}}', '', None, 'preserve the ownership parameter contract'),
+    ('async-owned', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); await System.Threading.Tasks.Task.Delay(5); x.V }""",
+     'let r[Owner]:Resource=Resource(); def t=Take(r); System.Console.WriteLine(t.Result); D();', '42\n1', None),
+    # (the result arrives after the cleanup, however slow it is)
+    ('async-owned-closed-before-result', r"""class Slow : System.IDisposable { public static mutable Drops:int=0; public V:int=42; public Dispose():void { System.Threading.Thread.Sleep(50); Drops++; } }
+async Take(x[Owner]:Slow):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); x.V }
+async Value(x[Owner]:Slow):System.Threading.Tasks.ValueTask[int] { await System.Threading.Tasks.Task.Yield(); x.V }
+async Finally():System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); try { 7 } finally { System.Threading.Thread.Sleep(50); Slow.Drops++; } }""",
+     'def a=Take(Slow()).Result; System.Console.WriteLine($"$a $(Slow.Drops)"); def b=Value(Slow()).AsTask().Result; System.Console.WriteLine($"$b $(Slow.Drops)"); def c=Finally().Result; System.Console.WriteLine($"$c $(Slow.Drops)");', '42 1\n42 2\n7 3', None),
+    ('async-owned-throw', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task { await System.Threading.Tasks.Task.Yield(); _=x.V; throw System.Exception("e"); }""",
+     'try { Take(Resource()).GetAwaiter().GetResult(); } catch { | _ => () } D();', '1', None),
+    ('async-owned-live-until-done', async_resource + r"""async Take(x[Owner]:Resource, go:System.Threading.Tasks.Task):System.Threading.Tasks.Task { await go; _=x.V; }""",
+     'def s=System.Threading.Tasks.TaskCompletionSource(); let r[Owner]:Resource=Resource(); def t=Take(r,s.Task); D(); s.SetResult(); t.Wait(); D();', '0\n1', None),
+    ('async-owned-sync', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { x.V }""",
+     'System.Console.WriteLine(Take(Resource()).Result); D();', '42\n1', None),
+    ('async-owned-valuetask_lambda', async_resource + r"""async Take(x[Owner]:Resource,n:int):System.Threading.Tasks.ValueTask[int] { def f=k=>k+n; await System.Threading.Tasks.Task.Yield(); f(x.V) }""",
+     'System.Console.WriteLine(Take(Resource(),1).AsTask().Result); D();', '43\n1', None),
+    ('async-owned-forward', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); await System.Threading.Tasks.Task.Delay(5); x.V }
+async Outer(y[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); def t=Take(y); await t }""",
+     'System.Console.WriteLine(Outer(Resource()).Result); D();', '42\n1', None),
+    ('async-owned-instance', async_resource + r"""class C { public async Take(x[Owner]:Resource,z[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); x.V+z.V } }""",
+     'System.Console.WriteLine(C().Take(Resource(),Resource()).Result); D();', '84\n2', None),
+    ('async-owned-movelocal', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); let y[Owner]:Resource=x; await System.Threading.Tasks.Task.Yield(); y.V }""",
+     'System.Console.WriteLine(Take(Resource()).Result); D();', '42\n1', None),
+    ('async-owned-cancel', async_resource + r"""async Take(x[Owner]:Resource,c:System.Threading.CancellationToken):System.Threading.Tasks.Task { await System.Threading.Tasks.Task.Delay(10000,c); _=x.V; }""",
+     'def c=System.Threading.CancellationTokenSource(20); try { Take(Resource(),c.Token).Wait(); } catch { | _ => () } D();', '1', None),
+    ('async-owned-bad-aftermove', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); await System.Threading.Tasks.Task.Delay(5); x.V }""",
+     'let r[Owner]:Resource=Resource(); def t=Take(r); _=r.V; _=t.Result;', None, 'moved on at least one path'),
+    ('async-owned-bad-movedinside', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { let y[Owner]:Resource=x; await System.Threading.Tasks.Task.Yield(); x.V+y.V }""",
+     '', None, 'moved on at least one path'),
+    ('async-owned-bad-borrow', async_resource + r"""async Take(x[Reader]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); x.V }""",
+     '', None, 'cannot keep a borrowed parameter'),
+    ('async-owned-bad-void', async_resource + r"""async Take(x[Owner]:Resource):void { await System.Threading.Tasks.Task.Yield(); _=x.V; }""",
+     '', None, 'async void function'),
+    ('async-owned-bad-stream', async_resource + r"""async Take(x[Owner]:Resource):System.Collections.Generic.IAsyncEnumerable[int] { await System.Threading.Tasks.Task.Yield(); yield x.V; }""",
+     '', None, 'async stream'),
+    ('async-owned-bad-iterator', async_resource + r"""Take(x[Owner]:Resource):System.Collections.Generic.IEnumerable[int] { yield x.V; }""",
+     '', None, 'iterator'),
+    ('async-owned-bad-escape', async_resource + r"""mutable saved:Resource; async Take(x[Owner]:Resource):System.Threading.Tasks.Task { await System.Threading.Tasks.Task.Yield(); saved=x; }""",
+     '', None, 'ownership'),
+    ('async-owned-bad-unowned', async_resource + r"""async Take(x[Owner]:Resource):System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Yield(); await System.Threading.Tasks.Task.Delay(5); x.V }""",
+     'def r=Resource(); _=Take(r);', None, 'requires an owned argument'),
 ]
 for name, declarations, body, expected, error in cases:
     if a.case and name not in a.case:

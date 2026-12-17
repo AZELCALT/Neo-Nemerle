@@ -25,7 +25,8 @@ internal sealed class RegionUses
 internal sealed class RegionSignature
 {
   public Parameters : list[string];
-  public this(parameters : list[string]) { Parameters=parameters; }
+  public Result : string;
+  public this(parameters : list[string], result : string) { Parameters=parameters; Result=result; }
 }
 
 internal module EffectRegions
@@ -33,9 +34,47 @@ internal module EffectRegions
   signatures : System.Runtime.CompilerServices.ConditionalWeakTable[IMethod,RegionSignature]=
     System.Runtime.CompilerServices.ConditionalWeakTable();
 
+  static IsArray(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  { type!=null && type.Hint is Some(FixedType.Array) }
+
   public RegionParameters(method : IMethod) : list[string]
   {
-    when(method==null || !method.GetParameters().Exists(parameter=>parameter.Type.Hint is Some(FixedType.Array))) return [];
+    if(method==null || !method.GetParameters().Exists(parameter=>IsArray(parameter.Type))) []
+    else Signature(method).Parameters
+  }
+
+  /// The caller's region a method allocates its result in, or null.
+  public RegionResult(method : IMethod) : string
+  { if(method==null || !IsArray(method.ReturnType)) null else Signature(method).Result }
+
+  ResultName(method : IMethod) : string
+  {
+    match(ManagerClass.Instance.CoreEnv.LookupType(["Nemerle","Internal","RegionResultAttribute"]))
+    {
+      | Some(marker) =>
+        match(method)
+        {
+          | source is MethodBuilder =>
+            match(source.GetModifiers().FindAttributesWithArgs(marker,source.GlobalEnv))
+            {
+              | [(_, [PExpr.Literal(Literal.String(name))])] => name
+              | _ => null
+            }
+          | _ when !(marker is TypeBuilder) =>
+            def handle=method.GetMethodBase();
+            when(handle!=null)
+              foreach(attribute in handle.GetCustomAttributesData())
+                when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+                  return attribute.ConstructorArguments[0].Value :> string;
+            null
+          | _ => null
+        }
+      | _ => null
+    }
+  }
+
+  Signature(method : IMethod) : RegionSignature
+  {
     signatures.GetValue(method, fun(key : IMethod)
     {
       def slots=match(ManagerClass.Instance.CoreEnv.LookupType(["Nemerle","Internal","RegionParameterAttribute"]))
@@ -64,17 +103,41 @@ internal module EffectRegions
           }
         | _ => []
       };
-      RegionSignature(if(slots.Exists(slot=>slot!=null)) slots else [])
-    }).Parameters
+      RegionSignature(if(slots.Exists(slot=>slot!=null)) slots else [],ResultName(key))
+    })
   }
 
-  ScratchArray(value : TExpr) : bool
+  /// A direct call of one of `functions'.
+  public CallsLocal(function : TExpr, functions : SCG.HashSet[TFunHeader]) : bool
   {
-    when(!(Ownership.Strip(value) is TExpr.Array)) return false;
-    match(value.Type.Hint)
+    match(Ownership.Strip(function))
+    {
+      | TExpr.LocalFunRef(local,_) =>
+        match(local.ValKind) { | LocalValue.Kind.Function(header,_) => functions.Contains(header) | _ => false }
+      | _ => false
+    }
+  }
+
+  public ScalarArray(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  {
+    match(type.Hint)
     {
       | Some(FixedType.Array(element,_)) => Ownership.ScalarType(element)
       | _ => false
+    }
+  }
+
+  public ScratchArray(value : TExpr) : bool
+  { Ownership.Strip(value) is TExpr.Array && ScalarArray(value.Type) }
+
+  /// The call of a helper that allocates its result in the caller's region, or null.
+  public HelperAllocation(value : TExpr) : TExpr
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.Call(function,_,_) as call when ScalarArray(value.Type)
+          && RegionResult(OwnershipContracts.For(ManagerClass.Instance).CalledMethod(function))!=null => call
+      | _ => null
     }
   }
 
@@ -89,12 +152,12 @@ internal module EffectRegions
     }
   }
 
-  Allocation(value : TExpr) : TExpr
+  public Allocation(value : TExpr) : TExpr
   {
     match(value)
     {
       | TExpr.DebugInfo when value.RegionIdentity!=null && !value.IsEffectRegion => value
-      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => Allocation(inner)
+      | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) | TExpr.TypeConversion(inner,_,_,_) => Allocation(inner)
       | _ => null
     }
   }
@@ -103,6 +166,12 @@ internal module EffectRegions
   {
     def arrays : SCG.Dictionary[LocalValue,TExpr]=SCG.Dictionary();
     def allocations : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    // local functions (a loop is one) written in the region: their bodies are checked with it
+    def functions : SCG.HashSet[TFunHeader]=SCG.HashSet();
+    ExprWalker().Walk(body,info=>
+      match(info.Node) { | _ is PExpr => info.Skip(); | function is TFunHeader => _=functions.Add(function); | _ => (); });
+    // the helper calls whose result is bound as this region's storage
+    def made : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     ExprWalker().Walk(body,info=>
       match(info.Node)
       {
@@ -125,10 +194,15 @@ internal module EffectRegions
           {
             when(allocation==null && ScratchArray(value)) arrays[local]=value;
           }
-          else when(allocation!=null && allocation.RegionIdentity==identity && ScratchArray(value))
+          else when(allocation!=null && allocation.RegionIdentity==identity)
           {
-            _=allocations.Add(allocation);
-            arrays[local]=value;
+            def helper=HelperAllocation(value);
+            when(helper!=null) _=made.Add(helper);
+            when(helper!=null || ScratchArray(value))
+            {
+              _=allocations.Add(allocation);
+              arrays[local]=value;
+            }
           }
         | TExpr.DebugInfo as node when identity!=null && !node.IsEffectRegion && node.RegionIdentity==identity =>
           unless(allocations.Contains(node))
@@ -182,13 +256,15 @@ internal module EffectRegions
           {
             mutable manager=ManagerClass.Instance;
             def method=OwnershipContracts.For(manager).CalledMethod(function);
-            def slots=if(identity==null) [] else RegionParameters(method);
-            if(!slots.IsEmpty && arguments.Length==slots.Length &&
+            def resultRegion=if(identity==null) null else RegionResult(method);
+            def parameterSlots=if(identity==null) [] else RegionParameters(method);
+            def slots=if(parameterSlots.IsEmpty && resultRegion!=null) arguments.Map(_=>null) else parameterSlots;
+            if((resultRegion!=null || !slots.IsEmpty) && arguments.Length==slots.Length &&
                Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).HasRegionProof(method))
             {
               def pairs=Nemerle.Collections.NList.Map2(slots,arguments,(slot,argument)=>(slot,argument.expr));
               def sources=pairs.Filter(pair=>pair[0]!=null).Map(pair=>candidate(pair[1]));
-              when(sources.ForAll(source=>source!=null))
+              when((resultRegion==null || made.Contains(node)) && sources.ForAll(source=>source!=null))
               {
                 calls[node]=sources;
                 info.Skip();
@@ -197,7 +273,7 @@ internal module EffectRegions
                 foreach((slot,argument) in pairs) when(slot==null) info.Walk(argument);
               }
             }
-            else unless(Ownership.Strip(function) is TExpr.OpCode ||
+            else unless(Ownership.Strip(function) is TExpr.OpCode || CallsLocal(function,functions) ||
                         inherited!=null && inherited.Calls.Contains(node))
               canSuspend=true;
           }

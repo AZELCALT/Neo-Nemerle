@@ -77,3 +77,56 @@ it violates the type system, the same way generic types were "not here yet" befo
   `./bootstrap`'s installer check, and is written for Windows PowerShell 5.1 (its native calls, its zip and tar
   reading), but 5.1 itself and the launchers' Windows side (`hello.exe` starting `hello.dll`) are run on Windows by
   hand. The VS Code extension's Windows launch (`shell: true`) is untested.
+
+## Ownership and effects
+
+- **Rust-inspired borrow contracts.** Nemerle checks call-duration borrows and explicit result origins, and an owned
+  value can be handed to an `async` function. Ownership is a policy on the variable, so generic types can be owned as
+  they are. Open: borrow rules on function types, ownership-qualified results across suspension, and types that store
+  a borrow beyond the sealed classes accepted today. General lifetime relationships are not planned. Keep ownership
+  opt-in through policies and leave managed memory with the CLR.
+- **Owned values and handlers.** An owned value that is live across a `perform` is rejected, also when every handler
+  resumes at most once. A value owned by an `async` function that never resumes is not disposed of.
+- **Flix-inspired regions.** Named regions cover fresh scalar arrays, loops and branches, and helpers that read, write
+  or allocate in the caller's region and return the array. Open: storage other than scalar arrays, allocating with `@`
+  inside a loop body or a local function, and `State(r)` as an effect of its own. Today it is a checked label for
+  `State`, so a helper that also uses state outside its region keeps the whole effect.
+- **Effects on local functions.** They are inferred; writing one (`def f(x : int) : int \ {}`) is an error.
+- **Effects of .NET calls.** An ordinary .NET call counts as `IO`. Looking inside such calls is a later experiment.
+- **Testing.** Planned: random programs checked against an oracle, a comparison with `rustc`, and switching the
+  checker's rules off one at a time to see which no test notices.
+
+## Deferred facilities
+
+These are design notes for later work.
+
+### Embedded interpreter
+
+Script mode defines how source is written. The interpreter is an execution path for late code supplied to an
+application that is already running. A host should be able to evaluate the code in-process through a Nemerle
+interface and choose which host operations it exposes. The intended use includes hosts where launching a separate
+compiler or executable is restricted. Sandboxed evaluation is a design goal. The host interface, isolation model,
+and resource limits remain to be designed.
+
+### Ada 2022 backend and low-level interaction
+
+Explore Ada 2022 as a compilation target for low-level code and as a path to hosting the interpreter outside the
+CLR. Define how code on each side calls across the boundary, represents data and buffers, and declares who owns
+them. Keep the interpreter's host interface usable from both execution environments.
+
+### Hoare-style contracts
+
+Explore Ada- and SPARK-inspired contracts for what a routine requires, what it guarantees on return, and what it
+may change. A buffer append could require a free slot, guarantee that the count increases by one, and identify
+the slot it writes. Decide which conditions are checked at runtime and which can be proved by the compiler.
+
+### Prototype dictionaries with Content tracking
+
+Give users a dictionary-like value they can populate with fields as they go. The compiler tracks the known keys,
+which keys are definitely present, and the possible `Content` types for each key. A declaration can describe a set
+of fields and their allowed types. For example, assigning an integer to `config.port` on one branch and a string
+on another leaves both types possible at the join. A field created on just one branch may be absent.
+
+Track those facts on the dictionary's object origin, following the same idea as affine storage tracking. A write
+through one alias updates the facts seen through the others. Rebinding one alias to a fresh dictionary gives that
+alias a new origin. Syntax and the behavior of computed keys remain open.

@@ -191,3 +191,24 @@ ran = subprocess.run(['dotnet', str(tc / 'nscript.exe'), '--cache-dir', str(work
                       'run', str(script)], capture_output=True, text=True, timeout=120)
 assert ran.returncode == 0 and ran.stdout.strip() == '42', ran.stdout + ran.stderr
 print('PASS: indented scripts support imported scripts and newline-terminated aliases', flush=True)
+
+# `\' last on its line continues the line; followed by anything there it is the effect of a function
+USING = '#pragma indent\nusing System.Console\n'
+check('continue_expression', USING + 'def a = 1 + \\\n  2\nWriteLine(a)\n', '3')
+check('continue_comment', USING + 'def a = 1 + \\ // more\n  2\nWriteLine(a)\n', '3')
+check('continue_body', USING + 'Two(x : int) : int \\\n    { x * 2 }\nWriteLine(Two(2))\n', '4')
+for colon in ('', ':'):
+    check('effect' + ('_colon' if colon else ''), USING + '''Say(x : int) : void \\ IO@
+  WriteLine(x)
+Add(a : int, b : int) : int \\ {}@
+  def inner(x) : int@
+    x + b
+  inner(a)
+Both() : void \\ {IO, State}@
+  def a = array[1]
+  a[0] = 7
+  Say(a[0])
+Say(Add(1, 2))
+Both()
+'''.replace('@', colon), '3\n7')
+check('effect_checked', USING + 'Say(x : int) : void \\ {}:\n  WriteLine(x)\nSay(1)\n', error='declared effect')

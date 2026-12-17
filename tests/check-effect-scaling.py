@@ -16,7 +16,7 @@ work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-effect-scaling-'))
 print('Effect scaling artifacts:', work, flush=True)
 source = work / 'main.n'
 source.write_text('Many(f:int->void):int {\n' + 'f(0);\n' * a.calls +
-                  '42\n}\nAnswer():int \\ effect{} { Many(_=>()) }\nSystem.Console.WriteLine(Answer());\n')
+                  '42\n}\nAnswer():int \\ {} { Many(_=>()) }\nSystem.Console.WriteLine(Answer());\n')
 started = time.monotonic()
 compiled = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(source), '-out:' + str(work / 'checks.dll'),
                            '-launcher-', '-target-references:' + str(tc / 'references'), '-no-color'],
