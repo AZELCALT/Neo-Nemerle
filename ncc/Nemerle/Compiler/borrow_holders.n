@@ -1,0 +1,686 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.borrow_types;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// The borrows a signature names: each parameter's, and its result's.
+internal sealed class BorrowSignature
+{
+  public Parameters : list[list[string]];
+  public Result : list[string];
+  public this(parameters : list[list[string]], result : list[string]) { Parameters=parameters; Result=result; }
+  public Any : bool { get { !Result.IsEmpty || Parameters.Exists(fun(labels : list[string]) { !labels.IsEmpty }) } }
+  public Parameter(index : int) : list[string] { if(index<Parameters.Length) Parameters.Nth(index) else [] }
+  public Format() : string
+  {
+    mutable index=0;
+    def parts=SCG.List();
+    foreach(labels in Parameters) { parts.Add("p"+index.ToString()+"="+BorrowSignature.Join(labels,",")); index++; }
+    parts.Add("r="+BorrowSignature.Join(Result,","));
+    string.Join(";",parts)
+  }
+  public static Join(items : list[string], separator : string) : string { string.Join(separator,items.ToArray()) }
+  public static Join(items : list[int], separator : string) : string { string.Join(separator,items.Map(item=>item.ToString()).ToArray()) }
+
+  public static Words(text : string) : list[string]
+  {
+    mutable result=[];
+    foreach(word in text.Split(',')) when(word.Length>0) result ::= word;
+    result.Rev()
+  }
+
+  public static Parse(text : string) : BorrowSignature
+  {
+    mutable parameters=[];
+    mutable result=[];
+    foreach(part in text.Split(';'))
+    {
+      def equals=part.IndexOf('=');
+      when(equals>0)
+      {
+        def labels=Words(part.Substring(equals+1));
+        if(part.StartsWith("r=")) result=labels else when(part.StartsWith("p")) parameters ::= labels;
+      }
+    }
+    BorrowSignature(parameters.Rev(),result)
+  }
+}
+
+/// What a borrowed value holds: the caller's borrows it names, and the locals of this function it borrows.
+internal sealed class BorrowFacts
+{
+  public Labels : list[string];
+  public Origins : list[LocalValue];
+  public this(labels : list[string], origins : list[LocalValue]) { Labels=labels; Origins=origins; }
+  public Merge(other : BorrowFacts) : BorrowFacts
+  {
+    if(other==null) this
+    else BorrowFacts(Labels+other.Labels.Filter(fun(label : string) { !Labels.Contains(label) }),Origins+other.Origins.Filter(fun(origin : LocalValue) { !Origins.Contains(origin) }))
+  }
+}
+
+/// Values of types that store a borrow, `LineReader[x]', and the borrowed `File[x]': they stay in the function that
+/// has them (a local, a receiver, an argument for a parameter that names a borrow, or a result that names theirs),
+/// and while one lives, what it borrows here is read-only.
+internal sealed class BorrowHolders
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,BorrowHolders]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  public static For(manager : ManagerClass) : BorrowHolders { instances.GetValue(manager,value=>BorrowHolders(value)) }
+
+  manager : ManagerClass;
+  signatures : SCG.Dictionary[IMethod,BorrowSignature]=SCG.Dictionary();
+  // whether a method can change its object or its arguments: own writes, and the methods it calls
+  writes : SCG.Dictionary[IMethod,bool*list[IMethod]]=SCG.Dictionary();
+  busy : SCG.HashSet[IMethod]=SCG.HashSet();
+  // members whose signature names borrows (for the library's metadata)
+  public Marked : SCG.List[IMember]=SCG.List();
+  this(manager : ManagerClass) { this.manager=manager; }
+
+  /// The borrows a method's signature names.
+  public Signature(method : IMethod) : BorrowSignature
+  {
+    when(method==null) return BorrowSignature([],[]);
+    lock(signatures) { mutable known; when(signatures.TryGetValue(method,out known)) return known; }
+    def result=match(method)
+    {
+      | builder is MethodBuilder =>
+        def header=builder.Header;
+        BorrowSignature(header.Parameters.Map(parameter=>BorrowTypes.LabelsAt(parameter.TypeLocation) ?? []),BorrowTypes.LabelsAt(header.ReturnTypeLocation) ?? [])
+      | _ =>
+        mutable found=BorrowSignature([],[]);
+        match(manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowSignatureAttribute"]))
+        {
+          | Some(marker) when !(marker is TypeBuilder) =>
+            def handle=try { method.GetMethodBase() } catch { | _ is System.Exception => null };
+            def attributes=if(handle==null) null else try { handle.GetCustomAttributesData() } catch { | _ is System.Exception => null };
+            when(attributes!=null)
+              foreach(attribute in attributes)
+                when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+                  found=BorrowSignature.Parse(attribute.ConstructorArguments[0].Value :> string);
+          | _ => ();
+        }
+        found
+    };
+    lock(signatures) signatures[method]=result;
+    result
+  }
+
+  /// The borrows a field's type names (`file : File[x]' in a holder).
+  public FieldLabels(field : IField) : list[string]
+  {
+    match(field)
+    {
+      | builder is FieldBuilder => BorrowTypes.FieldLabels(builder) ?? []
+      | null => []
+      | _ => BorrowTypes.ExternalFieldLabels(field.DeclaringType,field.Name)
+      | _ when false =>
+        mutable found=[];
+        match(manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowSignatureAttribute"]))
+        {
+          | Some(marker) when !(marker is TypeBuilder) =>
+            def handle=try { field.GetFieldInfo() } catch { | _ is System.Exception => null };
+            def attributes=if(handle==null) null else try { handle.GetCustomAttributesData() } catch { | _ is System.Exception => null };
+            when(attributes!=null)
+              foreach(attribute in attributes)
+                when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+                  found=BorrowSignature.Words(attribute.ConstructorArguments[0].Value :> string);
+          | _ => ();
+        }
+        found
+    }
+  }
+
+  static HolderType(type : Nemerle.Compiler.type_var.TypeVar) : TypeInfo
+  {
+    if(type==null) null
+    else match(type.Hint)
+    {
+      | Some(FixedType.Class(info,_)) when !BorrowTypes.BorrowParameters(info).IsEmpty => info
+      | _ => null
+    }
+  }
+
+  // ---- what methods may change --------------------------------------------------------------------------------
+
+  static Reader(method : IMethod) : bool
+  {
+    def owner=method.DeclaringType;
+    def name=method.Name;
+    name.StartsWith("get_") || ["ToString","GetHashCode","Equals","GetType","CompareTo"].Contains(name)
+      || owner!=null && (["System.Math","System.MathF","System.String","System.Convert","System.Object"].Contains(owner.FullName)
+        || owner.FullName=="System.Console" && (name=="WriteLine" || name=="Write"))
+  }
+
+  /// Records what a method's body changes (when it is typed).
+  public RecordWrites(method : MethodBuilder, body : TExpr) : void
+  {
+    mutable own=false;
+    mutable calls=[];
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.Assign(target,_) =>
+          match(Ownership.Strip(target))
+          {
+            | TExpr.LocalRef(local) when local.ValKind is LocalValue.Kind.Plain && !local.InClosure => ();
+            | _ => own=true;
+          }
+        | TExpr.Call(function,_,_) =>
+          match(Ownership.Strip(function))
+          {
+            | TExpr.OpCode | TExpr.LocalFunRef => ();
+            | TExpr.MethodRef(_,callee,_,_) | TExpr.StaticRef(_,callee is IMethod,_) =>
+              unless(Reader(callee)) calls ::= callee;
+            | _ => own=true;
+          }
+        | TExpr.HandleEffect | TExpr.CoroutineSuspend => own=true;
+        | argument is Parm when argument.kind!=ParmKind.Normal => own=true;
+        | _ => ();
+      });
+    manager.OnCommit(()=>lock(writes) writes[method]=(own,calls));
+  }
+
+  /// Whether calling a method can change its object or what it is given.
+  public Writes(method : IMethod) : bool
+  {
+    when(method==null) return true;
+    when(Reader(method)) return false;
+    lock(writes) when(busy.Contains(method)) return false;
+    match(method)
+    {
+      | source is MethodBuilder =>
+        unless(lock(writes) writes.ContainsKey(method))
+        {
+          manager.CheckShared("borrow holder writes");
+          Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).TypeNow(source);
+        }
+        mutable known;
+        unless(lock(writes) writes.TryGetValue(method,out known)) return true;
+        def (own,calls)=known;
+        if(own) true
+        else
+        {
+          lock(writes) _=busy.Add(method);
+          try calls.Exists(Writes) finally lock(writes) _=busy.Remove(method);
+        }
+      | _ => !method.IsConstructor || method.DeclaringType==null || !method.DeclaringType.IsValueType
+    }
+  }
+
+  // ---- the check of a body -------------------------------------------------------------------------------------
+
+  public Check(method : MethodBuilder, body : TExpr) : void
+  {
+    def signature=Signature(method);
+    def owner=method.DeclaringType;
+    def holderParameters=BorrowTypes.BorrowParameters(owner);
+    def holderLabels=if(owner==null) [] else holderParameters.Map(index=>owner.Typarms.Nth(index).Name);
+    when(signature.Any || !holderLabels.IsEmpty) lock(Marked) Marked.Add(method);
+    // borrowed locals and what they hold
+    def borrowed : SCG.Dictionary[LocalValue,BorrowFacts]=SCG.Dictionary();
+    // locals of this function a borrowed value borrows, with the borrowed locals holding them
+    def holders : SCG.Dictionary[LocalValue,SCG.List[LocalValue]]=SCG.Dictionary();
+    // `def g = f': names of the same object
+    def aliases : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
+    def parameters=method.Header.Parameters;
+    mutable index=0;
+    foreach(parameter in parameters)
+    {
+      def labels=signature.Parameter(index);
+      when(!labels.IsEmpty || HolderType(parameter.ty)!=null) borrowed[parameter.decl]=BorrowFacts(labels,[]);
+      index++;
+    }
+    def self(value : TExpr) : bool
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.This => true
+        | TExpr.LocalRef(local) => local.ValKind is LocalValue.Kind.ClosurisedThisPointer || local.Name=="_N_closurised_this_ptr"
+        | _ => false
+      }
+    }
+    def canonical(local : LocalValue) : LocalValue
+    {
+      mutable at=local;
+      mutable next;
+      mutable steps=0;
+      while(aliases.TryGetValue(at,out next) && steps<64) { at=next; steps++; }
+      at
+    }
+    // the local a place is part of
+    def root(value : TExpr) : LocalValue
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.LocalRef(local) => local
+        | TExpr.FieldMember(receiver,_) | TExpr.ArrayIndexer(receiver,_) => root(receiver)
+        | TExpr.Call(TExpr.MethodRef(receiver,callee,_,_),[],_) when callee.Name.StartsWith("get_") => root(receiver)
+        | _ => null
+      }
+    }
+    // what a value holds when it is borrowed, or null
+    def facts(value : TExpr) : BorrowFacts
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.LocalRef(local) =>
+          mutable known;
+          if(borrowed.TryGetValue(local,out known)) known else null
+        | TExpr.This when !holderLabels.IsEmpty => BorrowFacts(holderLabels,[])
+        | other when !holderLabels.IsEmpty && self(other) => BorrowFacts(holderLabels,[])
+        | TExpr.FieldMember(receiver,field) when !FieldLabels(field).IsEmpty =>
+          if(self(receiver)) BorrowFacts(FieldLabels(field),[])
+          else facts(receiver) ?? BorrowFacts([],[])
+        | TExpr.Call(function,arguments,_) =>
+          match(Ownership.Strip(function))
+          {
+            | TExpr.MethodRef(_,callee,_,_) | TExpr.StaticRef(_,callee is IMethod,_) =>
+              def callSignature=Signature(callee);
+              def holder=HolderType(value.Type)!=null;
+              if(callSignature.Result.IsEmpty && !(callee.IsConstructor && holder && callSignature.Any) && !holder) null
+              else
+              {
+                mutable result=BorrowFacts([],[]);
+                mutable at=0;
+                foreach(argument in arguments)
+                {
+                  def labels=callSignature.Parameter(at);
+                  when(!labels.IsEmpty && (callee.IsConstructor || labels.Exists(label=>callSignature.Result.Contains(label))))
+                  {
+                    def inner=facts(argument.expr);
+                    if(inner!=null) result=result.Merge(inner)
+                    else
+                    {
+                      def local=root(argument.expr);
+                      when(local!=null && !Ownership.Scalar(argument.expr)) result=result.Merge(BorrowFacts([],[canonical(local)]));
+                    }
+                  }
+                  at++;
+                }
+                result
+              }
+            | _ => null
+          }
+        | _ when HolderType(value.Type)!=null => BorrowFacts([],[])
+        | _ => null
+      }
+    }
+    // ---- positions: the walk's order, and the spans of local functions
+    def positions : SCG.Dictionary[object,int]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
+    def spans : SCG.Dictionary[TFunHeader,int*int]=SCG.Dictionary();
+    def within : SCG.Dictionary[object,list[TFunHeader]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
+    def calls : SCG.Dictionary[TFunHeader,int]=SCG.Dictionary();
+    mutable counter=0;
+    mutable stack=[];
+    def number(info : ExprWalkInfo) : void
+    {
+      positions[info.Node]=counter;
+      within[info.Node]=stack;
+      counter++;
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | function is TFunHeader =>
+          def start=counter;
+          info.Skip();
+          stack ::= function;
+          match(function.Body) { | FunBody.Typed(inner) => info.Walk(inner) | _ => () }
+          stack=stack.Tail;
+          spans[function]=(start,counter);
+        | TExpr.LocalFunRef(local,_) =>
+          match(local.ValKind) { | LocalValue.Kind.Function(header,_) => calls[header]=counter | _ => () }
+        | _ => ();
+      }
+    }
+    ExprWalker().Walk(body,number);
+    // a position as an interval: in a local function other than those around `local', the whole function and its calls
+    def interval(node : object, local : LocalValue) : int*int
+    {
+      mutable at;
+      unless(positions.TryGetValue(node,out at)) return (0,counter);
+      mutable result=(at,at);
+      def around=if(local==null) [] else match(local.DefinedIn) { | null => [] | header => [header] };
+      foreach(function in (within[node] ?? []).Rev())
+        unless(around.Contains(function) || local!=null && function.Equals(local.DefinedIn))
+          when(result[0]==at)
+          {
+            def (start,finish)=spans[function];
+            mutable last;
+            def end=if(calls.TryGetValue(function,out last)) System.Math.Max(finish,last) else finish;
+            result=(start,end);
+          }
+      result
+    }
+    // ---- first pass: the borrowed locals and their uses
+    def defined : SCG.Dictionary[LocalValue,object]=SCG.Dictionary();
+    def uses : SCG.Dictionary[LocalValue,SCG.List[object]]=SCG.Dictionary();
+    def closures : SCG.HashSet[LocalValue]=SCG.HashSet();
+    mutable changed=true;
+    while(changed)
+    {
+      changed=false;
+      ExprWalker().Walk(body,info=>
+        match(info.Node)
+        {
+          | _ is PExpr => info.Skip();
+          | TExpr.DefValIn(local,value,_) as node =>
+            def found=facts(value);
+            if(found!=null)
+            {
+              mutable known;
+              def merged=if(borrowed.TryGetValue(local,out known)) known.Merge(found) else found;
+              when(known==null || merged.Labels.Length!=known.Labels.Length || merged.Origins.Length!=known.Origins.Length)
+              { borrowed[local]=merged; changed=true; }
+              defined[local]=node;
+            }
+            else match(Ownership.Strip(value))
+            {
+              | TExpr.LocalRef(source) when !local.IsMutable && !Ownership.Scalar(value) && !aliases.ContainsKey(local) =>
+                aliases[local]=source; changed=true;
+              | _ => ();
+            }
+          | TExpr.Assign(target,value) =>
+            match(Ownership.Strip(target))
+            {
+              | TExpr.LocalRef(local) when facts(value)!=null =>
+                mutable known;
+                def merged=if(borrowed.TryGetValue(local,out known)) known.Merge(facts(value)) else facts(value);
+                when(known==null || merged.Labels.Length!=known.Labels.Length || merged.Origins.Length!=known.Origins.Length)
+                { borrowed[local]=merged; changed=true; }
+              | _ => ();
+            }
+          | function is TFunHeader when function.usage==FunctionUsage.UsedAsFirstClass =>
+            match(function.Body)
+            {
+              | FunBody.Typed(inner) =>
+                ExprWalker().Walk(inner,nested=>match(nested.Node) { | TExpr.LocalRef(local) => _=closures.Add(canonical(local)) | _ is PExpr => nested.Skip() | _ => () })
+              | _ => ();
+            }
+          | _ => ();
+        });
+    }
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is PExpr => info.Skip();
+        | TExpr.LocalRef(local) as node when borrowed.ContainsKey(local) =>
+          unless(uses.ContainsKey(local)) uses[local]=SCG.List();
+          uses[local].Add(node);
+        | _ => ();
+      });
+    foreach(entry in borrowed)
+      foreach(origin in entry.Value.Origins)
+      {
+        unless(holders.ContainsKey(origin)) holders[origin]=SCG.List();
+        holders[origin].Add(entry.Key);
+        when(closures.Contains(origin))
+          Message.Error(entry.Key.Location,"`"+origin.Name+"' is captured by a closure, so it cannot be borrowed by `"+entry.Key.Name+"'");
+      }
+    // the borrowed local that keeps `origin' borrowed at `node', or null
+    def borrower(origin : LocalValue, node : object) : LocalValue
+    {
+      mutable found=null;
+      mutable list;
+      when(holders.TryGetValue(canonical(origin),out list))
+        foreach(holder in list)
+          when(found==null)
+          {
+            mutable start;
+            def begin=if(defined.ContainsKey(holder) && positions.TryGetValue(defined[holder],out start)) start else 0;
+            mutable last=begin;
+            mutable used;
+            when(uses.TryGetValue(holder,out used)) foreach(use in used) last=System.Math.Max(last,interval(use,holder)[1]);
+            def (low,high)=interval(node,holder);
+            when(high>begin && low<=last) found=holder;
+          }
+      found
+    }
+    def describe(value : BorrowFacts) : string
+    {
+      if(!value.Origins.IsEmpty) "borrows `"+BorrowSignature.Join(value.Origins.Map(origin=>origin.Name),"', `")+"'"
+      else "holds the borrow `"+BorrowSignature.Join(value.Labels,"', `")+"'"
+    }
+    def name(value : TExpr) : string
+    {
+      match(Ownership.Strip(value)) { | TExpr.LocalRef(local) => "`"+local.Name+"'" | TExpr.FieldMember(_,field) => "`"+field.Name+"'" | _ => "this value" }
+    }
+    def escape(value : TExpr, place : string) : void
+    {
+      def found=facts(value);
+      when(found!=null && (!found.Labels.IsEmpty || !found.Origins.IsEmpty))
+        Message.Error(value.Location,name(value)+" "+describe(found)+" and cannot be "+place);
+    }
+    // a change of what a local names (or of the object): the borrow it is under must be over, and it is no borrow
+    def change(place : TExpr, node : TExpr) : void
+    {
+      def local=root(place);
+      when(local!=null)
+      {
+        def readOnly=facts(match(Ownership.Strip(place)) { | TExpr.FieldMember(receiver,_) | TExpr.ArrayIndexer(receiver,_) => receiver | other => other });
+        if(readOnly!=null && !(HolderType(local.Type)!=null && match(Ownership.Strip(place)) { | TExpr.FieldMember(receiver,field) => FieldLabels(field).IsEmpty && Ownership.Strip(receiver) is TExpr.LocalRef | _ => false }))
+        {
+          when(!readOnly.Labels.IsEmpty || !readOnly.Origins.IsEmpty)
+            Message.Error(node.Location,name(place)+" "+describe(readOnly)+": what it borrows is read-only here");
+        }
+        else
+        {
+          def holder=borrower(local,node);
+          when(holder!=null)
+          {
+            Message.Error(node.Location,"`"+canonical(local).Name+"' is borrowed by `"+holder.Name+"' until its last use");
+            when(defined.ContainsKey(holder)) Message.Hint((defined[holder] :> TExpr).Location,"`"+holder.Name+"' borrows it here");
+          }
+        }
+      }
+    }
+    // results: what the function returns
+    def results=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    def tails(value : TExpr) : void
+    {
+      match(value)
+      {
+        | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => tails(last)
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => tails(inner)
+        | TExpr.If(_,yes,no,_,_) => tails(yes); tails(no)
+        | TExpr.Match(_,cases) => foreach(branch in cases) tails(branch.body)
+        | other => _=results.Add(other)
+      }
+    }
+    tails(body);
+    def returned(value : TExpr) : void
+    {
+      def found=facts(value);
+      when(found!=null && (!found.Labels.IsEmpty || !found.Origins.IsEmpty))
+      {
+        if(!found.Origins.IsEmpty)
+          Message.Error(value.Location,name(value)+" "+describe(found)+" and cannot be returned: name the borrow in the parameter and the result, `f:File[x]' and `R[x]'")
+        else unless(found.Labels.ForAll(label=>signature.Result.Contains(label)))
+          Message.Error(value.Location,name(value)+" "+describe(found)+" and cannot be returned: the result does not name it")
+      }
+    }
+    // ---- second pass: escapes and changes
+    // (a returned value: checked against the result's borrows, then walked as it is)
+    def result(node : object) : int
+    {
+      match(node)
+      {
+        | value is TExpr =>
+          if(!results.Contains(value) || facts(value)==null) 0
+          else match(Ownership.Strip(value)) { | TExpr.LocalRef | TExpr.FieldMember => 1 | TExpr.Call => 2 | _ => 0 }
+        | _ => 0
+      }
+    }
+    def second(info : ExprWalkInfo) : void
+    {
+      match(info.Node)
+      {
+        | function is TFunHeader when function.usage==FunctionUsage.UsedAsFirstClass =>
+          match(function.Body)
+          {
+            | FunBody.Typed(inner) =>
+              ExprWalker().Walk(inner,nested=>
+                match(nested.Node)
+                {
+                  | _ is PExpr => nested.Skip();
+                  | TExpr.LocalRef(local) as node when borrowed.ContainsKey(local) && !local.DefinedIn.Equals(function) =>
+                    escape(node,"captured by a closure");
+                  | _ => ();
+                });
+            | _ => ();
+          }
+        | TExpr.DefValIn(local,value,_) when facts(value)!=null || borrowed.ContainsKey(local) =>
+          // (the value goes into a borrowed local: its parts are walked)
+          match(Ownership.Strip(value)) { | TExpr.LocalRef => () | _ => info.Walk(value) }
+          info.Skip();
+          match(info.Node) { | TExpr.DefValIn(_,_,rest) => info.Walk(rest) | _ => () }
+        | TExpr.Assign(target,value) as node =>
+          match(Ownership.Strip(target))
+          {
+            | TExpr.LocalRef(local) when borrowed.ContainsKey(local) && local.DefinedIn!=null && local.DefinedIn.Equals(method.Header) => ();
+            | TExpr.LocalRef(local) =>
+              change(target,node);
+              when(facts(value)!=null && !borrowed.ContainsKey(local)) escape(value,"stored here");
+            | TExpr.FieldMember(receiver,field) when !FieldLabels(field).IsEmpty =>
+              // a borrow field: set in a constructor of its holder, from a parameter borrowed as it is
+              def valid=method.IsConstructor && self(receiver) && match(Ownership.Strip(value))
+              {
+                | TExpr.LocalRef(source) => parameters.Exists(parameter=>parameter.decl.Equals(source))
+                    && FieldLabels(field).ForAll(label=>borrowed.ContainsKey(source) && borrowed[source].Labels.Contains(label))
+                | _ => false
+              };
+              unless(valid)
+                Message.Error(node.Location,"a borrow field is set in a constructor of its type, from a parameter borrowed as it is (`"+field.Name+" : T["+BorrowSignature.Join(FieldLabels(field),",")+"]')");
+            | _ =>
+              change(target,node);
+              when(facts(value)!=null) escape(value,"stored here");
+          }
+          info.Skip();
+          match(Ownership.Strip(target))
+          {
+            | TExpr.FieldMember(receiver,_) when !self(receiver) && facts(receiver)==null => info.Walk(receiver)
+            | TExpr.ArrayIndexer(receiver,indices) => when(facts(receiver)==null) info.Walk(receiver); foreach(at in indices) info.Walk(at)
+            | _ => ()
+          }
+          match(Ownership.Strip(value)) { | TExpr.LocalRef(local) when borrowed.ContainsKey(local) => () | _ => info.Walk(value) }
+        | TExpr.Call(function,arguments,_) as node =>
+          def callee=match(Ownership.Strip(function)) { | TExpr.MethodRef(_,callee,_,_) | TExpr.StaticRef(_,callee is IMethod,_) => callee | _ => null };
+          def callSignature=Signature(callee);
+          info.Skip();
+          match(Ownership.Strip(function))
+          {
+            | TExpr.MethodRef(receiver,_,_,_) =>
+              def holder=facts(receiver);
+              if(holder!=null)
+              {
+                // a call on a borrowed value: its own code keeps it (a holder's), or it only reads (a borrowed object)
+                when(HolderType(receiver.Type)==null && (!holder.Labels.IsEmpty || !holder.Origins.IsEmpty) && Writes(callee))
+                  Message.Error(node.Location,name(receiver)+" "+describe(holder)+": what it borrows is read-only here (`"+callee.Name+"' can change it)");
+                match(Ownership.Strip(receiver))
+                {
+                  | TExpr.LocalRef | TExpr.This => ()
+                  | TExpr.FieldMember(inner,_) => unless(self(inner) || Ownership.Strip(inner) is TExpr.LocalRef) info.Walk(inner)
+                  | _ => when(!self(receiver)) info.Walk(receiver)
+                }
+              }
+              else
+              {
+                def local=root(receiver);
+                when(local!=null && holders.ContainsKey(canonical(local)) && HolderType(receiver.Type)==null && Writes(callee)) change(receiver,node);
+                info.Walk(receiver);
+              }
+            | TExpr.OpCode | TExpr.StaticRef | TExpr.LocalFunRef => ();
+            | other => info.Walk(other);
+          }
+          mutable at=0;
+          foreach(argument in arguments)
+          {
+            def labels=callSignature.Parameter(at);
+            def held=facts(argument.expr);
+            if(held!=null && (!held.Labels.IsEmpty || !held.Origins.IsEmpty))
+            {
+              when(labels.IsEmpty && !(callee!=null && callee.IsConstructor && HolderType(node.Type)!=null))
+                escape(argument.expr,"given to `"+(if(callee==null) "a function" else callee.Name)+"' (its parameter names no borrow)");
+              match(Ownership.Strip(argument.expr)) { | TExpr.LocalRef => () | other => info.Walk(other) }
+            }
+            else
+            {
+              def local=root(argument.expr);
+              when(local!=null && labels.IsEmpty && !Ownership.Scalar(argument.expr) && holders.ContainsKey(canonical(local)))
+              {
+                def mode=if(callee is MethodBuilder) Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).ParameterMode(callee,at) else ' ';
+                when(mode!='r' && !(callee!=null && Reader(callee)) && !(callee!=null && callee.IsConstructor && HolderType(node.Type)!=null))
+                  change(argument.expr,node);
+              }
+              info.Walk(argument.expr);
+            }
+            at++;
+          }
+        | TExpr.LocalRef(local) as node when borrowed.ContainsKey(local) =>
+          escape(node,"used here (only as a local, a receiver, or an argument for a parameter that names a borrow)");
+        | TExpr.This as node when !holderLabels.IsEmpty =>
+          escape(node,"used here (only as a receiver, or an argument for a parameter that names a borrow)");
+        | TExpr.FieldMember(receiver,field) as node when facts(node)!=null && !FieldLabels(field).IsEmpty =>
+          escape(node,"used here (only as a local, a receiver, or an argument for a parameter that names a borrow)");
+          _=receiver; info.Skip();
+        | TExpr.FieldMember(receiver,_) when facts(receiver)!=null || self(receiver) => info.Skip();
+        | _ => ();
+      }
+    }
+    ExprWalker().Walk(body,info=>
+      match(result(info.Node),info.Node)
+      {
+        | (_,_ is PExpr) => info.Skip();
+        | (1,value) => returned(value :> TExpr); info.Skip();
+        | (2,value) => returned(value :> TExpr); _=results.Remove(value :> TExpr); second(info);
+        | _ => second(info);
+      });
+  }
+
+  /// Marks the borrows of this compilation's holders and signatures, for the libraries that use them.
+  public static Emit(manager : ManagerClass) : void
+  {
+    mutable holders;
+    unless(instances.TryGetValue(manager,out holders)) return;
+    def lookup(name : string) : TypeInfo
+    {
+      match(manager.CoreEnv.LookupType(["Nemerle","Internal",name])) { | Some(marker) when !(marker is TypeBuilder) => marker | _ => null }
+    }
+    def signatureMarker=lookup("BorrowSignatureAttribute");
+    def parametersMarker=lookup("BorrowParametersAttribute");
+    when(signatureMarker==null || parametersMarker==null) return;
+    def members=lock(holders.Marked) SCG.List(holders.Marked);
+    foreach(member in members)
+      match(member)
+      {
+        | method is MethodBuilder =>
+          def signature=holders.Signature(method);
+          mutable text=signature.Format();
+          def owner=method.DeclaringType;
+          def holder=if(method.IsConstructor) BorrowTypes.BorrowParameters(owner) else [];
+          unless(holder.IsEmpty)
+          {
+            text+=";t="+BorrowSignature.Join(holder,",");
+            foreach(field is FieldBuilder in owner.GetFields())
+              unless(holders.FieldLabels(field).IsEmpty) text+=";f."+field.Name+"="+BorrowSignature.Join(holders.FieldLabels(field),",");
+          }
+          when(signature.Any || !holder.IsEmpty)
+            manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),manager.AttributeCompiler.MakeEmittedAttribute(signatureMarker.SystemType,text));
+        | _ => ();
+      }
+    _=parametersMarker;
+  }
+}

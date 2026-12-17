@@ -83,9 +83,11 @@ it violates the type system, the same way generic types were "not here yet" befo
 - **Rust-inspired borrow contracts.** Nemerle checks call-duration borrows and explicit result origins, and an owned
   value can be handed to an `async` function. Ownership is a policy on the variable, so generic types can be owned as
   they are. Function types lend their arguments by rule, `(x[Reader]:File) -> int`; handing ownership through one (`x[Owner]`) is
-  open. Also open: ownership-qualified results across suspension, and types that store
-  a borrow beyond the sealed classes accepted today. General lifetime relationships are not planned. Keep ownership
-  opt-in through policies and leave managed memory with the CLR.
+  open. Types store a borrow with `File[x]` fields
+  (`struct LineReader[x]`), checked in the function that has the holder and kept in libraries; a borrow reached
+  through another name the function cannot see (a field that also refers to the object) is not tracked. General
+  lifetime relationships are not planned. Keep ownership opt-in through policies and leave managed memory with the
+  CLR.
 - **Owned values and handlers.** A handler takes them with `resume[Owner]`, which is called at most once. Open: a
   function value or an interface method that holds one across an effect it leaves to its caller. An `async` function
   cannot leave an effect to its caller at all. A value held across an `await` whose task never ends is not disposed of.
