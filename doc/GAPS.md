@@ -82,7 +82,8 @@ it violates the type system, the same way generic types were "not here yet" befo
 
 - **Rust-inspired borrow contracts.** Nemerle checks call-duration borrows and explicit result origins, and an owned
   value can be handed to an `async` function. Ownership is a policy on the variable, so generic types can be owned as
-  they are. Open: borrow rules on function types, ownership-qualified results across suspension, and types that store
+  they are. Function types lend their arguments by rule, `(x[Reader]:File) -> int`; handing ownership through one (`x[Owner]`) is
+  open. Also open: ownership-qualified results across suspension, and types that store
   a borrow beyond the sealed classes accepted today. General lifetime relationships are not planned. Keep ownership
   opt-in through policies and leave managed memory with the CLR.
 - **Owned values and handlers.** A handler takes them with `resume[Owner]`, which is called at most once. Open: a

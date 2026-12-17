@@ -93,6 +93,45 @@ shared views and can be invoked while its origins are live. A shared tuple
 can mix checked borrowed references with immutable values. All three use
 ordinary CLR storage and calls.
 
+A function type can say how a call lends each argument, in the same form as a
+parameter: `(x[Reader] : File) -> int`. A call through such a value borrows the
+argument for the call, as a call of a named function does, and only a function
+that keeps to the rule goes there. A lambda takes the rule from where it goes;
+a local function or a lambda may also write it:
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+class File : System.IDisposable
+{
+  public N : int = 1;
+  public Dispose() : void { System.Console.WriteLine("closed"); }
+}
+
+Run(f : (x[Reader] : File) -> int) : int
+{
+  let file[Owner] : File = File();
+  f(file) + file.N
+}
+
+System.Console.WriteLine(Run(x => x.N + 1));
+System.Console.WriteLine(Run(fun (x[Reader] : File) { x.N }));
+```
+
+```text
+closed
+3
+closed
+2
+```
+
+A lambda that keeps its argument (`x => { saved = x; 0 }`) is an error there,
+and so is a plain `File -> int` value. A function that only reads may go where
+an exclusive borrow is lent, and a plain function type accepts a function that
+only reads. Interfaces, overrides and libraries keep the rules. A function type
+cannot take ownership of its argument (`x[Owner]`) yet.
+
 A checked library function can return a borrow of an owned field. The
 `BorrowedResult(0)` contract ties the result to the first parameter; the compiler
 checks the returned field's origin and keeps that storage borrowed at the caller.

@@ -248,6 +248,107 @@ internal module Ownership
       || type.GetSuperTypes().Exists(parent => parent.TypeInfo.FullName == "System.IDisposable")
   }
 
+  /// The mode of an ownership rule (`rule Reader { shared; }'), or null when the type is none.
+  public RuleMode(info : TypeInfo) : string
+  {
+    when(info==null) return null;
+    mutable mode : string=null;
+    match(info)
+    {
+      | builder is Nemerle.Compiler.type_builder.TypeBuilder =>
+        match(builder.Manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipRuleAttribute"]))
+        {
+          | Some(marker) =>
+            foreach((_,arguments) in builder.GetModifiers().FindAttributesWithArgs(marker,builder.GlobalEnv))
+              match(arguments) { | [PExpr.Literal(Literal.String(found))] => mode=found; | _ => (); }
+          | _ => ();
+        }
+      | _ =>
+        foreach(attribute in info.SystemType.GetCustomAttributesData())
+          when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipRuleAttribute"
+               && attribute.ConstructorArguments.Count==1)
+            match(attribute.ConstructorArguments[0].Value) { | found is string => mode=found; | _ => (); }
+    }
+    if(["owned","shared","exclusive","immutable"].Contains(mode)) mode else null
+  }
+
+  /// The rule in `x[Reader]', bound as a type.
+  public RulePolicy(rule : Nemerle.Compiler.type_var.TypeVar, location : Location) : OwnershipBinding
+  {
+    def info=match(rule.Hint) { | Some(FixedType.Class(info,[])) => info | _ => null };
+    def mode=RuleMode(info);
+    if(mode==null) { Message.Error(location,"expected an ownership rule, as `rule Reader { shared; }'"); null }
+    else OwnershipBinding(mode,info.FullName,true,location)
+  }
+
+  /// The rules written on a local function's or lambda's parameters.
+  public LocalPolicies(parameters : list[TParameter], bind : PExpr -> Nemerle.Compiler.type_var.TypeVar) : array[OwnershipBinding]
+  {
+    def policies=parameters.Map(parameter=>
+    {
+      mutable found : OwnershipBinding=null;
+      // (a lambda is typed again in each attempt: the attribute stays)
+      foreach(attribute in parameter.modifiers.custom_attrs)
+        match(attribute)
+        {
+          | PExpr.Call(name,[PExpr.Typeof(policy)]) when name.ToString().EndsWith("OwnershipParameterAttribute") =>
+            found=RulePolicy(bind(policy),policy.Location);
+            when(found!=null && found.Mode=="owned")
+              Message.Error(policy.Location,"a lambda or local function cannot take ownership of an argument yet: use a named function");
+          | _ => ();
+        }
+      found
+    });
+    if(policies.Exists(policy=>policy!=null)) policies.ToArray() else null
+  }
+
+  /// What a call lends its arguments as when it calls a function value or a local function (not a method).
+  public ValuePolicies(function : TExpr) : array[OwnershipBinding]
+  {
+    match(Strip(function))
+    {
+      | TExpr.LocalFunRef(LocalValue where (ValKind=LocalValue.Kind.Function(header,_)),_) => header.OwnershipPolicies
+      | TExpr.MethodRef(receiver,method,_,_) when ["apply","apply_void","Invoke"].Contains(method.Name) =>
+        Nemerle.Compiler.effect_types.EffectTypes.Policies(receiver.Type)
+      | TExpr.MethodRef | TExpr.StaticRef => null
+      | callee => Nemerle.Compiler.effect_types.EffectTypes.Policies(callee.Type)
+    }
+  }
+
+  /// The types of a callable's parameters.
+  public CallableParameters(type : Nemerle.Compiler.type_var.TypeVar) : list[Nemerle.Compiler.type_var.TypeVar]
+  {
+    match(if(type==null) None() else type.Hint)
+    {
+      | Some(FixedType.Fun as function) => function.Decompose[0]
+      | _ => null
+    }
+  }
+
+  /// A lambda that goes where its parameters' rules are said takes them, as it takes the types (`Run(x => x.Read(1))').
+  public TakePolicies(value : TExpr, type : Nemerle.Compiler.type_var.TypeVar) : void
+  {
+    // (through the branches of an `if' or a `match', the last of a block, and the items of an array)
+    match(Strip(value))
+    {
+      | TExpr.If(_,yes,no,_,_) => TakePolicies(yes,type); TakePolicies(no,type);
+      | TExpr.Match(_,cases) => foreach(branch in cases) TakePolicies(branch.body,type);
+      | TExpr.Sequence(_,last) => TakePolicies(last,type);
+      | TExpr.Array(items,_) =>
+        match(if(type==null) None() else type.Hint)
+        { | Some(FixedType.Array(element,_)) => foreach(item in items) TakePolicies(item,element); | _ => (); }
+      | _ => ();
+    }
+    def header=ClosureHeader(value);
+    def policies=Nemerle.Compiler.effect_types.EffectTypes.Policies(type);
+    when(header!=null && policies!=null && header.OwnershipPolicies==null && header.Parameters.Length==policies.Length
+         && !System.Array.Exists(policies,policy=>policy!=null && policy.Mode=="owned"))
+    {
+      header.OwnershipPolicies=policies;
+      header.cannot_inline=true;
+    }
+  }
+
   /// The mode and the name of the rule written in brackets after a name.
   public WrittenPolicy(ctx : Typer, policy : PExpr) : string * string
   {
@@ -330,7 +431,22 @@ internal module Ownership
         | TExpr.FieldMember(_,field) | TExpr.StaticRef(_,field is IField,_) =>
           when(Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(field)!=null)
             found=true;
-        | TExpr.DefFunctionsIn(functions,_) => contracts?.CheckLocalHeaders(functions);
+        | TExpr.DefFunctionsIn(functions,_) =>
+          contracts?.CheckLocalHeaders(functions);
+          when(functions.Exists(function=>function.OwnershipPolicies!=null)) found=true;
+        | TExpr.DefValIn(local,value,_) when value!=null =>
+          TakePolicies(value,Nemerle.Compiler.effect_types.EffectTypes.DeclaredType(value));
+          TakePolicies(value,local.Type);
+        | TExpr.Call(function,arguments,_) =>
+          when(ValuePolicies(function)!=null) found=true;
+          def formal=CallableParameters(function.Type);
+          mutable index=0;
+          foreach(argument in arguments)
+          {
+            def required=argument.required_type ?? (if(formal!=null && formal.Length==arguments.Length) formal.Nth(index) else null);
+            when(required!=null) TakePolicies(argument.expr,required);
+            index++;
+          }
         | _ => ();
       });
     found
@@ -1737,7 +1853,8 @@ internal sealed class OwnershipChecker
             when(!System.Object.ReferenceEquals(node,acceptedCall))
               Message.Error(node.Location,"a borrowed result must go directly into a borrowed binding or a checked return");
           }
-          def callPolicies=if(method==null) [] else contracts.CallPolicies(method);
+          def valuePolicies=if(method==null) Ownership.ValuePolicies(func) else null;
+          def callPolicies=if(method==null) (if(valuePolicies==null) [] else Nemerle.Collections.NList.FromArray(valuePolicies)) else contracts.CallPolicies(method);
           def getterSource=contracts.GetterSource(node);
           def loans : SCG.List[LocalValue]=SCG.List();
           match (Ownership.Strip(func))
@@ -1941,8 +2058,20 @@ internal sealed class OwnershipChecker
                 }
                 def nested=OwnershipChecker(contracts);
                 nested.typeChanges=typeChanges;nested.escapedChanges=escapedChanges;
+                mutable lent=[];
+                when(function.OwnershipPolicies!=null)
+                {
+                  when(function.yield_type!=null || function.Name.StartsWith("_N_async_local_"))
+                    Message.Error(function.Location,"an async lambda or iterator cannot keep a borrowed parameter: ownership is lent for the call only, and the body continues after it");
+                  Nemerle.Collections.NList.Iter2(function.Parameters,Nemerle.Collections.NList.FromArray(function.OwnershipPolicies),(parameter,policy)=>
+                    when(policy!=null && parameter.Declaration!=null)
+                    {
+                      parameter.Declaration.BindingOwnership=policy;
+                      lent ::= parameter.Declaration;
+                    });
+                }
                 function.body = FunBody.Typed(nested.Run(closureBody,
-                  captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures));
+                  captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures+lent.Rev()));
               | _ => ();
             }
           Visit(rest,acceptOwnedResult,ownAggregate); node
