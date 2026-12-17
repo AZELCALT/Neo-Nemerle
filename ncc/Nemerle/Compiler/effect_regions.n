@@ -182,6 +182,18 @@ internal module EffectRegions
     caches
   }
 
+  /// `Counter()': a fresh object of a class (any class: what its code may do counts as its effects).
+  public FreshObject(value : TExpr) : bool
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.Call(TExpr.StaticRef(_,method is IMethod,_),_,_) when method.IsConstructor =>
+        def owner=method.DeclaringType;
+        !owner.IsValueType && !owner.IsDelegate
+      | _ => false
+    }
+  }
+
   /// The call of a helper that allocates its result in the caller's region, or null.
   public HelperAllocation(value : TExpr) : TExpr
   {
@@ -331,7 +343,7 @@ internal module EffectRegions
           {
             def helper=HelperAllocation(value);
             when(helper!=null) _=made.Add(helper);
-            when(helper!=null || ScratchArray(value))
+            when(helper!=null || ScratchArray(value) || FreshObject(value))
             {
               _=allocations.Add(allocation);
               arrays[local]=value;
@@ -339,32 +351,128 @@ internal module EffectRegions
           }
         | TExpr.DebugInfo as node when identity!=null && !node.IsEffectRegion && node.RegionIdentity==identity =>
           unless(allocations.Contains(node))
-            Message.Error(node.Location,"region storage requires a fresh scalar array bound directly to a local");
+            Message.Error(node.Location,"region storage requires a fresh array or object bound directly to a local");
         | _ => ();
       });
     when(arrays.Count==0) return inherited;
 
-    def candidate(value : TExpr) : LocalValue
+    // Storage is tagged with its region: what is bound `@ region', a `def' or `mutable' of the region given tagged
+    // storage, and what is read from storage that tagged storage was put in. Tagged values go only to the region's
+    // places: element and field access, a method call on it, a helper's region parameter, the region's storage.
+    def roots : SCG.Dictionary[LocalValue,LocalValue]=SCG.Dictionary();
+    foreach(entry in arrays) roots[entry.Key]=entry.Key;
+    def holders : SCG.HashSet[LocalValue]=SCG.HashSet();
+    def defined : SCG.HashSet[LocalValue]=SCG.HashSet();
+    ExprWalker().Walk(body,info=>
+      match(info.Node) { | _ is PExpr => info.Skip(); | TExpr.DefValIn(local,_,_) => _=defined.Add(local); | _ => (); });
+    def mayHold(type : Nemerle.Compiler.type_var.TypeVar) : bool
     {
+      type!=null && match(type.Hint)
+      {
+        | Some(FixedType.Array) => true
+        | Some(FixedType.Class(info,_)) => !info.IsValueType && !Ownership.ScalarType(type)
+        | _ => false
+      }
+    }
+    // a read of `type' from tagged storage: tagged if that storage was given tagged storage and the read can be such
+    def held(container : TExpr, type : Nemerle.Compiler.type_var.TypeVar) : LocalValue
+    {
+      if(!mayHold(type)) null
+      else
+      {
+        def from=root(container);
+        if(from!=null && holders.Contains(from)) from else null
+      }
+    }
+    // the region's root of a tagged value, or null
+    and root(value : TExpr) : LocalValue
+    {
+      when(value==null) return null;
       match(Ownership.Strip(value))
       {
-        | TExpr.LocalRef(local) when arrays.ContainsKey(local) => local
+        | TExpr.LocalRef(local) => mutable found; if(roots.TryGetValue(local,out found)) found else null
+        | TExpr.ArrayIndexer(container,_) as read => held(container,read.Type)
+        | TExpr.FieldMember(container,_) as read => held(container,read.Type)
         | _ => null
       }
     }
+    // the root of the storage a place is in (`a[i]', `c.F' of tagged storage), or null
+    def placeRoot(place : TExpr) : LocalValue
+    {
+      match(Ownership.Strip(place))
+      {
+        | TExpr.ArrayIndexer(container,_) | TExpr.FieldMember(container,_) => root(container)
+        | _ => null
+      }
+    }
+    mutable changed=true;
+    while(changed)
+    {
+      changed=false;
+      ExprWalker().Walk(body,info=>
+        match(info.Node)
+        {
+          | _ is PExpr => info.Skip();
+          | TExpr.DefValIn(local,value,_) when !roots.ContainsKey(local) && root(value)!=null =>
+            roots[local]=root(value); arrays[local]=value; changed=true;
+          | TExpr.Assign(target,value) when root(value)!=null =>
+            match(Ownership.Strip(target))
+            {
+              | TExpr.LocalRef(local) when defined.Contains(local) && !roots.ContainsKey(local) =>
+                roots[local]=root(value); arrays[local]=value; changed=true;
+              | _ =>
+                def into=placeRoot(target);
+                when(into!=null && holders.Add(into)) changed=true;
+            }
+          | TExpr.DefValIn(local,value,_) when roots.ContainsKey(local) && !holders.Contains(roots[local]) =>
+            match(Ownership.Strip(Allocation(value) ?? value))
+            {
+              | TExpr.DebugInfo(TExpr.Array(values,_),_) | TExpr.Array(values,_) when values.Exists(item=>root(item)!=null) =>
+                _=holders.Add(roots[local]); changed=true;
+              | _ => ();
+            }
+          | _ => ();
+        });
+    }
+
+    def candidate(value : TExpr) : LocalValue { root(value) }
+    // the element lists of the region's fresh arrays: tagged storage may be put in them
+    def initializers : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    foreach(entry in arrays)
+      when(roots[entry.Key]==entry.Key)
+      {
+        def inner=match(Allocation(entry.Value)) { | TExpr.DebugInfo(made,_) => Ownership.Strip(made) | _ => Ownership.Strip(entry.Value) };
+        when(inner is TExpr.Array) _=initializers.Add(inner);
+      }
     def invalid : SCG.HashSet[LocalValue]=SCG.HashSet();
     def accesses : SCG.Dictionary[TExpr,LocalValue]=SCG.Dictionary.[TExpr,LocalValue](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     def calls : SCG.Dictionary[TExpr,list[LocalValue]]=SCG.Dictionary.[TExpr,list[LocalValue]](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     def escape(local : LocalValue, location : Location) : void
     {
-      when(invalid.Add(local))
-        Message.Error(location,"region array `"+local.Name+"' cannot escape its region");
+      def owner=if(roots.ContainsKey(local)) roots[local] else local;
+      when(invalid.Add(owner))
+        Message.Error(location,"region storage `"+local.Name+"' cannot escape its region");
     }
     foreach(entry in arrays)
       when(entry.Key.InClosure) escape(entry.Key,entry.Value.Location);
 
     mutable canSuspend=false;
     def caches=Caches(body);
+    // a `def' or `mutable' of the region that holds tagged storage
+    def regionLocal(target : TExpr) : bool
+    { match(Ownership.Strip(target)) { | TExpr.LocalRef(local) => defined.Contains(local) && roots.ContainsKey(local) | _ => false } }
+    // a tagged value where the region keeps it: its reads of storage are accesses, the rest is walked as it is
+    def kept(info : ExprWalkInfo, value : TExpr) : void
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.LocalRef(local) when roots.ContainsKey(local) => ();
+        | TExpr.ArrayIndexer(container,indices) as node when root(container)!=null =>
+          accesses[node]=root(container); kept(info,container); foreach(index in indices) info.Walk(index);
+        | TExpr.FieldMember(container,_) when root(container)!=null => kept(info,container);
+        | _ => info.Walk(value);
+      }
+    }
     ExprWalker().Walk(body,info=>
       match(info.Node)
       {
@@ -375,21 +483,36 @@ internal module EffectRegions
           foreach(item in indexer :: chain) accesses[item]=local;
           info.Skip();
           foreach(index in (indexer :> TExpr.ArrayIndexer).args) info.Walk(index);
+        | TExpr.DefValIn(local,value,rest) when roots.ContainsKey(local) && root(value)!=null =>
+          info.Skip(); kept(info,value); info.Walk(rest);
+        | TExpr.Assign(target,value) when root(value)!=null && (placeRoot(target)!=null || regionLocal(target)) =>
+          info.Skip(); kept(info,target); kept(info,value);
+        | TExpr.ArrayIndexer as node when root(node)!=null && !(Ownership.Strip(node) is TExpr.LocalRef) =>
+          escape(root(node),node.Location); info.Skip();
+        | TExpr.FieldMember as node when root(node)!=null =>
+          escape(root(node),node.Location); info.Skip();
         | TExpr.ArrayIndexer(storage,indices) as node =>
           def local=candidate(storage);
           when(local!=null)
           {
             if(node.NeedAddress) escape(local,node.Location);
-            else accesses[node]=local;
+            else { accesses[node]=local; kept(info,storage); }
             info.Skip();
             foreach(index in indices) info.Walk(index);
           }
+        // (a field of tagged storage, or a method called on it: its class's code counts as its effect)
+        | TExpr.FieldMember(container,_) when candidate(container)!=null => info.Skip(); kept(info,container);
+        | TExpr.MethodRef(receiver,_,_,_) when candidate(receiver)!=null && candidate(ArraySize(info.Node :> TExpr))==null =>
+          info.Skip(); kept(info,receiver);
+        | TExpr.Array(values,_) as node when initializers.Contains(node) =>
+          info.Skip(); foreach(item in values) kept(info,item);
         | TExpr.Call(function,arguments,_) as node =>
           def local=candidate(ArraySize(function));
           if(local!=null)
           {
             accesses[node]=local;
             info.Skip();
+            kept(info,ArraySize(function));
             foreach(argument in arguments) info.Walk(argument.expr);
           }
           else
@@ -411,7 +534,7 @@ internal module EffectRegions
                 info.Skip();
                 match(Ownership.Strip(function))
                 { | TExpr.MethodRef(receiver,_,_,_) => info.Walk(receiver); | _ => (); }
-                foreach((slot,argument) in pairs) when(slot==null) info.Walk(argument);
+                foreach((slot,argument) in pairs) if(slot==null) info.Walk(argument) else kept(info,argument);
               }
             }
             else if(inherited!=null && inherited.SignatureCalls.Contains(node))
@@ -429,7 +552,7 @@ internal module EffectRegions
             | _ => ();
           }
         | TExpr.HandleEffect | TExpr.CoroutineSuspend => canSuspend=true;
-        | TExpr.LocalRef(local) as node when arrays.ContainsKey(local) => escape(local,node.Location);
+        | TExpr.LocalRef(local) as node when roots.ContainsKey(local) => escape(local,node.Location);
         | _ => ();
       });
     // Unknown calls and handlers can retain and replay the current frame.

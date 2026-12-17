@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Regions: `State(r)' is an effect of its own, so a helper may do other work and its caller's region ends only that;
-region storage is an array of any element, also allocated in loops and local functions that are only called."""
+"""Regions: `State(r)' is an effect of its own, so a helper may do other work and its caller's region ends only that.
+Region storage is anything bound `@ region' (arrays of any element, objects of any class), tagged with its region: it
+goes only to the region's places, and its class's code counts as its effects."""
 import argparse
 import pathlib
 import shutil
@@ -54,13 +55,14 @@ CASES = [
     ('anonymous-structs','[Record] struct Pt { public mutable X:int; } Answer():int \\ {} { region { def a=array(1) : array[Pt]; a[0].X=42; a[0].X } } W(Answer());','42'),
     ('struct-method-escapes','struct Pt { public mutable X:int; public Bump():void { X++ } } Answer():int \\ {} { region s { def a : array[Pt]=array(1) @ s; a[0].Bump(); a[0].X } } W(1);','!'),
     ('two-dimensional','Answer():int \\ {} { region s { def a : array.[2][int]=array(2,2) @ s; a[1,1]=42; a[1,1] } } W(Answer());','42'),
-    ('jagged-escape','Answer():int \\ {} { region s { def b=array[1] @ s; def a=array[b] @ s; a[0][0] } } W(1);','!cannot escape its region'),
+    ('jagged','Answer():int \\ {} { region s { def b=array[1] @ s; def a=array[b] @ s; a[0][0] } } W(Answer());','1'),
     ('alloc-in-while','Answer():int \\ {} { region s { mutable t=0; mutable i=0; while(i<3) { def b=array[i] @ s; b[0]+=1; t+=b[0]; i++ } t } } W(Answer());','6'),
     ('alloc-in-for','Answer():int \\ {} { region s { mutable t=0; for(mutable i=0;i<4;i++) { def b=array(i+1) @ s; b[i]=i; t+=b[i]; } t } } W(Answer());','6'),
     ('alloc-in-local-function','Answer():int \\ {} { region s { def make(n) { def b=array[n] @ s; b[0]+1 } make(20)+make(20) } } W(Answer());','42'),
     ('alloc-in-recursion','Answer():int \\ {} { region s { def go(n:int):int { if(n==0) 0 else { def b=array[n] @ s; b[0]+go(n-1) } } go(8)+6 } } W(Answer());','42'),
     ('alloc-in-lambda','Answer():int { region s { def f=fun(n:int) { def b=array[n] @ s; b[0] }; f(42) } } W(1);','!closure cannot allocate'),
-    ('loop-array-escapes','Answer():int { region s { mutable keep:array[int]=null; for(mutable i=0;i<2;i++) { def b=array[i] @ s; keep=b; } 0 } } W(1);','!cannot escape its region'),
+    ('loop-array-kept','Answer():int \\ {} { region s { mutable keep:array[int]=null; for(mutable i=0;i<2;i++) { def b=array[i+41] @ s; keep=b; } keep[0] } } W(Answer());','42'),
+('loop-array-escapes','Answer():int { mutable keep:array[int]=null; region s { for(mutable i=0;i<2;i++) { def b=array[i] @ s; keep=b; } } keep[0] } W(1);','!cannot escape its region'),
     ('loop-helper','Make(n:int):RegionArray[int,r] { def a=array(n) @ r; a } Answer():int \\ {} { region s { mutable t=0; for(mutable i=1;i<=3;i++) { def b=Make(i) @ s; b[0]=i; t+=b[0]; } t } } W(Answer());','6'),
     ('helper-strings','Join(a:RegionArray[string,r]):string \\ State(r) { a[1] } Answer():string \\ {} { region s { def a=array["4","2"] @ s; Join(a) } } W(Answer());','2'),
     ('helper-structs','[Record] struct Pt { public mutable X:int; } Bump(a:RegionArray[Pt,r]):void \\ State(r) { a[0].X+=1; } Answer():int \\ {} { region s { def a : array[Pt]=array(1) @ s; a[0].X=41; Bump(a); a[0].X } } W(Answer());','42'),
@@ -69,6 +71,28 @@ CASES = [
     ('helper-alloc-in-loop','Fill(a:RegionArray[int,r]):void { for(mutable i=0;i<2;i++) { def b=array[i] @ r; a[i]=b[0]+20+i; } } Answer():int \\ {} { region s { def a=array(2) @ s; Fill(a); a[0]+a[1] } } W(Answer());','42'),
     ('generic-element','Count[T](a:RegionArray[T,r]):int \\ {} { a.Length } Answer():int \\ {} { region s { def a=array["x"] @ s; Count(a)+41 } } W(Answer());','42'),
     ('scalar-unchanged','Answer():int \\ {} { region s { def a=array[41] @ s; a[0]+=1; a[0] } } W(Answer());','42'),
+    ('object','class Counter { public mutable N:int; public Bump():void { N++ } } Answer():int \\ State { region s { def c=Counter() @ s; c.N=41; c.Bump(); c.N } } W(Answer());','42'),
+    ('object-escape-return','class Counter { public mutable N:int; public Bump():void { N++ } } Make():Counter { region s { def c=Counter() @ s; c } } W(1);','!cannot escape its region'),
+    ('object-escape-field','class Counter { public mutable N:int; public Bump():void { N++ } } mutable keep:Counter=null; Run():void { region s { def c=Counter() @ s; keep=c; } } W(1);','!cannot escape its region'),
+    ('object-escape-call','class Counter { public mutable N:int; public Bump():void { N++ } } Use(c:Counter):void { _=c } Run():void { region s { def c=Counter() @ s; Use(c); } } W(1);','!cannot escape its region'),
+    ('object-escape-closure','class Counter { public mutable N:int; public Bump():void { N++ } } Run():void->int { region s { def c=Counter() @ s; fun() { c.N } } } W(1);','!cannot escape its region'),
+    ('object-outer-mutable','class Counter { public mutable N:int; public Bump():void { N++ } } Run():void { mutable keep:Counter=null; region s { def c=Counter() @ s; keep=c; } _=keep; } W(1);','!cannot escape its region'),
+    ('clr-list','Answer():int \\ IO { region s { def xs=System.Collections.Generic.List.[int]() @ s; xs.Add(40); xs.Add(2); xs[0]+xs[1] } } W(Answer());','42'),
+    ('clr-list-escape','Make():System.Collections.Generic.List[int] { region s { def xs=System.Collections.Generic.List.[int]() @ s; xs } } W(1);','!cannot escape its region'),
+    ('clr-stays-io','Answer():int \\ {} { region s { def xs=System.Collections.Generic.List.[int]() @ s; xs.Add(42); xs.Count } } W(1);','!inferred {IO}'),
+    ('alias-def','class Counter { public mutable N:int; public Bump():void { N++ } } Answer():int \\ State { region s { def c=Counter() @ s; def d=c; d.N=42; c.N } } W(Answer());','42'),
+    ('alias-escape','class Counter { public mutable N:int; public Bump():void { N++ } } Make():Counter { region s { def c=Counter() @ s; def d=c; d } } W(1);','!cannot escape its region'),
+    ('alias-mutable','Answer():int \\ {} { region s { def a=array[1] @ s; def b=array[41] @ s; mutable cur=a; cur=b; cur[0]+=1; b[0] } } W(Answer());','42'),
+    ('nested-arrays','Answer():int \\ {} { region s { def b=array[41] @ s; def a=array[b] @ s; a[0][0]+=1; b[0] } } W(Answer());','42'),
+    ('nested-read-escape','Make():array[int] { region s { def b=array[1] @ s; def a=array[b] @ s; a[0] } } W(1);','!cannot escape its region'),
+    ('nested-store','Answer():int \\ {} { region s { def b=array[42] @ s; def a : array[array[int]]=array(1) @ s; a[0]=b; def c=a[0]; c[0] } } W(Answer());','42'),
+    ('nested-scalar-read-ok','Answer():int \\ {} { region s { def b=array[42] @ s; def a=array[b] @ s; def x=a[0][0]; x } } W(Answer());','42'),
+    ('outside-object-in-array','class Counter { public mutable N:int; public Bump():void { N++ } } Answer(p:Counter):Counter { region s { def a=array[p] @ s; a[0] } } W(Answer(Counter()).N);','0'),
+    ('object-in-object','class Box { public mutable Item:array[int]; } Answer():int \\ State { region s { def b=Box() @ s; def a=array[42] @ s; b.Item=a; b.Item[0] } } W(Answer());','42'),
+    ('object-in-object-escape','class Box { public mutable Item:array[int]; } Make():array[int] { region s { def b=Box() @ s; def a=array[42] @ s; b.Item=a; b.Item } } W(1);','!cannot escape its region'),
+    ('helper-gets-nested','Bump(a:RegionArray[int,r]):void { a[0]+=1; } Answer():int \\ {} { region s { def b=array[41] @ s; def a=array[b] @ s; Bump(a[0]); b[0] } } W(Answer());','42'),
+    ('ctor-arg-escape','class Holder { public X:array[int]; public this(x:array[int]) { X=x } } Run():void { region s { def a=array[1] @ s; def h=Holder(a) @ s; _=h; } } W(1);','!cannot escape its region'),
+    ('struct-not-object','[Record] struct Pt { public mutable X:int; } Answer():int { region s { def p=Pt(1) @ s; p.X } } W(1);','!fresh array or object'),
 ]
 
 def ncc(path, out, *extra):

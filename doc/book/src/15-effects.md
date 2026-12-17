@@ -266,6 +266,33 @@ A lambda, or a local function used as a value, cannot allocate in a region
 outside its own body. A method call on a struct element (`a[i].Bump()`) gives the
 element's storage away and is an error.
 
+An object of any class can be region storage too. Storage is tagged with its
+region: a `def` or `mutable` of the region that is given it, and what is read out
+of region storage that region storage was put in, are the region's as well. They go
+only to the region's places: element and field access, a method call on them, a
+helper's region parameter, and the region's other storage. Returning them, storing
+them outside, giving them to another call or capturing them is an error. The
+object's class runs its own code, so its fields and methods count as their effects:
+
+```nemerle
+class Counter { public mutable N:int; public Bump():void { N++ } }
+
+Answer():int \ State
+{
+  region scratch {
+    def counter = Counter() @ scratch;
+    def all = array[counter] @ scratch;
+    all[0].Bump();
+    counter.N
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+1
+```
+
 ## Effects belong to callable types too
 
 `int -> int` describes arguments and results. Add a qualification to constrain
