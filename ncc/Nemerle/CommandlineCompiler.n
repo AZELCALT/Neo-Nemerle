@@ -62,6 +62,59 @@ using Nemerle.ProjectCommands;
 
     public Main() : void
     {
+      match (Environment.GetCommandLineArgs().:NToList().Tail)
+      {
+        | ["--worker"] => Serve()
+        | arguments => Compile(arguments)
+      }
+    }
+
+    /// Compiles one program after another, for the test suites (tests/warm_compiler.py), which would otherwise spend
+    /// most of their time starting compilers. A request is a line of base64 fields: the folder, then the arguments.
+    /// The answer is a line with the exit code and what was written to the output and the error stream. A compilation
+    /// that ends the process leaves no answer, and the caller starts a compiler of its own for it.
+    Serve() : void
+    {
+      def input = Console.In;
+      def answers = Console.Out;
+      def decode(field) { Text.Encoding.UTF8.GetString(Convert.FromBase64String(field)) }
+      def encode(text) { "." + Convert.ToBase64String(Text.Encoding.UTF8.GetBytes(text)) }
+      def errors = Console.Error;
+      CompilerProcess.IsWorker = true;
+      def serve()
+      {
+        def request = input.ReadLine();
+        when (request != null)
+        {
+          def fields = request.Split(' ').:NToList().Map(field => decode(field.Substring(1)));
+          def written = IO.StringWriter();
+          def reported = IO.StringWriter();
+          Console.SetOut(written);
+          Console.SetError(reported);
+          IO.Directory.SetCurrentDirectory(fields.Head);
+          CompilerProcess.Reset();
+          stack_kilos = 0;
+          makeLauncher = true;
+          launcherPath = null;
+          ended = 0;
+          Compile(fields.Tail);
+          remove_failed_output();
+          Console.SetOut(answers);
+          Console.SetError(errors);
+          answers.WriteLine(ended.ToString() + " " + encode(written.ToString()) + " " + encode(reported.ToString()));
+          answers.Flush();
+          serve()
+        }
+      }
+      serve()
+    }
+
+    // how the compilation of a worker ended
+    mutable ended : int;
+    mutable started : DateTime;
+
+    Compile(arguments : list[string]) : void
+    {
       def is64bitProcess = IntPtr.Size == 8;
       def is64BitOperatingSystem()
       {
@@ -95,7 +148,6 @@ using Nemerle.ProjectCommands;
       #endif
       }
       // `ncc init|build|run|clean`: a project command, not a compilation
-      def arguments = Environment.GetCommandLineArgs().:NToList().Tail;
       when (Projects.IsCommand(arguments)) Environment.Exit(Projects.Run(arguments));
       Options = CompilationOptions();
       // (ncc types method bodies in parallel unless told otherwise, -parallel-: the same output, sooner; a program that
@@ -103,7 +155,7 @@ using Nemerle.ProjectCommands;
       Options.ParallelTyping = true;
       Manager = ManagerClass(Options);
       Manager.InitOutput(Console.Out);
-      parse_command_line();
+      parse_command_line(arguments);
       unless (Options.Sources.IsEmpty)
       {
         def directory = IO.Path.GetDirectoryName(IO.Path.GetFullPath(Nemerle.Compiler.AST.Location.GetFileName(Options.Sources.Head.FileIndex)));
@@ -181,19 +233,27 @@ using Nemerle.ProjectCommands;
       // a compilation with errors leaves no output behind (a program without an entry point is written before that
       // error is known, and would not run): only what this run wrote is removed, never an earlier good build. At the
       // process's exit, as the compiler ends the process itself when it has reported errors.
-      def started = DateTime.UtcNow;
-      AppDomain.CurrentDomain.ProcessExit += fun (_, _)
+      started = DateTime.UtcNow;
+      unless (CompilerProcess.IsWorker) AppDomain.CurrentDomain.ProcessExit += fun (_, _) { remove_failed_output() };
+      try { compile_and_write() }
+      catch { | e is CompilationEnd => ended = e.Code }
+    }
+
+    remove_failed_output() : void
+    {
+      try
       {
-        try
-        {
-          // (the messages of this compilation's manager, which may no longer be the current one)
-          ManagerClass.Instance = Manager;
-          when (Message.ErrorCount > 0 && Options.OutputFileName != null)
-            foreach (path in [Options.OutputFileName, IO.Path.ChangeExtension(Options.OutputFileName, ".pdb")])
-              when (IO.File.Exists(path) && IO.File.GetLastWriteTimeUtc(path) >= started) IO.File.Delete(path)
-        }
-        catch { | _ => () }
-      };
+        // (the messages of this compilation's manager, which may no longer be the current one)
+        ManagerClass.Instance = Manager;
+        when (Message.ErrorCount > 0 && Options.OutputFileName != null)
+          foreach (path in [Options.OutputFileName, IO.Path.ChangeExtension(Options.OutputFileName, ".pdb")])
+            when (IO.File.Exists(path) && IO.File.GetLastWriteTimeUtc(path) >= started) IO.File.Delete(path)
+      }
+      catch { | _ => () }
+    }
+
+    compile_and_write() : void
+    {
       try
       {
         Options.LibraryPaths ::= IO.Path.GetDirectoryName
@@ -204,6 +264,7 @@ using Nemerle.ProjectCommands;
       }
       catch
       {
+        | e is CompilationEnd           => throw e
         | e is IO.FileNotFoundException => bomb(e, e.Message)
         | e is Recovery                 => bomb(e, "got Recovery exception")
         | e is BailOutException         => bomb(e, "got bail out exception")
@@ -249,7 +310,7 @@ using Nemerle.ProjectCommands;
       Environment.Exit(exitValue);
     }
 
-    parse_command_line() : void
+    parse_command_line(arguments : list[string]) : void
     {
       mutable cOptions = Options;
 
@@ -304,7 +365,7 @@ using Nemerle.ProjectCommands;
       ];
       help_opts = opts;
 
-      Getopt.Parse(opts);
+      Getopt.Parse(Getopt.Error, opts, arguments);
 
       if (sources.Count > 0)
         cOptions.Sources = sources.:ToNList();
