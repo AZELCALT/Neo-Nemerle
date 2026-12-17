@@ -17,19 +17,46 @@ using SCG = System.Collections.Generic;
 
 internal sealed class RegionUses
 {
+  // reads and writes of a region's storage, which end with the region
   public Accesses : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-  public Calls : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-  public Discharged : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-  // a helper's own region `r' (its parameters and what it allocates with `@ r'): their use is the effect `State(r)'
-  public SignatureAccesses : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-  public SignatureCalls : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  // a helper's use of its own regions' storage: the effect of that region, `State(r)'
+  public SignatureAccesses : SCG.Dictionary[TExpr,string]=SCG.Dictionary.[TExpr,string](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  // helper calls given storage of regions here: what each of the helper's region effects becomes (`' when it ends
+  // with its region, `State' when that region can be left and resumed, or the caller's own region effect)
+  public Plans : SCG.Dictionary[TExpr,list[string*string]]=SCG.Dictionary.[TExpr,list[string*string]](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+  // storage seen here, by its region's key (a region's identity, or `name#signature' for a helper's own region)
+  public Storage : SCG.Dictionary[LocalValue,string]=SCG.Dictionary();
+  // whether a region's state ends with it, by key
+  public Ends : SCG.Dictionary[string,bool]=SCG.Dictionary();
+  // a helper's own regions' effects, by key
+  public Atoms : SCG.Dictionary[string,string]=SCG.Dictionary();
   public Include(other : RegionUses) : void
   {
     when(other!=null)
     {
-      Accesses.UnionWith(other.Accesses); Calls.UnionWith(other.Calls); Discharged.UnionWith(other.Discharged);
-      SignatureAccesses.UnionWith(other.SignatureAccesses); SignatureCalls.UnionWith(other.SignatureCalls);
+      Accesses.UnionWith(other.Accesses);
+      foreach(entry in other.SignatureAccesses) SignatureAccesses[entry.Key]=entry.Value;
+      foreach(entry in other.Plans) Plans[entry.Key]=entry.Value;
+      foreach(entry in other.Storage) Storage[entry.Key]=entry.Value;
+      foreach(entry in other.Ends) Ends[entry.Key]=entry.Value;
+      foreach(entry in other.Atoms) Atoms[entry.Key]=entry.Value;
     }
+  }
+  /// What the region effects of a helper given storage by these keys become.
+  public Finish(callee : IMethod, keys : SCG.Dictionary[string,string]) : list[string*string]
+  {
+    mutable plan=[];
+    mutable index=0;
+    foreach(name in EffectRegions.RegionOrder(callee))
+    {
+      def key=keys[name];
+      mutable atom;
+      mutable ends;
+      def target=if(Atoms.TryGetValue(key,out atom)) atom else if(Ends.TryGetValue(key,out ends) && ends) "" else "State";
+      plan ::= (EffectRegions.RegionAtom(index),target);
+      index++;
+    }
+    plan.Rev()
   }
 }
 
@@ -182,6 +209,55 @@ internal module EffectRegions
     caches
   }
 
+  /// The effect of a helper's region at `index' in its signature: `State(r)', `State(r2)', ...
+  public RegionAtom(index : int) : string { if(index==0) "State(r)" else "State(r"+(index+1).ToString()+")" }
+  public RegionAtoms : list[string] = ["State(r)","State(r2)","State(r3)","State(r4)"];
+
+  /// A formula as its helper writes it: `State(q)' for the effect of its region `q'.
+  public RegionText(method : IMethod, text : string) : string
+  {
+    when(text==null || !text.Contains("State(r")) return text;
+    mutable result=text;
+    mutable index=0;
+    def order=RegionOrder(method);
+    foreach(_ in order) { result=result.Replace(RegionAtom(index),"\u0001"+index.ToString()+"\u0002"); index++; }
+    index=0;
+    foreach(name in order) { result=result.Replace("\u0001"+index.ToString()+"\u0002","State("+name+")"); index++; }
+    result
+  }
+
+  /// A helper's regions in the order its signature names them, its parameters first.
+  public RegionOrder(method : IMethod) : list[string]
+  {
+    def names=SCG.List.[string]();
+    foreach(slot in RegionParameters(method)) when(slot!=null && !names.Contains(slot)) names.Add(slot);
+    def result=RegionResult(method);
+    when(result!=null && !names.Contains(result)) names.Add(result);
+    Nemerle.Collections.NList.FromArray(names.ToArray())
+  }
+
+  /// The keys of the regions a helper call gives storage of, by the helper's region names, or null if one is unknown or
+  /// a region of the helper is given storage of two.
+  public CallKeys(callee : IMethod, arguments : list[Parm], resultKey : string, keyOf : TExpr -> string) : SCG.Dictionary[string,string]
+  {
+    def keys=SCG.Dictionary.[string,string]();
+    def put(name : string, key : string) : bool
+    {
+      mutable found;
+      if(key==null) false
+      else if(keys.TryGetValue(name,out found)) found==key
+      else { keys[name]=key; true }
+    }
+    def slots=RegionParameters(callee);
+    mutable valid=slots.IsEmpty || slots.Length==arguments.Length;
+    when(valid && !slots.IsEmpty)
+      foreach((slot,argument) in Nemerle.Collections.NList.Combine(slots,arguments))
+        when(slot!=null && !put(slot,keyOf(argument.expr))) valid=false;
+    def result=RegionResult(callee);
+    when(valid && result!=null && !put(result,resultKey)) valid=false;
+    if(valid) keys else null
+  }
+
   /// `Counter()': a fresh object of a class (any class: what its code may do counts as its effects).
   public FreshObject(value : TExpr) : bool
   {
@@ -247,36 +323,42 @@ internal module EffectRegions
     def resultRegion=RegionResult(method);
     def slots=RegionParameters(method);
     when(resultRegion==null && slots.IsEmpty) return null;
-    def storage : SCG.HashSet[LocalValue]=SCG.HashSet();
+    def uses=RegionUses();
+    mutable index=0;
+    foreach(name in RegionOrder(method)) { uses.Atoms[name+"#signature"]=RegionAtom(index); index++; }
+    def storage=uses.Storage;
     match(method)
     {
       | source is MethodBuilder =>
         mutable at=0;
         foreach(parameter in source.Header.Parameters)
         {
-          when(at<slots.Length && slots.Nth(at)!=null) _=storage.Add(parameter.Declaration);
+          when(at<slots.Length && slots.Nth(at)!=null) storage[parameter.Declaration]=slots.Nth(at)+"#signature";
           at++;
         }
       | _ => ();
     }
-    def candidate(value : TExpr) : bool
+    def keyOf(value : TExpr) : string
     {
-      match(Ownership.Strip(value)) { | TExpr.LocalRef(local) => storage.Contains(local) | _ => false }
+      mutable key;
+      match(Ownership.Strip(value)) { | TExpr.LocalRef(local) when storage.TryGetValue(local,out key) => key | _ => null }
     }
-    def uses=RegionUses();
+    def atomOf(value : TExpr) : string { def key=keyOf(value); if(key==null) null else uses.Atoms[key] }
     def caches=Caches(body);
+    // (calls of helpers that allocate in one of these regions, by the region's key)
+    def placed=SCG.Dictionary.[TExpr,string](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     ExprWalker().Walk(body,info=>
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
         | TExpr.DefValIn(local,value,_) =>
           def allocation=Allocation(value);
-          when(allocation!=null && allocation.RegionIdentity!=null && allocation.RegionIdentity.EndsWith("#signature")
+          when(allocation!=null && allocation.RegionIdentity!=null && uses.Atoms.ContainsKey(allocation.RegionIdentity)
                && (ScratchArray(value) || HelperAllocation(value)!=null))
           {
-            _=storage.Add(local);
+            storage[local]=allocation.RegionIdentity;
             def helper=HelperAllocation(value);
-            when(helper!=null) _=uses.SignatureCalls.Add(helper);
+            when(helper!=null) placed[helper]=allocation.RegionIdentity;
           }
         | _ => ();
       });
@@ -284,21 +366,25 @@ internal module EffectRegions
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
-        | TExpr.FieldMember as node when ElementObject(node,caches)!=null && candidate(ElementObject(node,caches)) =>
+        | TExpr.FieldMember as node when ElementObject(node,caches)!=null && atomOf(ElementObject(node,caches))!=null =>
           def (indexer,chain)=ElementField(node,caches);
-          foreach(item in indexer :: chain) _=uses.SignatureAccesses.Add(item);
+          def atom=atomOf(ElementObject(node,caches));
+          foreach(item in indexer :: chain) uses.SignatureAccesses[item]=atom;
           info.Skip();
           foreach(index in (indexer :> TExpr.ArrayIndexer).args) info.Walk(index);
-        | TExpr.ArrayIndexer(place,_) as node when candidate(place) && !node.NeedAddress => _=uses.SignatureAccesses.Add(node);
+        | TExpr.ArrayIndexer(place,_) as node when atomOf(place)!=null && !node.NeedAddress => uses.SignatureAccesses[node]=atomOf(place);
         | TExpr.Call(function,arguments,_) as node =>
-          if(candidate(ArraySize(function))) _=uses.SignatureAccesses.Add(node);
+          if(atomOf(ArraySize(function))!=null) uses.SignatureAccesses[node]=atomOf(ArraySize(function));
           else
           {
             def callee=OwnershipContracts.For(ManagerClass.Instance).CalledMethod(function);
-            def calleeSlots=RegionParameters(callee);
-            when(!calleeSlots.IsEmpty && calleeSlots.Length==arguments.Length
-                 && Nemerle.Collections.NList.ForAll2(calleeSlots,arguments,(slot,argument)=>slot==null || candidate(argument.expr)))
-              _=uses.SignatureCalls.Add(node);
+            when(callee!=null && !RegionOrder(callee).IsEmpty)
+            {
+              mutable resultKey;
+              _=placed.TryGetValue(node,out resultKey);
+              def keys=CallKeys(callee,arguments,resultKey,keyOf);
+              when(keys!=null) uses.Plans[node]=uses.Finish(callee,keys);
+            }
           }
         | _ => ();
       });
@@ -441,12 +527,13 @@ internal module EffectRegions
     foreach(entry in arrays)
       when(roots[entry.Key]==entry.Key)
       {
-        def inner=match(Allocation(entry.Value)) { | TExpr.DebugInfo(made,_) => Ownership.Strip(made) | _ => Ownership.Strip(entry.Value) };
+        def inner=match(Allocation(entry.Value)) { | TExpr.DebugInfo(fresh,_) => Ownership.Strip(fresh) | _ => Ownership.Strip(entry.Value) };
         when(inner is TExpr.Array) _=initializers.Add(inner);
       }
     def invalid : SCG.HashSet[LocalValue]=SCG.HashSet();
     def accesses : SCG.Dictionary[TExpr,LocalValue]=SCG.Dictionary.[TExpr,LocalValue](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-    def calls : SCG.Dictionary[TExpr,list[LocalValue]]=SCG.Dictionary.[TExpr,list[LocalValue]](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+    // helper calls given storage of known regions: the helper, the regions' keys by its names, this region's storage given
+    def pending=SCG.Dictionary.[TExpr,IMethod*SCG.Dictionary[string,string]*list[LocalValue]](System.Collections.Generic.ReferenceEqualityComparer.Instance);
     def escape(local : LocalValue, location : Location) : void
     {
       def owner=if(roots.ContainsKey(local)) roots[local] else local;
@@ -519,28 +606,39 @@ internal module EffectRegions
           {
             mutable manager=ManagerClass.Instance;
             def method=OwnershipContracts.For(manager).CalledMethod(function);
-            def resultRegion=if(identity==null) null else RegionResult(method);
-            def parameterSlots=if(identity==null) [] else RegionParameters(method);
-            def slots=if(parameterSlots.IsEmpty && resultRegion!=null) arguments.Map(_=>null) else parameterSlots;
-            if((resultRegion!=null || !slots.IsEmpty) && arguments.Length==slots.Length &&
-               Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).HasRegionProof(method))
+            def slots=RegionParameters(method);
+            if(identity!=null && !RegionOrder(method).IsEmpty && (slots.IsEmpty || slots.Length==arguments.Length)
+               && Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).HasRegionProof(method))
             {
-              def pairs=Nemerle.Collections.NList.Map2(slots,arguments,(slot,argument)=>(slot,argument.expr));
-              def sources=pairs.Filter(pair=>pair[0]!=null).Map(pair=>candidate(pair[1]));
-              when((resultRegion==null || made.Contains(node)) && sources.ForAll(source=>source!=null))
+              // (storage of this region, or of one around it, or of the helper this is in)
+              def keyOf(value : TExpr) : string
               {
-                calls[node]=sources;
-                when(Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).MaySuspend(method)) canSuspend=true;
-                info.Skip();
-                match(Ownership.Strip(function))
-                { | TExpr.MethodRef(receiver,_,_,_) => info.Walk(receiver); | _ => (); }
-                foreach((slot,argument) in pairs) if(slot==null) info.Walk(argument) else kept(info,argument);
+                mutable key;
+                if(root(value)!=null) identity
+                else match(Ownership.Strip(value))
+                {
+                  | TExpr.LocalRef(local) when inherited!=null && inherited.Storage.TryGetValue(local,out key) => key
+                  | _ => null
+                }
               }
+              def keys=CallKeys(method,arguments,if(made.Contains(node)) identity else null,keyOf);
+              when(keys!=null)
+                pending[node]=(method,keys,arguments.Map(argument=>root(argument.expr)).Filter(source=>source!=null));
+              when(Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).MaySuspend(method)) canSuspend=true;
+              info.Skip();
+              match(Ownership.Strip(function))
+              { | TExpr.MethodRef(receiver,_,_,_) => info.Walk(receiver); | _ => (); }
+              def pairs=if(slots.IsEmpty) arguments.Map(argument=>(null,argument.expr))
+                else Nemerle.Collections.NList.Map2(slots,arguments,(slot,argument)=>(slot,argument.expr));
+              foreach((slot,argument) in pairs)
+                if(slot==null) info.Walk(argument)
+                else if(root(argument)!=null) kept(info,argument)
+                else when(keyOf(argument)==null) info.Walk(argument);
             }
-            else if(inherited!=null && inherited.SignatureCalls.Contains(node))
+            else if(inherited!=null && inherited.Plans.ContainsKey(node))
             { when(Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).MaySuspend(method)) canSuspend=true; }
             else unless(Ownership.Strip(function) is TExpr.OpCode || CallsLocal(function,functions) ||
-                        inherited!=null && inherited.Calls.Contains(node) || !MaySuspend(function))
+                        inherited!=null && inherited.Plans.ContainsKey(node) || !MaySuspend(function))
               canSuspend=true;
           }
         | argument is Parm when argument.kind!=ParmKind.Normal =>
@@ -558,12 +656,16 @@ internal module EffectRegions
     // Unknown calls and handlers can retain and replay the current frame.
     def allowed=RegionUses();
     allowed.Include(inherited);
-    foreach(entry in calls)
-      when(entry.Value.ForAll(source => !invalid.Contains(source)))
-      {
-        _=allowed.Calls.Add(entry.Key);
-        unless(canSuspend) _=allowed.Discharged.Add(entry.Key);
-      }
+    when(identity!=null)
+    {
+      allowed.Ends[identity] = !canSuspend;
+      foreach(entry in roots) unless(invalid.Contains(entry.Value)) allowed.Storage[entry.Key]=identity;
+    }
+    foreach(entry in pending)
+    {
+      def (method,keys,sources)=entry.Value;
+      when(sources.ForAll(source => !invalid.Contains(source))) allowed.Plans[entry.Key]=allowed.Finish(method,keys);
+    }
     unless(canSuspend)
       foreach(entry in accesses) unless(invalid.Contains(entry.Value)) _=allowed.Accesses.Add(entry.Key);
     allowed

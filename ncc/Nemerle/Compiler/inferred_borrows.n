@@ -68,7 +68,7 @@ internal sealed class InferredBorrows
     def regionSlots=if(parameterSlots.IsEmpty) method.Header.Parameters.Map(_=>null) else parameterSlots;
     def reportRegionFailure() : void
     {
-      Message.Error(method.Location,"a region helper requires its parameters by value, one region, and the storage of that region kept in the function: no other variable, field, call or closure may get it");
+      Message.Error(method.Location,"a region helper requires its parameters by value, at most four regions, and the storage of its regions kept in the function: no other variable, field, call or closure may get it");
     }
     when(method.HasAsyncBody || method.Header.yield_type!=null || !Eligible(method))
     {
@@ -77,14 +77,12 @@ internal sealed class InferredBorrows
     }
     when(scoped)
     {
-      def name=if(resultRegion!=null) resultRegion else regionSlots.Find(slot=>slot!=null).Value;
+      when(EffectRegions.RegionOrder(method).Length>4) { reportRegionFailure(); return; }
       mutable index=0;
       foreach(parameter in method.Header.Parameters)
       {
         def slot=regionSlots.Nth(index);
-        def valid=if(slot==null) true
-          else match(parameter.Type.Hint)
-          { | Some(FixedType.Array) => slot==name | _ => false };
+        def valid=slot==null || parameter.Type.Hint is Some(FixedType.Array);
         unless(valid)
         { reportRegionFailure(); return; }
         index++;
@@ -121,12 +119,39 @@ internal sealed class InferredBorrows
     // arrays the helper allocated in its caller's region (`array[...] @ r'): used like its region parameters, and the
     // only new storage it can return
     def made : SCG.HashSet[LocalValue]=SCG.HashSet();
+    // (the region each of them is in)
+    def madeIn : SCG.Dictionary[LocalValue,string]=SCG.Dictionary();
     // (calls of helpers that allocate, bound with `@ r'; the local functions of the body, its loops)
     def placed : SCG.HashSet[TExpr]=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
     def functions : SCG.HashSet[TFunHeader]=SCG.HashSet();
+    def placedRegion=SCG.Dictionary.[TExpr,string](SCG.ReferenceEqualityComparer.Instance);
+    // storage of the regions written inside the helper
+    def localStorage : SCG.HashSet[LocalValue]=SCG.HashSet();
+    when(scoped)
+      ExprWalker().Walk(body,info=>
+        match(info.Node)
+        {
+          | _ is PExpr => info.Skip();
+          | TExpr.DefValIn(local,value,_) =>
+            def node=EffectRegions.Allocation(value);
+            when(node!=null && node.RegionIdentity!=null && !node.RegionIdentity.EndsWith("#signature")) _=localStorage.Add(local);
+          | _ => ();
+        });
+    def inLocalRegion(value : TExpr) : bool
+    {
+      def local=Ownership.IdentitySource(value);
+      local!=null && localStorage.Contains(local)
+    }
     when(scoped)
       ExprWalker().Walk(body,info=>
         match(info.Node) { | _ is PExpr => info.Skip(); | function is TFunHeader => _=functions.Add(function); | _ => (); });
+    // the helper's region an allocation is in
+    def allocationRegion(value : TExpr) : string
+    {
+      def node=EffectRegions.Allocation(value);
+      if(node==null || node.RegionIdentity==null || !node.RegionIdentity.EndsWith("#signature")) null
+      else node.RegionIdentity.Substring(0,node.RegionIdentity.Length-"#signature".Length)
+    }
     def allocation(value : TExpr) : bool
     {
       def node=EffectRegions.Allocation(value);
@@ -135,7 +160,7 @@ internal sealed class InferredBorrows
       else
       {
         def call=EffectRegions.HelperAllocation(value);
-        when(call!=null) _=placed.Add(call);
+        when(call!=null) { _=placed.Add(call); placedRegion[call]=allocationRegion(value); }
         call!=null
       }
     }
@@ -143,6 +168,17 @@ internal sealed class InferredBorrows
     {
       def local=Ownership.IdentitySource(value);
       local!=null && made.Contains(local)
+    }
+    def record(local : LocalValue, source : TExpr) : void
+    { _=made.Add(local); madeIn[local]=allocationRegion(source); }
+    // the helper's region storage is in: one it allocated there, or a region parameter
+    def regionOf(value : TExpr) : string
+    {
+      def local=Ownership.IdentitySource(value);
+      mutable found;
+      if(local!=null && madeIn.TryGetValue(local,out found)) found
+      else if(index(value)>=0) regionSlots.Nth(index(value))
+      else null
     }
     // A call of another checked helper with this region's storage: it uses that storage only.
     def helperCall(call : TExpr, function : TExpr, arguments : list[Parm]) : option[list[TExpr]]
@@ -157,14 +193,29 @@ internal sealed class InferredBorrows
         mutable plain=[];
         mutable valid=true;
         mutable at=0;
+        // (each region of the callee is given storage of one region of this helper)
+        def given=SCG.Dictionary.[string,string]();
+        def give(name : string, region : string) : void
+        {
+          mutable found;
+          if(region==null) valid=false
+          else if(given.TryGetValue(name,out found)) when(found!=region) valid=false;
+          else given[name]=region;
+        }
         foreach(argument in arguments)
         {
           if(!slots.IsEmpty && slots.Nth(at)!=null)
-            if(index(argument.expr)>=0) modes[index(argument.expr)]='w';
-            else unless(allocated(argument.expr)) valid=false;
+          {
+            if(index(argument.expr)>=0) { modes[index(argument.expr)]='w'; give(slots.Nth(at),regionOf(argument.expr)); }
+            else if(allocated(argument.expr)) give(slots.Nth(at),regionOf(argument.expr));
+            // (storage of a region inside this helper: its region checks it)
+            else unless(inLocalRegion(argument.expr)) valid=false;
+          }
           else plain ::= argument.expr;
           at++;
         }
+        mutable placedIn;
+        when(allocates && placedRegion.TryGetValue(call,out placedIn)) give(EffectRegions.RegionResult(callee),placedIn);
         when(valid && MaySuspend(callee)) suspends=true;
         if(valid) Some(plain) else None()
       }
@@ -202,7 +253,7 @@ internal sealed class InferredBorrows
         match(info.Node)
         {
           | _ is PExpr => info.Skip();
-          | TExpr.DefValIn(local,source,_) when allocation(source) => _=made.Add(local);
+          | TExpr.DefValIn(local,source,_) when allocation(source) => record(local,source);
           | TExpr.DebugInfo as node when node.RegionIdentity!=null && node.RegionIdentity.EndsWith("#signature")
               && !node.IsEffectRegion && !allocation(node) => safe=false; info.Stop();
           | TExpr.LocalRef(local) when made.Contains(local) => safe=false; info.Stop();
@@ -249,7 +300,7 @@ internal sealed class InferredBorrows
         match(value)
         {
           | TExpr.DefValIn(local,source,rest) =>
-            when(allocation(source)) _=made.Add(local);
+            when(allocation(source)) record(local,source);
             scan(source); returned(rest);
           | TExpr.Sequence(first,rest) => scan(first); returned(rest);
           | TExpr.If(condition,yes,no,_,_) => scan(condition); returned(yes); returned(no);
@@ -266,10 +317,10 @@ internal sealed class InferredBorrows
               match(function.body) { | FunBody.Typed(code) => scan(code); | _ => safe=false; }
             returned(rest);
           | TExpr.Throw => scan(value);
-          | _ when allocation(value) => scan(value);
+          | _ when allocation(value) => when(allocationRegion(value)!=resultRegion) safe=false; scan(value);
           | TExpr.DebugInfo(inner,_) when value.RegionIdentity==null => returned(inner);
           | TExpr.MacroEnvelope(_,_,inner,_) | TExpr.TypeConversion(inner,_,_,_) => returned(inner);
-          | _ => unless(allocated(value) || index(value)>=0) safe=false;
+          | _ => unless((allocated(value) || index(value)>=0) && regionOf(value)==resultRegion) safe=false;
         }
     }
     if(resultRegion!=null) returned(body) else scan(body);

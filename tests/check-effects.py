@@ -178,8 +178,8 @@ Answer():int { region o { def a=array[1] @ o; region i { def b=Copy(a) @ i; b[0]
 Answer():int { region s { Make(3)[0] } } _=Answer();""",
      None, 'bound directly to a local'),
     ('region-alloc-helper-two-regions', r"""Make(a:RegionArray[int,q]):RegionArray[int,r] { def b=array(1) @ r; b[0]=a[0]; b }
-System.Console.WriteLine(1);""",
-     None, 'a region helper requires'),
+Answer():int \ {} { region o { def a=array[42] @ o; region i { def b=Make(a) @ i; b[0] } } } System.Console.WriteLine(Answer());""",
+     '42', None),
     ('region-alloc-helper-io', r"""Make(n:int):RegionArray[int,r] { def a=array(n) @ r; System.Console.WriteLine(n); a }
 Answer():int \ IO { region s { def a=Make(3) @ s; a[0]=42; a[0] } } System.Console.WriteLine(Answer());""",
      '3\n42', None),
