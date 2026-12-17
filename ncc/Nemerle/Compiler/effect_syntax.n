@@ -56,6 +56,121 @@ internal module EffectSyntax
     text.ToString()
   }
 
+  /// `\' before an effect, also with the complement it starts with: `\ ~IO' may be written `\~IO'.
+  static IsAnnotation(token : Token) : bool
+  {
+    | Token.Operator(name) => name.StartsWith("\\") && name.Substring(1).Trim('~','!').Length==0
+    | _ => false
+  }
+
+  static IsInfix(token : Token) : bool
+  {
+    | Token.Operator(name) => name.Length>0 && "+-&|".IndexOf(name[0])>=0 && name.Substring(1).Trim('~','!').Length==0
+    | _ => false
+  }
+
+  /// The regions `RegionArray[T, r]' names in a signature, between `first' and `last'.
+  static SignatureRegions(first : Token, last : Token) : list[string]
+  {
+    mutable names=[];
+    def scan(token : Token, stop : Token) : void
+    {
+      when(token!=null && !System.Object.ReferenceEquals(token,stop))
+      {
+        match(token)
+        {
+          | Token.Identifier("RegionArray") =>
+            match(token.Next)
+            {
+              | Token.SquareGroup(arguments,_,_) =>
+                mutable argument=arguments;
+                while(argument!=null && argument.Next!=null) argument=argument.Next;
+                match(argument)
+                {
+                  | Token.LooseGroup(Token.Identifier(name)) | Token.Identifier(name) => names ::= name;
+                  | _ => ();
+                }
+              | _ => ();
+            }
+          | Token.LooseGroup(child) | Token.RoundGroup(child,_,_) => scan(child,null);
+          | _ => ();
+        }
+        scan(token.Next,stop);
+      }
+    }
+    scan(first,last);
+    names
+  }
+
+  /// Reads the effect written after `\', as Flix's: `\ IO', `\ {IO, State}', `\ {}', `\ Work - State', `\ State(r)'.
+  /// Where an effect is expected braces are a set of effects; the braces after a complete one are the body, left in the
+  /// result's second part. The preparser ends a group at a closing brace: `group' takes back what belongs to the effect
+  /// and the body after it.
+  Annotation(group : Token.LooseGroup, slash : Token) : string * Token
+  {
+    def text=System.Text.StringBuilder((slash :> Token.Operator).name.Substring(1));
+    mutable last=slash;
+    mutable expected=true;
+    mutable reading=true;
+    // `\ effect{IO}', the first spelling
+    match(slash.Next)
+    {
+      | Token.Identifier("effect") as word when word.Next is Token.BracesGroup =>
+        def formula=PreParser.Dump(word.Next,"").Replace("\n","").Replace("\r","").Trim();
+        Message.Error(word.Location,$"an effect is written straight after `\\', without `effect': `\\ $formula'");
+        last=word;
+      | _ => ();
+    }
+    while(reading)
+    {
+      when(last.Next==null)
+        match(group.Next)
+        {
+          | Token.LooseGroup(child) as continuation when last is Token.BracesGroup && child!=null
+              && (IsInfix(child) || !expected && (child is Token.BracesGroup || child is Token.Keyword("where") || child is Token.Keyword("implements"))) =>
+            last.Next=child;
+            group.Next=continuation.Next;
+          | _ => ();
+        }
+      mutable next=last.Next;
+      match(next)
+      {
+        | Token.Operator(name) when expected && name.Trim('~','!').Length==0 =>
+          _=text.Append(name); last=next;
+        | Token.Identifier(name) when expected =>
+          _=text.Append(name); last=next;
+          while(last.Next is Token.Operator(".") && last.Next.Next is Token.Identifier)
+          {
+            last=last.Next.Next;
+            _=text.Append('.').Append((last :> Token.Identifier).name);
+          }
+          when(name=="State" && last.Next is Token.RoundGroup)
+          { last=last.Next; _=text.Append(PreParser.Dump(last,"")); }
+          expected=false;
+        | _ when expected && (next is Token.RoundGroup || next is Token.BracesGroup) =>
+          _=text.Append(PreParser.Dump(next,"")); last=next; expected=false;
+        | _ when !expected && IsInfix(next) =>
+          _=text.Append(' ').Append((next :> Token.Operator).name).Append(' '); last=next; expected=true;
+        | _ => reading=false;
+      }
+    }
+    when(expected)
+      Message.Error((if(last.Next==null) last else last.Next).Location,
+        "expected an effect after `\\': `\\ IO', `\\ {IO, State}', or `\\ {}' for none");
+    mutable rest=last.Next;
+    // `State(r)': the state of the caller's region `r'. A function that names a region is checked to use no other state
+    // (InferredBorrows), so the region needs to be one of its signature and the effect is its State.
+    def regions=SignatureRegions(group.Child,slash);
+    def formula=System.Text.RegularExpressions.Regex.Replace(text.ToString(),@"\bState\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",found=>
+    {
+      def region=found.Groups[1].Value;
+      unless(regions.Contains(region))
+        Message.Error(slash.Location,$"`State($region)' is the state of a region of this signature: no `RegionArray[T, $region]' in it names one");
+      "State"
+    });
+    (if(expected) "{}" else formula, rest)
+  }
+
   NormalizeTypeGroups(first : Token, manager : ManagerClass, qualify : bool = false) : void
   {
     mutable current=first;
@@ -74,22 +189,20 @@ internal module EffectSyntax
               when(item is Token.Operator(":") || item is Token.Operator("=")) declaration=true;
               match(item)
               {
-                | Token.Operator("\\") when !declaration && previous!=null && item.Next is Token.Identifier
-                    && (item.Next :> Token.Identifier).name=="effect" =>
-                  match(item.Next.Next)
+                | _ when IsAnnotation(item) && !declaration && previous!=null =>
+                  def (text,rest)=Annotation(group,item);
+                  if(rest!=null) Message.Error(rest.Location,"expected the end of the callable type after its effect");
+                  else
                   {
-                    | Token.BracesGroup as formula when formula.Next==null =>
-                      def text=PreParser.Dump(formula,"");
-                      previous.Next=null;
-                      def lexer=LexerString(manager,"_N_effect_type(_N_type_placeholder,\""+Quote(text)+"\")",item.Location.AsGenerated());
-                      mutable replacement=PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
-                      mutable call=replacement.Child.Next :> Token.RoundGroup;
-                      mutable argument=call.Child :> Token.LooseGroup;
-                      argument.Child=group.Child;
-                      group.Child=replacement.Child;
-                      item=null;
-                    | _ => ();
+                    previous.Next=null;
+                    def lexer=LexerString(manager,"_N_effect_type(_N_type_placeholder,\""+Quote(text)+"\")",item.Location.AsGenerated());
+                    mutable replacement=PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
+                    mutable call=replacement.Child.Next :> Token.RoundGroup;
+                    mutable argument=call.Child :> Token.LooseGroup;
+                    argument.Child=group.Child;
+                    group.Child=replacement.Child;
                   }
+                  item=null;
                 | _ => ();
               }
               when(item!=null) { previous=item; item=item.Next; }
@@ -178,36 +291,24 @@ internal module EffectSyntax
             when (item is Token.RoundGroup) parameterList = true;
             match (item)
             {
-              | Token.Operator("\\") when parameterList && previous != null
-                  && item.Next is Token.Identifier && (item.Next :> Token.Identifier).name == "effect" =>
-                match (item.Next.Next)
-                {
-                  | Token.BracesGroup as formula =>
-                    Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(manager);
-                    def text = PreParser.Dump(formula, "");
-                    try { _ = EffectFormulaParser.Parse(text); }
-                    catch { | error is System.FormatException => Message.Error(formula.Location, error.Message); }
-                    def quoted = text.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
-                    def lexer = LexerString(manager, "[Nemerle.Internal.EffectContractAttribute(\"" + quoted + "\")]", item.Location.AsGenerated());
-                    mutable generated = PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
-                    mutable attribute = generated.Child;
-                    previous.Next = formula.Next;
-                    // PreParser ends a declaration group at a brace pair. The
-                    // annotation's braces are not its body: join the following
-                    // body group before normal declaration classification.
-                    when (previous.Next == null)
-                      match (group.Next)
-                      {
-                        | Token.LooseGroup(Token.BracesGroup) as continuation =>
-                          previous.Next = continuation.Child;
-                          group.Next = continuation.Next;
-                        | _ => ();
-                      }
-                    attribute.Next = group.Child;
-                    group.Child = attribute;
-                    item = previous;
-                  | _ => Message.Error(item.Location, "expected an effect formula in braces after '\\ effect'");
-                }
+              | _ when IsAnnotation(item) && parameterList && previous != null && group.Child is Token.Keyword("def") =>
+                // (its effects are inferred, and count in the function around it)
+                Message.Error(item.Location,"a local function cannot declare its effects: they are inferred; declare them on the function it is in");
+                def (_, rest) = Annotation(group, item);
+                previous.Next = rest;
+                item = previous;
+              | _ when IsAnnotation(item) && parameterList && previous != null =>
+                Nemerle.Compiler.effect_analysis.EffectAnalysis.Enable(manager);
+                def (text, rest) = Annotation(group, item);
+                try { _ = EffectFormulaParser.Parse(text); }
+                catch { | error is System.FormatException => Message.Error(item.Location, error.Message); }
+                def lexer = LexerString(manager, "[Nemerle.Internal.EffectContractAttribute(\"" + Quote(text) + "\")]", item.Location.AsGenerated());
+                mutable generated = PreParser(lexer).ParseTopLevel().Child :> Token.LooseGroup;
+                mutable attribute = generated.Child;
+                previous.Next = rest;
+                attribute.Next = group.Child;
+                group.Child = attribute;
+                item = previous;
               | _ => ();
             }
             previous = item;

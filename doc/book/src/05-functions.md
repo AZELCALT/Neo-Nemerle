@@ -213,10 +213,10 @@ An effect contract states what a named method does beyond computing its result.
 Write it after the return type:
 
 ```nemerle
-Next(n : int) : int \ effect{} { n + 1 }
+Next(n : int) : int \ {} { n + 1 }
 Apply(f : int -> int, n : int) : int { f(n) }
 
-Report(n : int) : void \ effect{IO}
+Report(n : int) : void \ IO
 {
   System.Console.WriteLine(Apply(Next, n));
 }
@@ -247,8 +247,8 @@ immutable bindings and specializes callbacks captured from the factory's
 arguments.
 
 ```nemerle
-Make() : int -> int \ effect{} { x => x + 1 }
-Answer() : int \ effect{}
+Make() : int -> int \ {} { x => x + 1 }
+Answer() : int \ {}
 {
   def next = Make();
   next(41)
@@ -289,7 +289,7 @@ keep the mask's dependencies private.
 effect Logging { IO }
 effect Work { Logging + State }
 
-Report() : void \ effect{Work - State}
+Report() : void \ Work - State
 {
   System.Console.WriteLine(42);
 }

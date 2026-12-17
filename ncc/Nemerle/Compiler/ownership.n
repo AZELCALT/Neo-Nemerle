@@ -97,6 +97,20 @@ internal module Ownership
     null
   }
 
+  /// The runtime's read-only array of `rank' dimensions (FrozenArray, FrozenArray2..4); null when it has none.
+  public FrozenArrayType(manager : Nemerle.Compiler.manager_class.ManagerClass, rank : int) : TypeInfo
+  {
+    if(rank<1 || rank>4) null
+    else match(manager.CoreEnv.LookupType(["Nemerle","snapshot_runtime",if(rank==1) "FrozenArray" else "FrozenArray"+rank.ToString()]))
+    { | Some(type) => type | _ => null }
+  }
+
+  public IsFrozenArray(manager : Nemerle.Compiler.manager_class.ManagerClass, type : TypeInfo) : bool
+  {
+    def isRank(rank) { rank<=4 && (match(FrozenArrayType(manager,rank)) { | null => false | frozen => frozen.Equals(type) } || isRank(rank+1)) }
+    type.Name.StartsWith("FrozenArray") && isRank(1)
+  }
+
   ImmutableLayout(type : Nemerle.Compiler.type_var.TypeVar,
                   parents : list[Nemerle.Compiler.type_var.TypeVar], depth : int) : bool
   {
@@ -117,13 +131,8 @@ internal module Ownership
           || info.IsDelegate || info.IsInterface || (!info.IsValueType && !info.IsSealed
             && !(info.Name=="_N_ImmutableSnapshot" && Nemerle.Compiler.snapshot_schemas.SnapshotSchemas.For(
               Nemerle.Compiler.manager_class.ManagerClass.Instance).IsSnapshot(info)))) return false;
-        match(Nemerle.Compiler.manager_class.ManagerClass.Instance.CoreEnv.LookupType(
-          ["Nemerle","snapshot_runtime","FrozenArray"]))
-        {
-          | Some(frozen) when info.Equals(frozen) =>
-            return arguments.ForAll(argument=>ImmutableLayout(argument,type::parents,depth+1));
-          | _ => ();
-        }
+        when(IsFrozenArray(Nemerle.Compiler.manager_class.ManagerClass.Instance,info))
+          return arguments.ForAll(argument=>ImmutableLayout(argument,type::parents,depth+1));
         ImmutableFields(layout,type::parents,depth+1)
       | _ => false
     }
@@ -193,9 +202,29 @@ internal module Ownership
       | TExpr.DefFunctionsIn(functions,TExpr.LocalFunRef(local,_)) =>
         functions.Exists(function=>function.decl.Equals(local))
       | TExpr.Call(TExpr.StaticRef(_, method is IMethod, _), _, _) => method.IsConstructor
+        || method.Name=="Take" && method.DeclaringType.FullName=="Nemerle.Async.Handover" || OwnCopy(method)
       | _ => false;
     }
   }
+
+  public OwnCopy(method : IMethod) : bool { method.Name=="Of" && method.DeclaringType.FullName.EndsWith("ownership_runtime.OwnershipCopy") }
+
+  public IsOwnCopy(expression : TExpr) : bool
+  { match(Strip(expression)) { | TExpr.Call(TExpr.StaticRef(_,method is IMethod,_),_,_) => OwnCopy(method) | _ => false } }
+
+  /// An array whose copy shares nothing that can change: immutable elements, in its inner arrays too.
+  public Copyable(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  {
+    match(type.Hint)
+    {
+      | Some(FixedType.Array(element,rank)) => ImmutableType(element) || rank==1 && Copyable(element)
+      | _ => false
+    }
+  }
+
+  /// A variable or parameter of the program's, or a name a `match' gives to a value.
+  public Ordinary(local : LocalValue) : bool
+  { match(local.ValKind) { | LocalValue.Kind.Plain | LocalValue.Kind.PatternVariable | LocalValue.Kind.FunParm(ParmKind.Normal) => true | _ => false } }
 
   public ClosureHeader(value : TExpr) : TFunHeader
   {
@@ -386,6 +415,8 @@ internal sealed class OwnershipState
   public mutable SourcePath : list[string];
   public mutable Origins : list[LocalValue]=[];
   public mutable BorrowedCallable : bool;
+  /// The ordinary variable this borrows: it cannot change type while the borrow is alive.
+  public mutable Plain : LocalValue;
   public mutable Unique : bool;
   public mutable ContentsUnique : bool;
   public FreshConstructors : SCG.HashSet[IMethod]=SCG.HashSet();
@@ -403,6 +434,7 @@ internal sealed class OwnershipState
     result.SourcePath=SourcePath;
     result.Origins=Origins;
     result.BorrowedCallable=BorrowedCallable;
+    result.Plain=Plain;
     result.ContentsUnique=ContentsUnique;
     result.FreshConstructors.UnionWith(FreshConstructors);
     result.Availability = Availability;
@@ -536,6 +568,7 @@ internal sealed class OwnershipChecker
           && (!(value.Type.Hint is Some(FixedType.Array)) || state.ContentsUnique))
         {proofs.UnionWith(state.FreshConstructors);return true;}
         false
+      | _ when Ownership.IsOwnCopy(value) => true
       | _ =>
         def constructor=Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Candidate(value);
         if(constructor==null) false else {_=proofs.Add(constructor);true}
@@ -1130,6 +1163,85 @@ internal sealed class OwnershipChecker
     foreach(local in expired) _=pendingResultLoans.Remove(local);
   }
 
+  /// The types each local function gives to variables it does not declare, its own calls included.
+  mutable typeChanges : SCG.Dictionary[LocalValue,list[LocalValue*Nemerle.Compiler.type_var.TypeVar]]=SCG.Dictionary();
+  /// The same of functions used as values: they may run at any time from there.
+  mutable escapedChanges : list[LocalValue*Nemerle.Compiler.type_var.TypeVar]=[];
+
+  static StoredType(value : TExpr) : Nemerle.Compiler.type_var.TypeVar
+  {
+    match(value)
+    {
+      | TExpr.TypeConversion(inner,_,ConversionKind.UpCast,_) | TExpr.DebugInfo(inner,_) => StoredType(inner)
+      | _ => value.Type
+    }
+  }
+
+  /// The ordinary variable that `value' reads as a whole, when a borrow of it has exactly its type there.
+  static PlainSource(local : LocalValue, value : TExpr) : LocalValue
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.LocalRef(source) when source.BindingOwnership==null && Ownership.Ordinary(source)
+          && Nemerle.Compiler.type_var.TypeVar.StructuralEquals(local.Type,value.Type)
+          && (source.Flow!=null && source.Flow.Storage || Ownership.IdentitySource(value)!=null
+              && Nemerle.Compiler.type_var.TypeVar.StructuralEquals(local.Type,source.Type)) => source
+      | _ => null
+    }
+  }
+
+  /// `source' is given a value of `type' at `location': not while a live borrow depends on another type.
+  CheckTypeChange(source : LocalValue, type : Nemerle.Compiler.type_var.TypeVar, location : Location) : void
+  {
+    when(source.Flow!=null && source.Flow.Storage)
+      foreach(entry in facts)
+        when(entry.Value.Plain!=null && entry.Value.Plain.Equals(source)
+             && !Nemerle.Compiler.type_var.TypeVar.StructuralEquals(entry.Key.Type,type)
+             && reported.Add("type-change:"+source.Id.ToString()+":"+location.ToString()))
+        {
+          Message.Error(location,$"`$(source.Name)' is borrowed by `$(entry.Key.Name)' and keeps the type $(entry.Key.Type) while that is alive: this gives it $type");
+          Message.Hint(entry.Value.Policy.Location,$"`$(entry.Key.Name)' borrows it here, until the end of its block");
+        }
+  }
+
+  RecordTypeChanges(functions : list[TFunHeader]) : void
+  {
+    mutable grew=true;
+    foreach(function in functions) typeChanges[function.decl]=[];
+    while(grew)
+    {
+      grew=false;
+      foreach(function in functions)
+        match(function.body)
+        {
+          | FunBody.Typed(body) =>
+            mutable found=typeChanges[function.decl];
+            def add(local : LocalValue, type : Nemerle.Compiler.type_var.TypeVar) : void
+            {
+              unless(found.Exists((known,other)=>known.Equals(local) && Nemerle.Compiler.type_var.TypeVar.StructuralEquals(other,type)))
+              { found ::= (local,type); grew=true }
+            }
+            ExprWalker().Walk(body,info=>match(info.Node)
+            {
+              | TExpr.Assign(TExpr.LocalRef(local),value) when local.Flow!=null && local.Flow.Storage => add(local,StoredType(value))
+              | TExpr.LocalFunRef(called,_) =>
+                mutable inner;
+                when(typeChanges.TryGetValue(called,out inner)) foreach((local,type) in inner) add(local,type)
+              | _ => ()
+            });
+            typeChanges[function.decl]=found
+          | _ => ()
+        }
+    }
+    foreach(function in functions)
+      when(function.usage==FunctionUsage.UsedAsFirstClass)
+        foreach((local,type) in typeChanges[function.decl])
+        {
+          escapedChanges ::= (local,type);
+          CheckTypeChange(local,type,function.decl.Location)
+        }
+  }
+
   Initialize(local : LocalValue, value : TExpr, policy : OwnershipBinding) : void
   {
     def origins=if(contracts==null) [] else contracts.ResultOrigins(value);
@@ -1162,11 +1274,17 @@ internal sealed class OwnershipChecker
       else if (known && Ownership.IdentitySource(value) != null) Move(source, value.Location);
       else when (policy.Initialized && !Ownership.Scalar(value)
                  && !Ownership.FreshRoot(value) && !(contracts!=null && contracts.IsOwnedResultCall(value)))
-        Error(local, value.Location, "an owned binding needs a fresh value or an ownership transfer");
+        Error(local, value.Location, "an owned binding needs a fresh value or an ownership transfer"
+          + match(Ownership.Strip(value))
+            {
+              | TExpr.LocalRef(shared) when shared.BindingOwnership==null && Ownership.Copyable(value.Type) =>
+                $"; `$(shared.Name)' keeps this one, so write `copy $(shared.Name)' to give `$(local.Name)' its own"
+              | _ => ""
+            });
       // Only proven fresh array storage and scalar values justify exclusivity.
       // Other constructors can publish `this'; allocation alone is not a proof.
       def constructor=Nemerle.Compiler.ownership_freshness.OwnershipFreshness.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Candidate(value);
-      def unique = Ownership.Scalar(value) || raw is TExpr.Array || constructor!=null || known && original.Unique
+      def unique = Ownership.Scalar(value) || raw is TExpr.Array || Ownership.IsOwnCopy(value) || constructor!=null || known && original.Unique
         || contracts!=null && contracts.IsOwnedResultCall(value) && value.Type.Hint is Some(FixedType.Array);
       facts[local] = OwnershipState(policy, null, unique);
       facts[local].ContentsUnique=constructor!=null || known && original.ContentsUnique;
@@ -1181,7 +1299,17 @@ internal sealed class OwnershipChecker
       def pathBorrow=["shared","exclusive"].Contains(policy.Mode) && known && place!=null && !place.Path.IsEmpty
         && ["owned","shared","exclusive"].Contains(original.Policy.Mode) && OwnedPath(initializer,allowShared=policy.Mode=="shared")
         && (policy.Mode=="shared" || StableFieldPath(initializer) || IndexedPath(initializer));
-      if (!policy.Initialized || !known || Ownership.IdentitySource(initializer) == null && !pathBorrow)
+      // An ordinary variable: the borrow is another name of it under the policy's rules. Its other names stay free to
+      // use it, so nothing is proven exclusive and accesses keep their guards. It keeps its type until the borrow ends.
+      def plain=if(policy.Initialized && !known) PlainSource(local,value) else null;
+      if(plain!=null)
+      {
+        facts[local]=OwnershipState(policy,null,false);
+        facts[local].Plain=plain;
+        if(plain.Flow!=null && plain.Flow.Storage) pathAliases[local]=value else aliases[local]=plain;
+        foreach((changed,type) in escapedChanges) when(changed.Equals(plain)) CheckTypeChange(plain,type,value.Location);
+      }
+      else if (!policy.Initialized || !known || Ownership.IdentitySource(initializer) == null && !pathBorrow)
         Error(local, value.Location, "a borrow needs an initialized ownership-qualified local");
       else
       {
@@ -1397,6 +1525,12 @@ internal sealed class OwnershipChecker
           EndBinding(local);
           node
         | TExpr.LocalRef(local) => Access(local, node.Location, false); node
+        | TExpr.LocalFunRef(called,_) when typeChanges.ContainsKey(called) =>
+          // (a loop's own function is followed where it runs, with its assignments' locations)
+          def inlined=match(called.ValKind)
+          { | LocalValue.Kind.Function(function,_) => function.usage==FunctionUsage.UsedJustOnce && !function.cannot_inline | _ => false };
+          unless(inlined) foreach((local,type) in typeChanges[called]) CheckTypeChange(local,type,node.Location);
+          node
         | TExpr.FieldMember(obj,_) | TExpr.TupleIndexer(obj,_,_) =>
           def place=Place(node);
           CheckPlace(place,false);
@@ -1445,6 +1579,7 @@ internal sealed class OwnershipChecker
           def ownedTarget=target is TExpr.LocalRef && local!=null && facts.TryGetValue(local,out state) && state.Policy.Mode=="owned"
             || fieldPolicy!=null && fieldPolicy.Mode=="owned" || ownedElement;
           Visit(value,ownedTarget);
+          when(target is TExpr.LocalRef && local!=null) CheckTypeChange(local,StoredType(value),value.Location);
           when(resultSlots.Contains(local) && Ownership.IdentitySource(target)!=null) return node;
           if (target is TExpr.LocalRef && local != null && facts.TryGetValue(local, out state))
           {
@@ -1744,6 +1879,7 @@ internal sealed class OwnershipChecker
           node
         | TExpr.DefFunctionsIn(functions, rest) =>
           def borrowing=if(sharedAggregate) Ownership.ClosureHeader(node) else null;
+          RecordTypeChanges(functions);
           foreach (function in functions)
             unless (function.usage == FunctionUsage.UsedJustOnce && !function.cannot_inline)
             match (function.body)
@@ -1799,7 +1935,9 @@ internal sealed class OwnershipChecker
                       });
                   }
                 }
-                function.body = FunBody.Typed(OwnershipChecker(contracts).Run(closureBody,
+                def nested=OwnershipChecker(contracts);
+                nested.typeChanges=typeChanges;nested.escapedChanges=escapedChanges;
+                function.body = FunBody.Typed(nested.Run(closureBody,
                   captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures));
               | _ => ();
             }

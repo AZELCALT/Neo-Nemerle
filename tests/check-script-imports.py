@@ -101,6 +101,64 @@ main.write_text('import cycle;\n()\n')
 run(main, error='Cyclic script import')
 main.write_text('def text = "import missing;";\nSystem.Console.WriteLine(text)\n')
 run(main, 'import missing;')
+# A script function that uses nothing of the running script is static, so the script's classes call it as a file's do.
+for name, text, expected in [
+    ('class-calls-function', r'''Read() : int { 1 }
+class C { public this() {} public Get() : int { Read() } }
+System.Console.WriteLine(C().Get() + Read());''', '2'),
+    ('class-calls-recursive', r'''Even(n : int) : bool { if (n == 0) true else Odd(n - 1) }
+Odd(n : int) : bool { if (n == 0) false else Even(n - 1) }
+class C { public this() {} public Get() : string { $"$(Even(4)) $(Odd(4))" } }
+System.Console.WriteLine(C().Get());''', 'True False'),
+    ('functions-share-state', r'''mutable count = 0;
+Next() : int { count++; count }
+Twice() : int { Next() + Next() }
+System.Console.WriteLine(Twice());
+System.Console.WriteLine(count);''', '3\n2'),
+    ('parameter-named-as-value', r'''def limit = 3;
+Over(limit : int) : int { limit + 1 }
+Show() : string { $"limit $limit" }
+class C { public this() {} public Get() : int { Over(4) } }
+System.Console.WriteLine($"$(C().Get()) $(Show())");''', '5 limit 3'),
+    ('through-this', r'''Read() : int { 5 }
+Use() : int { this.Read() }
+System.Console.WriteLine(this.Read() + Use());''', '10'),
+    ('class-calls-async', r'''async Later(x : int) : System.Threading.Tasks.Task[int] { await System.Threading.Tasks.Task.Delay(1); x + 1 }
+class C { public this() {} public Get() : int { Later(4).Result } }
+System.Console.WriteLine(await Later(1));
+System.Console.WriteLine(C().Get());''', '2\n5'),
+    ('class-calls-effect', r'''effect Ask { def ask():int; }
+Read():int \ Ask { perform Ask.ask()+1 }
+interface R { Get():int \ Ask; }
+class C : R { public this(){} public Get():int \ Ask { Read() } }
+Answer():int \ {} { handle { C().Get() } with { Ask.ask(resume) => resume(41) } }
+System.Console.WriteLine(Answer());''', '42'),
+    ('class-calls-generic', r'''Change[A, B](x : A, f : A -> B) : B { f(x) }
+class C { public this() {} public Get() : int { Change("abc", s => s.Length) } }
+System.Console.WriteLine($"$(C().Get()) $(Change(1, x => x + 1))");''', '3 2'),
+    ('class-calls-overloads', r'''F(x : int) : int { x }
+F(s : string) : int { s.Length }
+class C { public this() {} public Get() : int { F(2) + F("abc") } }
+System.Console.WriteLine(C().Get());''', '5'),
+    ('class-calls-iterator', r'''Seq(n : int) : System.Collections.Generic.IEnumerable[int] { for (mutable i = 0; i < n; i++) yield i }
+class C { public this() {} public Get() : int { mutable t = 0; foreach (x in Seq(4)) t += x; t } }
+System.Console.WriteLine(C().Get());''', '6'),
+]:
+    run(source('static_' + name.replace('-', '_') + '.ns', text), expected)
+source('plain_child.ns', 'mutable count : int = 0;\npublic Plain(x : int) : int { x + 1 }\npublic Next() : int { count++; Plain(count) }')
+run(source('plain_main.ns', 'import plain_child;\nUse() : int { Plain(10) }\nOwn() : int { 7 }\nclass C { public this() {} public Get() : int { Own() + Use() + Plain(1) + plain_child.Plain(1) } }\n'
+           'System.Console.WriteLine($"$(Plain(1)) $(plain_child.Plain(2)) $(Next()) $(Use()) $(C().Get())")'), '2 3 2 11 22')
+source('near_child.ns', 'public Read() : int { 1 }\npublic Wide(x : int) : int { x }')
+run(source('near_main.ns', 'import near_child;\nRead() : int { 42 }\nWide(s : string) : int { s.Length }\ndef f = Read;\ndef wide = Wide("abc");\n'
+           'class C { public this() {} public Get() : int { Read() } }\n'
+           'System.Console.WriteLine($"$(Read()) $(f()) $(C().Get()) $(near_child.Read()) $wide")'), '42 42 42 1 3')
+run(source('static_bad_import.ns', 'import plain_child;\nclass C { public this() {} public Get() : int { plain_child.Next() } }\n'
+           'System.Console.WriteLine(C().Get())'), error='belongs to the running copy of the script')
+for name, text in [('value', 'def limit = 3;\nclass C { public this() {} public Get() : int { limit } }'),
+                   ('function', 'def limit = 3;\nOver() : int { limit + 1 }\nclass C { public this() {} public Get() : int { Over() } }')]:
+    run(source('static_bad_' + name + '.ns', text + '\nSystem.Console.WriteLine(C().Get())'), error='belongs to the running script')
+print('PASS: classes of a script call its functions that use none of its state', flush=True)
+
 main.write_text('import(x : int) : int { x + 1 }\nSystem.Console.WriteLine(import(41))\n')
 run(main, '42')
 main.write_text('[assembly: Import("counter.ns")]\nSystem.Console.WriteLine(counter.Next())\n')
@@ -113,6 +171,13 @@ repl = subprocess.run(['dotnet', str(tc / 'nscript.exe'), '--cache-dir', str(wor
                       capture_output=True, text=True, timeout=120)
 assert repl.returncode == 0 and repl.stdout.strip() == 'ready\n2\n4', repl.stdout + repl.stderr
 print('PASS: CLI REPL imports retain public names and child state across submissions', flush=True)
+
+repl = subprocess.run(['dotnet', str(tc / 'nscript.exe'), '--cache-dir', str(work / 'cache'),
+                       'repl', '--history', str(work / 'history-static')],
+                      cwd=scripts, input='Plain(x : int) : int { x + 1 }\nPlain(1)\nTwice(x : int) : int { Plain(Plain(x)) }\nTwice(1)\n:quit\n',
+                      capture_output=True, text=True, timeout=120)
+assert repl.returncode == 0 and repl.stdout.strip() == '2\n3', repl.stdout + repl.stderr
+print('PASS: a later REPL line calls a static function of an earlier one', flush=True)
 
 if a.server:
     for extension in ('.ns', '.n'):

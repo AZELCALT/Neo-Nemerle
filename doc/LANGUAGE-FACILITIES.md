@@ -1059,7 +1059,7 @@ handlers, callable effect types and separate-compilation tests.
   catchers, and an iterative execution loop. Catchers are reinstated independently on each resumption; handler
   clauses execute under enclosing catchers. Discarding a resumption descriptor does not execute its body. Source-language
   effect syntax is not yet lowered into this runtime.
-- Initial source effect checking for named methods with `\ effect{...}`: symbolic set parsing, exact annotations,
+- Initial source effect checking for named methods with `\ {...}`: symbolic set parsing, exact annotations,
   recursive/forward-call fixed points, ordinary CLR calls conservatively classified as IO, shared-state accesses,
   explicit throws and catch-all removal, and source locations for contributing effects. Inferred summaries
   are emitted and consumed across library boundaries, including unannotated compilations with the current runtime.
@@ -1594,7 +1594,9 @@ These results do not yet establish source handler execution or final bootstrap.
    transitions, ordinary ref/out and value-type receiver identities, delegate calls and proven array guard
    omissions have exercised implementations above. Audit ref-returning multicast delegate address paths and
    their per-target root handoffs separately from ordinary delegate value results. Opaque CLR views do not expose
-   their backing storage identity. This is segment protection, not inferred transactions or deadlock freedom.
+   their backing storage identity. This is segment protection, not inferred transactions. Segments do not deadlock
+   each other: one that may lock several objects takes them together before its first access, or runs alone when they are
+   not known there (`lock_planning.n`).
 5. Complete explicit higher-order effect types and escaping callable-result contracts. Add handlers/perform
    syntax, ownership-aware multishot checks, and CPS lowering.
    C# exposure requires ordinary library mask functions that resolve effects before the CLR boundary; opaque CLR

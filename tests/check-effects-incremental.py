@@ -32,13 +32,13 @@ def worker_source(value='42', failure='throw error; 0'):
 
 worker.write_text(worker_source())
 caller.write_text('using workers; using forwarders;\npublic class Caller { '
-                  'public static Read():int \\ effect{} { '
+                  'public static Read():int \\ {} { '
                   'def Use(f:int->int,x:int):int { f(x) } '
                   'def Local(y:int):int { _=y; Worker.Value() } Use(z=>Forward(t=>Worker.Apply(Local,t),z),41) } '
-                  'public static Fallible(error:System.Exception):int \\ effect{} { '
+                  'public static Fallible(error:System.Exception):int \\ {} { '
                   'try { Worker.Fail(error) } catch { | _ => 42 } } '
-                  'public static Host():void \\ effect{IO} { System.Console.WriteLine(1); } '
-                  'public static Mutable(values:array[int]):int \\ effect{State} { values[0] } }\n')
+                  'public static Host():void \\ IO { System.Console.WriteLine(1); } '
+                  'public static Mutable(values:array[int]):int \\ State { values[0] } }\n')
 command = ['dotnet', str(tc / 'ncc.exe'), str(worker), str(caller), '-target:library',
            '-r:' + str(library),
            '-out:' + str(work / 'checks.dll'), '-target-references:' + str(tc / 'references'),
@@ -121,7 +121,7 @@ print('PASS: malformed callable formulas and bindings trigger source recompilati
 mask = work / 'masks.n'
 reader = work / 'masked_read.n'
 mask.write_text('public effect Reading {}\n')
-reader.write_text('using masks; public Read():int \\ effect{Reading} {42}\n')
+reader.write_text('using masks; public Read():int \\ Reading {42}\n')
 mask_command = ['dotnet', str(tc / 'ncc.exe'), str(mask), str(reader), '-target:library',
                 '-out:' + str(work / 'masked.dll'), '-target-references:' + str(tc / 'references'),
                 '-incremental:' + str(work / 'mask-state'), '-no-color']
@@ -143,7 +143,7 @@ print('PASS: changing a named mask rechecks its unchanged consumer', flush=True)
 factory = work / 'factories.n'
 consumer = work / 'closure_user.n'
 factory.write_text('public Make():int->int { x=>x+1 }\n')
-consumer.write_text(r'using factories; public Read():int \ effect{} { def f=Make(); f(41) }' + '\n')
+consumer.write_text(r'using factories; public Read():int \ {} { def f=Make(); f(41) }' + '\n')
 returned_command = ['dotnet', str(tc / 'ncc.exe'), str(factory), str(consumer), '-target:library',
                     '-out:' + str(work / 'returned.dll'), '-target-references:' + str(tc / 'references'),
                     '-incremental:' + str(work / 'returned-state'), '-no-color']

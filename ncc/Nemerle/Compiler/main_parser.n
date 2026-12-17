@@ -410,6 +410,7 @@ using Nemerle.Compiler.Utility;
 
       EffectSyntax.Normalize(tokens2, env.Manager);
       PseudoDeclarations.Normalize(tokens2);
+      parser.regionNames = signature_regions(funHeader.Parameters, AttributesAndModifiers());
       parser.ParseBlock (tokens2, funHeader.Parameters);
     }
 
@@ -629,20 +630,52 @@ using Nemerle.Compiler.Utility;
                 }
                 else <[ mutable $(stateName(name, k) : dyn) = Nemerle.Compiler.__state_hole() ]>);
           def current : SCG.Dictionary[string, int] = SCG.Dictionary();
+          // the names the functions in `e' declare: parameters, locals and what their patterns bind
+          def declared(e : PExpr) : SCG.HashSet[string]
+          {
+            def found = SCG.HashSet.[string]();
+            def parameters(f : Function_decl) : void { when (f.header != null) foreach (p in f.header.Parameters) _ = found.Add(p.Name) }
+            _ = Macros.TraverseExpr(None(), e, false, (inPattern, after, node) =>
+            {
+              unless (after)
+                match (node)
+                {
+                  | PExpr.Lambda(f) => parameters(f)
+                  | PExpr.DefFunctions(functions) => foreach (f in functions) parameters(f)
+                  | PExpr.Define(pattern, _) | PExpr.DefMutable(pattern, _) =>
+                    foreach (r in PatternNames(pattern)) _ = found.Add((r :> PExpr.Ref).name.Id)
+                  | PExpr.Ref(n) when inPattern => _ = found.Add(n.Id)
+                  | _ => ()
+                }
+              node
+            });
+            found
+          }
           def rename(e : PExpr) : PExpr
           {
             mutable depth = 0;
+            mutable own = SCG.HashSet.[string]();
             Macros.TraverseExpr(None(), e, false, (inPattern, after, node) =>
             {
               match (node)
               {
-                | _ is PExpr.Lambda | _ is PExpr.DefFunctions => if (after) { depth--; node } else { depth++; node }
+                | _ is PExpr.Lambda | _ is PExpr.DefFunctions =>
+                  if (after) { depth-- }
+                  else
+                  {
+                    when (depth == 0) own = declared(node);
+                    depth++
+                  }
+                  node
                 | PExpr.Ref(n) when after && !inPattern && bindings.ContainsKey(n.Id) =>
                   // in a lambda or local function the value is its storage (its last binding); elsewhere the binding
                   // in force at this point
                   def k = if (depth > 0 && mutables.Contains(n.Id)) bindings[n.Id]
                           else if (current.ContainsKey(n.Id)) current[n.Id] else 1;
-                  <[ $(stateName(n.Id, k) : dyn) ]>
+                  def state = <[ $(stateName(n.Id, k) : dyn) ]>;
+                  // `def g(a) { a[0] }' beside a top-level `a': the typer knows which of them is in scope here
+                  if (depth > 0 && own.Contains(n.Id)) <[ Nemerle.Compiler.__state_scoped($(n.Id : string), $state) ]>
+                  else state
                 // a `$"..."' string names the values in its text, which its macro reads later: they are this copy's
                 // locals there too (not the module's fields, whose types the copy is finding)
                 // (the parser writes it Nemerle.IOMacros.sprint("..."); print("...") reads names the same way)
@@ -652,7 +685,7 @@ using Nemerle.Compiler.Utility;
                   {
                     System.Text.RegularExpressions.Regex.IsMatch(text, "(?<![A-Za-z0-9_'])" + System.Text.RegularExpressions.Regex.Escape(name) + "(?![A-Za-z0-9_'])")
                   }
-                  def named = $[name | name in bindings.Keys, mentions(name)];
+                  def named = $[name | name in bindings.Keys, mentions(name), !(depth > 0 && own.Contains(name))];
                   if (named.IsEmpty) node
                   else
                   {
@@ -892,30 +925,6 @@ using Nemerle.Compiler.Utility;
               bindings[name.Id] = if (bindings.ContainsKey(name.Id)) bindings[name.Id] + 1 else 1;
               _ = mutables.Add(name.Id)
             | _ => ()
-          }
-        // Keep the inference copy and the emitted initializer on the same
-        // snapshot representation, including explicitly typed definitions.
-        def copyMutableState(value : PExpr) : PExpr
-        {
-          match(value)
-          {
-            | PExpr.TypeEnforcement(_,PExpr.Sequence) => value
-            | PExpr.Ref(source) when mutables.Contains(source.Id) =>
-              PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_snapshot_copy")),[value])
-            | PExpr.Ref | PExpr.Member | PExpr.Indexer =>
-              PExpr.Call(value.Location,PExpr.Ref(value.Location,Name("_N_storage_capture")),[value])
-            | PExpr.TypeEnforcement(inner,type) =>
-              def copied=copyMutableState(inner);
-              if(System.Object.ReferenceEquals(copied,inner)) value else PExpr.TypeEnforcement(value.Location,copied,type)
-            | _ => value
-          }
-        }
-        for(mutable index=0;index<collected.Count;index++)
-          match(collected[index])
-          {
-            | (PExpr.Define(pattern,value) as declaration,isPublic) =>
-              collected[index]=(PExpr.Define(declaration.Location,pattern,copyMutableState(value)),isPublic);
-            | _ => ();
           }
         // before its first binding a value does not exist yet: a direct read of it there is NotYet, which nothing
         // accepts (a lambda or local function reads the storage, so it may come first)
@@ -1557,6 +1566,166 @@ using Nemerle.Compiler.Utility;
       checkedReads(e, inLambdasOnly, names)
     }
 
+    /// Makes the functions of a script that need no script object static, as a file's are, so a class the script
+    /// declares can call them. One that may use the running script stays its member: it mentions `this', a value or a
+    /// property of the script, what its host gives it, or a function that does; so does every function when the host
+    /// gives what cannot be listed here.
+    static ScriptFunctionsStatic(manager : ManagerClass, data : ScriptCompilationData, template : TopDeclaration.Class,
+      members : SCG.List[ClassMember], sourceNames : SCG.Dictionary[ClassMember, string], expressions : SCG.List[PExpr], env : GlobalEnv) : void
+    {
+      def instance = SCG.HashSet.[string]();
+      def isStatic(m : ClassMember) : bool { (m.modifiers.mods & NemerleModifiers.Static) != NemerleModifiers.None }
+      // (marked as made static here, which the runtime library must know)
+      mutable known = data.ReceiverCount == 0 && manager.CoreEnv.LookupType(["Nemerle", "Internal", "ScriptFunctionAttribute"]).IsSome;
+      foreach (m in template.decls) unless (isStatic(m)) _ = instance.Add(m.name.GetName().Id);
+      foreach (parent in template.t_extends)
+        match (Util.QidOfExpr(parent))
+        {
+          | Some((parts, _)) =>
+            match (manager.CoreEnv.LookupType(parts))
+            {
+              | Some(type) => foreach (m in type.GetMembers()) _ = instance.Add(m.Name)
+              | None => known = false
+            }
+          | None => known = false
+        }
+      foreach (m in manager.InternalType.Object_tc.GetMembers()) _ = instance.Add(m.Name);
+      // an earlier submission's or an imported script's member is read through that script's object, a field of this one,
+      // unless it is static
+      def scriptTypes = SCG.Dictionary.[string, Nemerle.Compiler.type_info.TypeInfo]();
+      foreach (field is ClassMember.Field in template.decls)
+        match (Util.QidOfExpr(field.ty))
+        {
+          | Some((parts, _)) =>
+            match (manager.CoreEnv.LookupType(parts)) { | Some(type) => scriptTypes[field.name.GetName().Id] = type | None => () }
+          | None => ()
+        }
+      def previousGroups = SCG.HashSet.[string]();
+      foreach (pair in data.PreviousNames)
+      {
+        def key = pair.Key.Split('.');
+        def path = pair.Value.Split('.');
+        when (key.Length > 1) _ = previousGroups.Add(key[0]);
+        def itsStatic = path.Length == 2 && scriptTypes.ContainsKey(path[0])
+          && { def found = scriptTypes[path[0]].LookupMember(path[1]); !found.IsEmpty && found.ForAll(m => m.IsStatic) };
+        unless (itsStatic) _ = instance.Add(key[key.Length - 1])
+      }
+      when (known)
+      {
+        // the first name of `a.b.c'
+        def root(e : PExpr) : string
+        {
+          match (e) { | PExpr.Member(inner, _) => root(inner) | PExpr.Ref(n) => n.Id | PExpr.This => "this" | _ => null }
+        }
+        def groups = SCG.HashSet.[string]();
+        _ = groups.Add("this"); _ = groups.Add(data.FileName); _ = groups.Add(data.TypeName);
+        groups.UnionWith(previousGroups);
+        foreach (owner in data.Owners.Values) _ = groups.Add(owner.Split('.')[0]);
+        // the names `e' uses: null when it uses the object itself, or a macro of the script's own choosing, which may
+        def uses(e : PExpr, own : SCG.HashSet[string]) : SCG.HashSet[string]
+        {
+          def found = SCG.HashSet.[string]();
+          mutable itself = false;
+          _ = Macros.TraverseExpr(None(), e, false, (_, after, node) =>
+          {
+            unless (after)
+              match (node)
+              {
+                | PExpr.This | PExpr.Base | PExpr.Quoted => itself = true
+                | PExpr.MacroCall(_, ns, _) =>
+                  match (ns.Value)
+                  {
+                    | NamespaceTree.TypeInfoCache.MacroCall(m) when m.GetNamespace().StartsWith("Nemerle", System.StringComparison.Ordinal) => ()
+                    | _ => itself = true
+                  }
+                | PExpr.Ref(n) =>
+                  unless (own.Contains(n.Id)) _ = found.Add(n.Id);
+                  match (env.LookupMacro([n.Id]))
+                  {
+                    | Some(m) when !m.GetNamespace().StartsWith("Nemerle", System.StringComparison.Ordinal) => itself = true
+                    | _ => ()
+                  }
+                | PExpr.Member(target, name) =>
+                  def first = root(target);
+                  when (first != null && groups.Contains(first)) _ = found.Add(name.ToString())
+                // (a `$"..."' string names values in its text)
+                | PExpr.Literal(Literal.String(text)) when text != null && text.Contains("$") =>
+                  foreach (word in System.Text.RegularExpressions.Regex.Split(text, "[^A-Za-z0-9_']+"))
+                    unless (own.Contains(word)) _ = found.Add(word)
+                | _ => ()
+              }
+            node
+          });
+          if (itself) null else found
+        }
+        // (`this.f()' reads a member of the object, which a static function is not)
+        def throughObject(e : PExpr) : void
+        {
+          _ = Macros.TraverseExpr(None(), e, false, (_, after, node) =>
+          {
+            match (node) { | PExpr.Member(PExpr.This, name) when !after => _ = instance.Add(name.ToString()) | _ => () }
+            node
+          })
+        }
+        foreach (e in expressions) throughObject(e);
+        def special = NemerleModifiers.Static | NemerleModifiers.Virtual | NemerleModifiers.Override | NemerleModifiers.Abstract
+          | NemerleModifiers.New | NemerleModifiers.Extern | NemerleModifiers.Partial;
+        def plainAttribute(a : PExpr) : bool
+        {
+          def name = match (a) { | PExpr.Call(name, _) => name | name => name };
+          match (Util.QidOfExpr(name))
+          {
+            | Some((parts, _)) => ["Nemerle.AsyncMacros.AsyncFunction", "Nemerle.Internal.EffectContractAttribute"].Contains(parts.ToString("."))
+            | None => false
+          }
+        }
+        def candidates = SCG.List.[string * SCG.HashSet[string] * ClassMember]();
+        foreach (member in members)
+        {
+          def id = sourceNames[member];
+          match (member)
+          {
+            | ClassMember.Function as fn =>
+              match (fn.body)
+              {
+                | FunBody.Parsed(body) =>
+                  throughObject(body);
+                  def own = SCG.HashSet(fn.header.Parameters.Map(p => p.Name));
+                  def used = uses(body, own);
+                  if (isStatic(fn)) ()
+                  else if (used == null || (fn.modifiers.mods & special) != NemerleModifiers.None || !fn.implemented.IsEmpty || fn.IsExtension
+                      || id == ".ctor" || !fn.GetCustomAttributes().ForAll(plainAttribute)) _ = instance.Add(id)
+                  else candidates.Add((id, used, member))
+                | _ => unless (isStatic(fn)) _ = instance.Add(id)
+              }
+            | ClassMember.TypeDeclaration => ()
+            | ClassMember.Property as property =>
+              foreach (accessor in [property.getter, property.setter])
+                match (accessor)
+                {
+                  | Some(f) => match (f.body) { | FunBody.Parsed(body) => throughObject(body) | _ => () }
+                  | None => ()
+                }
+              unless (isStatic(member)) _ = instance.Add(id)
+            | _ => unless (isStatic(member)) _ = instance.Add(id)
+          }
+        }
+        mutable grew = true;
+        while (grew)
+        {
+          grew = false;
+          foreach ((id, used, _) in candidates)
+            when (!instance.Contains(id) && used.Overlaps(instance)) { _ = instance.Add(id); grew = true }
+        }
+        foreach ((id, _, member) in candidates)
+          unless (instance.Contains(id))
+          {
+            member.modifiers.mods |= NemerleModifiers.Static;
+            member.AddCustomAttribute(PExpr.FromQualifiedIdentifier(manager, "Nemerle.Internal.ScriptFunctionAttribute"))
+          }
+      }
+    }
+
     static ParseScript(lex : LexerBase, mutable groups : Token.LooseGroup) : list[TopDeclaration]
     {
       def manager = lex.Manager;
@@ -2137,6 +2306,7 @@ using Nemerle.Compiler.Utility;
       try { skeleton = MainParser.Parse(LexerString(manager, data.Template, Location(Location.GetFileIndex(data.TypeName + ".generated.n"), 1, 1))); }
       finally { manager.Options.Script = data; }
       def td = skeleton.Head :> TopDeclaration.Class;
+      ScriptFunctionsStatic(manager, data, td, members, sourceNames, expressions, parser.env);
       def finalMembers : SCG.List[ClassMember] = SCG.List();
       finalMembers.AddRange(td.decls);
       finalMembers.AddRange(backingFields);
@@ -3114,6 +3284,7 @@ using Nemerle.Compiler.Utility;
               prmsCloseLoc = Location(parmsloc, parmsloc.EndLine, parmsloc.EndColumn - 1,
                                                 parmsloc.EndLine, parmsloc.EndColumn);
               def ret_type = parse_return_type(true, prmsCloseLoc.FromEnd(), !is_property);
+              def ret_type = if(is_property) ret_type else region_result(ret_type, mods);
               unless(is_property) parse_result_origins(parms, mods);
               def typarms  = parse_where_constraints (tyvars);
 
@@ -3207,7 +3378,9 @@ using Nemerle.Compiler.Utility;
       def tok          = peek_token();
       def bodyLocation = if (tok == null) loc.FromEnd() else CalcTokenLocation(tok);
 
-      def body =
+      mutable outerRegions = regionNames;
+      regionNames = signature_regions(h.Parameters, modifiers);
+      def body = try
         match (tok)
         {
           | Token.BracesGroup as brace =>
@@ -3242,7 +3415,8 @@ using Nemerle.Compiler.Utility;
 
               | _ => FunBody.Abstract ()
             }
-        };
+        }
+      finally { regionNames = outerRegions };
 
       def method = ClassMember.Function (header = h, name = h.ParsedSplicableName,  modifiers = modifiers,
                                          loc = loc, body = body, implemented = impl);
@@ -4351,6 +4525,31 @@ using Nemerle.Compiler.Utility;
       (parametrs, group.Location)
     }
 
+    /// `RegionArray[T,r]' as a result: an array of the caller's region `r' (its CLR type is the plain array)
+    region_result(type : PExpr, modifiers : AttributesAndModifiers) : PExpr
+    {
+      match(type)
+      {
+        | PExpr.Indexer(PExpr.Ref(tag),[element,PExpr.Ref(region)]) when tag.Id=="RegionArray" =>
+          modifiers.custom_attrs ::= <[ Nemerle.Internal.RegionResultAttribute($(region.Id : string)) ]>;
+          <[ array[$element] ]>
+        | _ => type
+      }
+    }
+
+    /// The caller's regions a signature names, as the body's `@ r' finds them.
+    static signature_regions(parameters : list[PParameter], modifiers : AttributesAndModifiers) : list[string*string]
+    {
+      def name(_ : PExpr)
+      {
+        | PExpr.Call(PExpr.Member(_, kind), [PExpr.Literal(Literal.String(region))])
+            when kind.ToString()=="RegionParameterAttribute" || kind.ToString()=="RegionResultAttribute" => region
+        | _ => null
+      }
+      (modifiers.custom_attrs + parameters.FoldLeft([], (parameter, all) => parameter.modifiers.custom_attrs + all))
+        .Map(name).Filter(region => region != null).RemoveDuplicates().Map(region => (region, region + "#signature"))
+    }
+
     parse_result_origins(parameters : list[PParameter], modifiers : AttributesAndModifiers) : void
     {
       match(peek_token(),peek_second_token())
@@ -5295,6 +5494,12 @@ using Nemerle.Compiler.Utility;
               def initialized = peek_token() is Token.Operator("=");
               when (initialized) shift();
               def value = if (initialized) parse_expr(stop) else <[ default($ty) ]>;
+              // (the written type says what `copy' makes: an ordinary array, or a frozen one)
+              def value = match (value)
+              {
+                | PExpr.Call(PExpr.Ref(marker), [_]) when marker.Id == "_N_snapshot_copy" => PExpr.TypeEnforcement(value.Location, value, ty)
+                | _ => value
+              };
               def marked = <[ Nemerle.Compiler.__ownership_value($policy, $value, $(initialized : bool)) ]>;
               ModuleInitMacro.Register(Manager);
               PExpr.DefMutable(loc + value.Location, PExpr.TypeEnforcement(PExpr.Ref(name.Location, name), ty), marked)

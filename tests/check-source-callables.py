@@ -168,7 +168,7 @@ for name, text, expected in cases:
 if not a.case or 'dll-callables' in a.case:
     library = work / 'callables.n'
     library.write_text('public effect Ask {def ask():int;}'
-                       'public Make[T](value:T):void->T \\ effect{} {()=>{_=perform Ask.ask();value}}'
+                       'public Make[T](value:T):void->T \\ {} {()=>{_=perform Ask.ask();value}}'
                        'public Answer():int {mutable next:void->int=Make(42);'
                        'handle {next()} with {Ask.ask(resume)=>resume(0)}}\n')
     built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(library), '-target:library',

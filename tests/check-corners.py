@@ -265,7 +265,7 @@ when ({YES}) Mode = "on";
 using state;
 def m : string = state.Mode;
 {W}(m)
-'''}, 'ERROR:copy needs an immutable snapshot representation for Nemerle.Scopes.Content'),
+'''}, 'ERROR:expected string, got content in type-enforced expression: Nemerle.Scopes.Content is not a subtype of System.String'),
 
     # ---- spaces ----
     ('space-scope-and-dial-same-file', {'main.n': '''

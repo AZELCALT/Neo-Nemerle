@@ -107,14 +107,14 @@ cases = [
      'def target:Base=Child(); let x[Owner]:array[int]=array[42]; let view[Reader]:array[int]=target.View(x); System.Console.WriteLine(view[0]);',
      '42', None),
     ('pure-virtual-consume',
-     r'class Base {public virtual Take(x[Owner]:int):int \ effect{} {x}} '
-     r'class Child:Base {public override Take(x[Owner]:int):int \ effect{} {x}} '
-     r'Answer(target:Base):int \ effect{} {target.Take(42)}',
+     r'class Base {public virtual Take(x[Owner]:int):int \ {} {x}} '
+     r'class Child:Base {public override Take(x[Owner]:int):int \ {} {x}} '
+     r'Answer(target:Base):int \ {} {target.Take(42)}',
      'System.Console.WriteLine(Answer(Child()));', '42', None),
     ('pure-virtual-owned-result',
-     r'class Base {[Nemerle.Internal.OwnedResult] public virtual Make():array[int] \ effect{} {array[42]}} '
-     r'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make():array[int] \ effect{} {array[42]}} '
-     r'[Nemerle.Internal.OwnedResult] Answer(target:Base):array[int] \ effect{} {target.Make()}',
+     r'class Base {[Nemerle.Internal.OwnedResult] public virtual Make():array[int] \ {} {array[42]}} '
+     r'class Child:Base {[Nemerle.Internal.OwnedResult] public override Make():array[int] \ {} {array[42]}} '
+     r'[Nemerle.Internal.OwnedResult] Answer(target:Base):array[int] \ {} {target.Make()}',
      'let x[Owner]:array[int]=Answer(Child()); System.Console.WriteLine(x[0]);', '42', None),
     ('erased-owned-result',
      'class Base {[Nemerle.Internal.OwnedResult] public virtual Make():array[int] {array[42]}} '
@@ -134,7 +134,7 @@ cases = [
      'class Child:Base {public override Take(x:Resource):void {()}}',
      '', None, 'preserve the ownership parameter contract'),
     ('virtual-effect-contract',
-     r'class Base {public virtual Read():int \ effect{} {42}} '
+     r'class Base {public virtual Read():int \ {} {42}} '
      'class Child:Base {public override Read():int {System.Console.WriteLine(0);42}}',
      '', None, 'implementation adds effects forbidden'),
     ('virtual-owned-ref-parameter',
@@ -226,7 +226,7 @@ if not a.case or 'library-dispatch' in a.case:
                        'public class Ticket:System.IDisposable {public static mutable Drops:int=0; public Dispose():void {Drops++;}} '
                        'public interface I {[Nemerle.Internal.OwnedResult] Make():Ticket; Take(ticket[Owner]:Ticket):void;} '
                        'public class Base {[Nemerle.Internal.OwnedResult] public virtual Make():Ticket {Ticket()} '
-                       r'public virtual Read():int \ effect{} {42} '
+                       r'public virtual Read():int \ {} {42} '
                        'public virtual Take(ticket[Owner]:Ticket):void {()}} '
                        'public class Concrete:Base,I {[Nemerle.Internal.OwnedResult] public override Make():Ticket {Ticket()} '
                        'public override Take(ticket[Owner]:Ticket):void {()}} '

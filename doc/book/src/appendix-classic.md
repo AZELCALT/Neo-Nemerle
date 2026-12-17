@@ -33,14 +33,19 @@ namespace declarations are not allowed
 The standard macros are file modules of `Nemerle.Macros.dll`, and several have new names: `Nemerle.IO` is now
 `Nemerle.IOMacros`, `Nemerle.Utility` is `Nemerle.UtilityMacros`, `Nemerle.Extensions` is `Nemerle.ExtensionsMacros`,
 the root `Nemerle` macros (`lazy`, `[Memoize]`) are `NemerleMacros`, `Nemerle.Diagnostics` is
-`Nemerle.DiagnosticsMacros` and `Nemerle.Concurrency` is `Nemerle.ConcurrencyMacros`. A classic qualified name fails:
+`Nemerle.DiagnosticsMacros` and `Nemerle.Concurrency` is `Nemerle.ConcurrencyMacros`. The classic names still reach
+them, opened or qualified:
 
-```nemerle,fail
-Nemerle.IO.printf("%d\n", 1)
+```nemerle
+using Nemerle.IO;
+
+printf("%d\n", 1);
+Nemerle.IO.printf("%d\n", 2);
 ```
 
 ```text
-unbound name `printf' in `Nemerle.IO'
+1
+2
 ```
 
 The [standard library chapter](16-standard-library.md#where-the-macros-are) has the full table. Computation
@@ -83,18 +88,8 @@ extensions are declared with an `extension (receiver : T) { ... }` block and cal
 
 ## `def`, `mutable` and types
 
-A name keeps its kind: a `def` can be bound again with `def` (hiding the old one), but not as a `mutable`, nor the
-other way round:
-
-```nemerle,fail
-def x = 1;
-mutable x = 2;
-```
-
-```text
-a name keeps its kind (def or mutable)
-```
-
+- `def b = a` names the same value, as it always has. `copy a` makes a separate frozen copy.
+- A name can be bound again as either kind: `def x = 1; mutable x = x + 1;` works.
 - A `mutable` without a type is no longer fixed to the type of its first value. The compiler follows the code and
   knows, at each point, the type or set of types it can have; a use must fit all of them or check first
   ([A mutable whose type changes](02-common-concepts.md#a-mutable-whose-type-changes)). `mutable x : T` keeps one type
@@ -121,7 +116,7 @@ a name keeps its kind (def or mutable)
 | `content` | a value of several types, written as a type |
 | `pseudo T;` | generic names for the next declaration |
 | `let x[Policy] : T`, `rule`, `copy`, `ref x` | ownership, snapshots and shared cells ([Common concepts](02-common-concepts.md#ownership-qualified-locals)) |
-| `\ effect{...}`, `effect`, `perform`, `handle ... with` | effects and handlers ([Effects and handlers](15-effects.md)) |
+| `\ {...}`, `effect`, `perform`, `handle ... with` | effects and handlers ([Effects and handlers](15-effects.md)) |
 | `<{ ... }>` | macro zones ([Macro zones](09-macros.md#macro-zones)) |
 
 These words are contextual: they are keywords only where their syntax starts, so classic code that uses them as names

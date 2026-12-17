@@ -38,7 +38,7 @@ bridge = compile_source('bridge', 'using operations;public Bridge():int {Twice()
                         [operations], library=True)
 program = compile_source('program',
     'using operations;using bridge;\n'
-    'Answer():int \\ effect{} {handle {Bridge()} with {Ask.ask(resume)=>resume(21)}}\n'
+    'Answer():int \\ {} {handle {Bridge()} with {Ask.ask(resume)=>resume(21)}}\n'
     'System.Console.WriteLine(Answer());', [operations, bridge])
 ran = subprocess.run(['dotnet', str(program)], capture_output=True, text=True, timeout=30)
 assert ran.returncode == 0 and ran.stdout.strip() == '42', ran.stdout + ran.stderr
@@ -46,7 +46,7 @@ print('PASS: deep source handler through two separately compiled libraries with 
 
 masked = compile_source('masked',
     'using operations;using bridge;'
-    'public Answer():int \\ effect{} {handle {Bridge()} with {Ask.ask(resume)=>resume(21)}}',
+    'public Answer():int \\ {} {handle {Bridge()} with {Ask.ask(resume)=>resume(21)}}',
     [operations, bridge], library=True)
 sdk = subprocess.check_output(['dotnet', '--list-sdks'], text=True).splitlines()[-1]
 version, sdk_root = sdk.split(' ', 1)

@@ -71,8 +71,8 @@ WriteLine(x)
 10
 ```
 
-A name keeps its kind: a `def` is not bound again as a `mutable`, nor the other way round. A `mutable` written
-without a type can even be given a value of another type later; that comes at the end of this chapter, in
+A name can also be bound again as the other kind: after `def x = 10;`, `mutable x = 20 + x;` makes a new `x` that can
+be assigned, and the other way round. A `mutable` written without a type can even be given a value of another type later; that comes at the end of this chapter, in
 [Values of several types](#values-of-several-types).
 
 ## Three kinds of binding
@@ -87,8 +87,7 @@ Nemerle has three ways to bind a name, from the loosest to the strictest:
 | Ownership | ordinary .NET reference | ordinary .NET reference | checked: moves, borrows and cleanup follow the policy |
 | Where | anywhere | anywhere | inside a function or block |
 
-A `def` and a `mutable` or `let` of the same name are an error: a name keeps its kind. The first two are classic
-Nemerle; the next sections show the details of `def` and `mutable`.
+A `def` and a `mutable` can hide each other the same way. These two are classic Nemerle; the next sections show the details of `def` and `mutable`.
 
 `def` is rebinding, not changing. Each `def` makes a new name that hides the old one, and code that saw the old one
 keeps it:
@@ -254,6 +253,107 @@ that would transfer owned references require additional contracts and are
 currently rejected. Naming an ownership rule alone does not establish thread
 safety or an atomic operation.
 
+An `async` function can take an owned parameter. The call moves the value into the function, which keeps it across
+every `await` and disposes of it when the function ends, also by an exception or a cancellation:
+
+```nemerle
+using Nemerle.Imperative;
+using System.Threading.Tasks;
+rule Owner { owned; }
+
+class Connection : System.IDisposable
+{
+  public Port : int = 42;
+  public Dispose() : void { System.Console.WriteLine("closed") }
+}
+
+async Use(connection[Owner] : Connection) : Task[int]
+{
+  await Task.Yield();
+  connection.Port
+}
+
+Run() : void
+{
+  let connection[Owner] : Connection = Connection();
+  def port = Use(connection).Result;
+  System.Console.WriteLine(port);
+}
+Run();
+```
+
+```text
+closed
+42
+```
+
+The function has to return a `Task` or a `ValueTask`. An iterator, an async stream and an `async void` function cannot
+take an owned parameter. No async function can take a borrowed one: a borrow lasts for the call, and the body
+goes on after it. A value handed to an async function that never finishes is not disposed of.
+
+### `let` and `mutable` together
+
+An ordinary `mutable` can be given to a `let`. What happens depends on the policy:
+
+- An **owning** `let` refuses it: `=` would give the same array a second name. Write `copy a` to give the `let` its
+  own, inner arrays too. The other way round is the same: a `def` or `mutable` takes `copy b` of a `let`. This works for
+  arrays whose elements are immutable data; another mutable object still needs a fresh value or a move.
+- A **borrowing** `let` (shared or exclusive) is another name of the variable, under the policy's rules. A function's
+  parameter can be borrowed the same way.
+
+The written type says what `copy` makes: `array[int]` is an ordinary array that can be changed, and without a type
+(`def saved = copy a;`) it is a frozen one.
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+Run() : void
+{
+  mutable a = array[1];
+  let own[Owner] : array[int] = copy a;
+  a[0] = 9;
+  System.Console.WriteLine(own[0]);
+  {
+    let view[Reader] : array[int] = a;
+    System.Console.WriteLine(view[0]);
+  }
+  a = "now a string";
+  System.Console.WriteLine(a)
+}
+Run();
+```
+
+```text
+1
+9
+now a string
+```
+
+While the borrow is alive, which is until the end of its block, `a` keeps its type, because the borrow depends on it.
+It can still be given another value of that type, and the borrow sees it. A change of type is an error, also when a
+function called there makes it:
+
+```nemerle,fail
+rule Reader { shared; }
+
+Run() : void
+{
+  mutable a = array[1];
+  let view[Reader] : array[int] = a;
+  a = "text";
+  System.Console.WriteLine(view[0])
+}
+Run();
+```
+
+```text
+`a' is borrowed by `view' and keeps the type array[int] while that is alive
+```
+
+An ordinary variable may have other names, so a borrow of one holds only its type. To also stop others from writing
+while it is borrowed, borrow from an owning `let`.
+
 ### Optional thread contracts
 
 A declaration without a thread contract carries no `Send` or `Sync`
@@ -351,7 +451,7 @@ when it declares the same constraint. Classes can also constrain their type
 parameters this way. The rule describes an immutability proof; `T` keeps its
 ordinary CLR representation. Function effects are checked separately.
 
-The proof also lets `def` retain the value of a mutable generic cell:
+A `def` keeps the value a mutable generic cell had:
 
 ```nemerle
 rule Frozen { immutable; }
@@ -369,16 +469,15 @@ System.Console.WriteLine(Retain(42, 43));
 42
 ```
 
-The saved binding is readonly and keeps native type `T`. Explicit `copy cell`
-has the same result. The constraint also supplies a native element representation
-for arrays and generated aggregate snapshots:
+The saved binding is readonly and keeps native type `T`. The constraint also supplies a
+native element representation for copies of arrays and generated aggregate snapshots:
 
 ```nemerle
 rule Frozen { immutable; }
 RetainFirst[T](value : T, replacement : T) : T where T : Frozen
 {
   mutable values : array[T] = array[value];
-  def saved = values;
+  def saved = copy values;
   values[0] = replacement;
   saved[0]
 }
@@ -538,17 +637,27 @@ factory in its own assembly; the consumer cannot inspect its private fields.
 
 `copy(value)` and `copy (value)` remain ordinary function calls, so existing
 functions named `copy` keep working. Use `copy source` for a snapshot.
-A source `def` initialized from a mutable or policy-qualified cell
-uses the same snapshot operation by default. For example, `def saved = values;`
-freezes a mutable array cell's current contents. This applies to local definitions,
-typed local definitions, tuple patterns, and mutable file-state bindings. It also
-applies to direct reads of mutable fields, settable properties, array elements and
-settable indexers. `def saved = holder.Values;` freezes the value read from that
-mutable field; `def saved = rows[index];` freezes the selected array element. The
-receiver, index and getter are evaluated once. An ordinary function call, or reading
-an immutable local binding by name, does not implicitly request a snapshot. A readonly
-field or getter-only property likewise retains its existing binding semantics;
-readonly reference storage does not itself make the referenced object's data immutable.
+Nothing is copied unless you ask. `def saved = values;` names the same array, list or
+object that `values` holds, so a change made inside it is seen through both names, as
+in classic Nemerle:
+
+```nemerle
+mutable values = array[1];
+def same = values;
+def saved = copy values;
+values[0] = 2;
+System.Console.WriteLine(same[0]);
+System.Console.WriteLine(saved[0]);
+```
+
+```text
+2
+1
+```
+
+The exception is a `let`: an ordinary `def` or `mutable` cannot become a second name of
+a value an ownership policy protects, so `copy` has to be written there
+([`let` and `mutable` together](#let-and-mutable-together)).
 
 To keep tracking a local cell, use `def view = ref values;`. To retain the current
 mutable reference value independently of later cell replacements, use a mutable
@@ -642,8 +751,7 @@ declared. Null receivers and invalid indices fail at that declaration. Reassigni
 the receiver variable later does not redirect the reference. Closures retain the
 selected storage, including fields inside local structs and array elements.
 Readonly fields remain readonly; CLR constants have no storage to reference.
-Assigning a mutable field reference to an ordinary `def` requests a snapshot,
-just as assigning a mutable local does.
+An ordinary `def` of a field names the value the field has then, and nothing is copied.
 
 You can also alias a CLR `ref` or `out` parameter inside its function. Such an
 alias retains the parameter's managed-reference lifetime and cannot be captured
@@ -695,7 +803,15 @@ update the counter during that call. Choose an explicit `lock (counter)` around
 the complete operation when its intent requires several calls to observe one
 state. Explicit locks use the same object monitors. Automatic protection is
 released on exceptional exits and physical async/iterator suspension; it does
-not prevent deadlocks or infer transaction boundaries.
+not infer transaction boundaries.
+
+Two threads that use the same objects in opposite orders do not wait for each other
+forever. A segment that uses several objects locks them all before its first access, or
+none of them while one is busy. When the objects are only found along the way, as in
+`p.Next.X` or a loop over objects, one such segment runs at a time. An explicit `lock`
+keeps its lock over the calls inside it, so it can still deadlock: with another `lock`
+nested in the opposite order, or with a segment that finds the same objects along the
+way in the opposite order.
 
 Passing a field or array element by CLR `ref`/`out`, or invoking a method on a
 mutable struct stored there, carries the storage identity into the callee.

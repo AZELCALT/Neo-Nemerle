@@ -159,6 +159,7 @@ suites = [
     ('file-icons', ['check-file-icons.py']),
     ('runtime-only', ['check-runtime-only.py', '--compiler', T / 'ncc.exe', '--references', T / 'references']),
     ('grammar-regressions', ['check-grammar-regressions.py', '--toolchain', T, '--references', R]),
+    ('classic', ['check-classic.py', '--toolchain', T, '--references', R]),
     ('indentation', ['check-indentation.py', '--toolchain', T, '--references', R]),
     ('scripting', ['check-scripting.py', '--toolchain', T, '--references', T / 'references']),
     ('script-imports', ['check-script-imports.py', '--toolchain', T, '--server', out / 'lsp/nemerle-lsp']),

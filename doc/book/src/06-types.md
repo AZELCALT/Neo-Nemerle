@@ -371,6 +371,97 @@ False
 
 `Stack()` needs no type argument here; the compiler infers `Stack[string]` from the pushes.
 
+A generic type can be owned like any other: the ownership policy is on the variable, not on the type. `Slot[T]` below
+knows nothing about ownership, and is disposed of by the function that takes it over:
+
+```nemerle
+using Nemerle.Imperative;
+rule Owner { owned; }
+
+class Slot[T] : System.IDisposable
+{
+  public Value : T;
+  public this(value : T) { Value = value }
+  public Dispose() : void { System.Console.WriteLine("closed") }
+}
+
+pseudo T;
+Finish(slot[Owner] : Slot[T]) : void { System.Console.WriteLine(slot.Value.ToString()) }
+
+Run() : void
+{
+  let slot[Owner] : Slot[int] = Slot(42);
+  Finish(slot)
+}
+Run();
+```
+
+```text
+42
+closed
+```
+
+## Higher-kinded types
+
+A type parameter can stand for a generic type itself, such as `List` or an array, instead of a finished type such as
+`List[int]`. Declare the names with [`pseudo`](02-common-concepts.md#declaring-generic-names) and apply one to the
+other. `F[T]` below is "some container `F` of `T`":
+
+```nemerle
+using System.Collections.Generic;
+
+pseudo F, T;
+First(values : F[T]) : T { values[0] }
+
+pseudo F, T;
+Append(values : F[T], value : T) : void { values.Add(value) }
+
+pseudo F, T;
+Same(values : F[T]) : F[T] { values }
+
+def numbers = List([42, 43]);
+Append(numbers, 44);
+System.Console.WriteLine(First(numbers));
+System.Console.WriteLine(First(array["a", "b"]));
+def kept : List[int] = Same(numbers);
+System.Console.WriteLine(kept.Count);
+```
+
+```text
+42
+a
+3
+```
+
+`F` needs no declared interface. The compiler reads what the function does with `values` (an index, a property, a
+method) and checks that each type it is called with has that member. A function that passes its `F[T]` on asks for what
+the other function needs:
+
+```nemerle
+using System.Collections.Generic;
+
+pseudo F, T;
+Count(values : F[T]) : int { values.Count }
+
+pseudo G, U;
+IsEmpty(values : G[U]) : bool { Count(values) == 0 }
+
+System.Console.WriteLine(IsEmpty(List.[int]()));
+```
+
+```text
+True
+```
+
+A type with several parameters is applied from the left: in `Dictionary[string, int]`, `F` is `Dictionary[string, _]`
+and `T` is `int`. The result of such an access takes its type from where it is used, so it goes where a type is
+expected, as the function's result does above.
+
+.NET has no higher-kinded generics. The compiler writes a typed adapter for each use, so a call costs a little more
+than an ordinary generic one, and a library gives C# callers a wrapper with ordinary types. These are the
+building blocks for functors and similar abstractions. A type that stores its value under another name or shape needs
+a function of its own.
+
 ## Indexers and operators
 
 ```nemerle

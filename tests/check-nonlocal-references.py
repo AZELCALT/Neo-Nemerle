@@ -66,7 +66,7 @@ cases = [
     ('bounds-at-selection', 'def values=array[41];try {def view=ref values[2];_=Operands.Amount();} '
      'catch {| _ is System.IndexOutOfRangeException => ();}System.Console.WriteLine(Operands.Calls);', '0', None),
     ('ref-argument', 'def cell=Cell();def view=ref cell.Value;Increment(ref view);System.Console.WriteLine(cell.Value);', '42', None),
-    ('snapshot-of-cell', 'def cell=Cell();def view=ref cell.Values;def saved=view;view[0]=42;System.Console.WriteLine(saved[0]);System.Console.WriteLine(cell.Values[0]);', '41\n42', None),
+    ('snapshot-of-cell', 'def cell=Cell();def view=ref cell.Values;def saved=copy view;view[0]=42;System.Console.WriteLine(saved[0]);System.Console.WriteLine(cell.Values[0]);', '41\n42', None),
     ('typed-mismatch', 'def cell=Cell();def view:object=ref cell.Value;', None, 'exactly match'),
     ('temporary-struct', 'def view=ref Point().X;', None, 'stable field or array-slot storage'),
     ('generic-field', 'def cell=GenericCell(41);def Change[T](owner:GenericCell[T],value:T):void '
