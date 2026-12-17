@@ -89,7 +89,7 @@ internal module Ownership
         {
           | Some(marker) =>
             foreach((_,arguments) in info.GetModifiers().FindAttributesWithArgs(marker,manager.CoreEnv))
-              match(arguments) { | [PExpr.Literal(Literal.String(mode))] => return mode; | _ => (); }
+              match(arguments) { | [PExpr.Literal(Literal.String(text))] => return Nemerle.Compiler.ownership_rules.OwnershipRules.Mode(text); | _ => (); }
           | _ => ();
         }
       | _ => ();
@@ -260,14 +260,14 @@ internal module Ownership
         {
           | Some(marker) =>
             foreach((_,arguments) in builder.GetModifiers().FindAttributesWithArgs(marker,builder.GlobalEnv))
-              match(arguments) { | [PExpr.Literal(Literal.String(found))] => mode=found; | _ => (); }
+              match(arguments) { | [PExpr.Literal(Literal.String(found))] => mode=Nemerle.Compiler.ownership_rules.OwnershipRules.Mode(found); | _ => (); }
           | _ => ();
         }
       | _ =>
         foreach(attribute in info.SystemType.GetCustomAttributesData())
           when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipRuleAttribute"
                && attribute.ConstructorArguments.Count==1)
-            match(attribute.ConstructorArguments[0].Value) { | found is string => mode=found; | _ => (); }
+            match(attribute.ConstructorArguments[0].Value) { | found is string => mode=Nemerle.Compiler.ownership_rules.OwnershipRules.Mode(found); | _ => (); }
     }
     if(["owned","shared","exclusive","immutable"].Contains(mode)) mode else null
   }
@@ -365,7 +365,7 @@ internal module Ownership
             foreach ((_, arguments) in ty.TypeInfo.GetModifiers().FindAttributesWithArgs(marker, ctx.Env))
               match (arguments)
               {
-                | [PExpr.Literal(Literal.String(found))] => mode = found;
+                | [PExpr.Literal(Literal.String(found))] => mode = Nemerle.Compiler.ownership_rules.OwnershipRules.Mode(found);
                 | _ => ();
               }
           | _ => Message.Error(policy.Location, "the runtime does not provide ownership-rule metadata; rebuild the runtime");
@@ -1049,8 +1049,65 @@ internal sealed class OwnershipChecker
     false
   }
 
-  Access(local : LocalValue, location : Location, write : bool, whole : bool = true, path : list[string] = null) : void
+  /// Whether a rule counts its uses (`once' or `must').
+  Counted(rule : string) : bool
   {
+    def shape=Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(rule);
+    shape!=null && shape.Count!="many"
+  }
+
+  /// A `must' binding is given away before its scope ends: it is not left to the scope to dispose of.
+  Unspent(local : LocalValue, location : Location) : void
+  {
+    mutable state;
+    when(reachable && local!=null && facts.TryGetValue(local,out state) && state.Policy!=null && (state.Availability & 1)!=0)
+    {
+      def shape=Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(state.Policy.Rule);
+      when(shape!=null && shape.Count=="must")
+      {
+        def rule=state.Policy.Rule;
+        Error(local,location,"rule `"+rule.Substring(rule.LastIndexOfAny(array['.','+'])+1)+"' says it must be used up: give it away"
+          +(if((state.Availability & 2)!=0) " on every path" else "")+" before its scope ends");
+      }
+    }
+  }
+
+  /// A binding stands in for a parameter's rule when it allows all the parameter asks (its uses, apart from moving,
+  /// which the call's own check covers), is exclusive where that is asked, and lives as long.
+  Fits(source : LocalValue, state : OwnershipState, wanted : OwnershipBinding, location : Location) : void
+  {
+    def have=if(state.Policy==null) null else Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(state.Policy.Rule);
+    def need=Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(wanted.Rule);
+    when(have!=null && need!=null && !(have.Plain && need.Plain))
+    {
+      def name(rule : string) : string { rule.Substring(rule.LastIndexOfAny(array['.','+'])+1) }
+      def missing=need.Uses.Filter(use=>use!="move" && use!="lend" && !have.Uses.Contains(use));
+      unless(missing.IsEmpty)
+        Error(source,location,"rule `"+name(state.Policy.Rule)+"' does not allow what parameter rule `"+name(wanted.Rule)+"' asks: "+string.Join(", ",missing.ToArray()));
+      when(need.Exclusive && !have.Exclusive && !need.Moves)
+        Error(source,location,"parameter rule `"+name(wanted.Rule)+"' is exclusive, and rule `"+name(state.Policy.Rule)+"' is shared");
+      when(need.Live=="always" && have.Live!="always" && !need.Moves)
+        Error(source,location,"parameter rule `"+name(wanted.Rule)+"' keeps it always, and rule `"+name(state.Policy.Rule)+"' lives "+(if(have.Live=="call") "for a call" else "as long as borrow `"+have.Live+"'"));
+    }
+  }
+
+  /// What a rule allows its binding to be used for (`use read, write, lend, move').
+  RuleAllows(local : LocalValue, location : Location, use : string) : void
+  {
+    mutable state;
+    when(local!=null && facts.TryGetValue(local,out state) && state.Policy!=null
+         && !(use=="write" && (state.Policy.Mode=="shared" || state.Policy.Mode=="immutable"))
+         && !Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Allows(state.Policy.Rule,use))
+    {
+      def rule=state.Policy.Rule;
+      def name=rule.Substring(rule.LastIndexOfAny(array['.','+'])+1);
+      Error(local,location,"rule `"+name+"' does not allow it to "+use+(match(use) { | "lend" => " (give it to a call or a holder for a while)" | "move" => " (give it away)" | _ => "" }));
+    }
+  }
+
+  Access(local : LocalValue, location : Location, write : bool, whole : bool = true, path : list[string] = null, moving : bool = false) : void
+  {
+    unless(moving) RuleAllows(local,location,if(write) "write" else "read");
     mutable state;
     when (local != null && facts.TryGetValue(local, out state))
     {
@@ -1067,7 +1124,8 @@ internal sealed class OwnershipChecker
 
   Move(local : LocalValue, location : Location) : void
   {
-    Access(local, location, true);
+    Access(local, location, true, moving=true);
+    RuleAllows(local,location,"move");
     mutable state;
     when (local != null && facts.TryGetValue(local, out state))
     {
@@ -1645,6 +1703,7 @@ internal sealed class OwnershipChecker
           }
           Visit(rest);
           when (reachable) EscapeResult(rest);
+          Unspent(local,local.Location);
           EndBinding(local);
           node
         | TExpr.LocalRef(local) => Access(local, node.Location, false); node
@@ -1887,7 +1946,16 @@ internal sealed class OwnershipChecker
               if(getterSource!=null && Place(getterSource)!=null && Place(getterSource).Root!=null)
                 VisitPlaceOperands(receiver)
               else Visit(receiver);
+              // calling a function value whose rule counts its uses (`once', `must') uses it up
+              when (local != null && method.Name == "Apply" && Ownership.IdentitySource(receiver) : object == local
+                    && facts.ContainsKey(local) && facts[local].Policy != null
+                    && Counted(facts[local].Policy.Rule))
+                Move(local, node.Location);
             | TExpr.StaticRef(_, _ is IMethod, _) => ();
+            | TExpr.LocalRef(local) when facts.ContainsKey(local) && facts[local].Policy != null && Counted(facts[local].Policy.Rule) =>
+              // calling a function value whose rule counts its uses (`once', `must') uses it up
+              Visit(func);
+              Move(local, func.Location);
             | _ => Visit(func);
           }
           mutable argumentIndex=0;
@@ -1908,6 +1976,7 @@ internal sealed class OwnershipChecker
               def source=if(argumentPlace==null) Ownership.IdentitySource(argument.expr) else argumentPlace.Root;
               mutable state : OwnershipState=null;
               def known=source!=null && facts.TryGetValue(source,out state);
+              when(known && argument.kind==ParmKind.Normal) Fits(source,state,callPolicy,argument.expr.Location);
               if(argument.kind!=ParmKind.Normal)
                 Message.Error(argument.expr.Location,"an ownership argument cannot be ref or out");
               else if(callPolicy.Mode=="owned")
@@ -1944,6 +2013,7 @@ internal sealed class OwnershipChecker
               else
               {
                 def exclusive=callPolicy.Mode=="exclusive";
+                RuleAllows(source,argument.expr.Location,"lend");
                 Access(source,argument.expr.Location,exclusive);
                 when(exclusive && state.Policy.Mode=="shared")
                   Error(source,argument.expr.Location,"an exclusive borrow cannot be made from a shared borrow");
@@ -2257,6 +2327,7 @@ internal sealed class OwnershipChecker
       reachable = true;
       Visit(body);
       when(reachable) EscapeResult(body);
+      foreach(parameter in parameters ?? []) Unspent(parameter,parameter.Location);
     }
     foreach(access in exclusiveAccesses) access.Key.IsExclusiveStorageAccess=access.Value;
     foreach(selection in selections.Values)

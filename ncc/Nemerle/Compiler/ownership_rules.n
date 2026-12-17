@@ -1,0 +1,232 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// What an ownership rule permits, in parts: how long it lives, what it may be used for, whether others may hold it
+/// too, and how often it is used up.
+///
+///   rule Reader { live call;   use read, lend;              shared;    }   // `shared'
+///   rule Writer { live call;   use read, write, lend;       exclusive; }   // `exclusive'
+///   rule Owner  { live always; use read, write, lend, move; exclusive; }   // `owned'
+///   rule Frozen { live always; use read, lend;              shared;    }   // `immutable'
+///   rule Tx     { live always; use write, move;             exclusive; must; }
+///
+/// `live' is `call' (the call it is given to), `always', or a borrow's name (`live x', as `File[x]' names it), which
+/// may be written to last within another (`live x within y'). `use' lists read, write, lend (give it for a while: it
+/// comes back) and move (give it away). `many' (the default), `once' (used at most once) or `must' (used up, moved or
+/// disposed, exactly once before its life ends) counts its uses. The one-word rules are those combinations.
+public sealed class OwnershipRuleShape
+{
+  public Live : string;
+  public Within : string;
+  public Uses : list[string];
+  public Exclusive : bool;
+  public Count : string;
+  public this(live : string, within : string, uses : list[string], exclusive : bool, count : string)
+  { Live=live; Within=within; Uses=uses; Exclusive=exclusive; Count=count; }
+
+  public Reads : bool { get { Uses.Contains("read") } }
+  public Writes : bool { get { Uses.Contains("write") } }
+  public Lends : bool { get { Uses.Contains("lend") } }
+  public Moves : bool { get { Uses.Contains("move") } }
+
+  /// The mode the checks of one-word rules know it by.
+  public Mode : string
+  {
+    get
+    {
+      if(Moves) "owned"
+      else if(Live=="always" && !Writes && !Exclusive) "immutable"
+      else if(Exclusive) "exclusive"
+      else "shared"
+    }
+  }
+
+  /// Whether it says exactly what a one-word rule says.
+  public Plain : bool
+  {
+    get
+    {
+      def same(other : OwnershipRuleShape) : bool { Format()==other.Format() }
+      ["owned","shared","exclusive","immutable"].Exists(word=>same(OwnershipRules.Shape(word)))
+    }
+  }
+
+  public Format() : string
+  {
+    "live="+Live+(if(Within==null) "" else " within "+Within)+";use="+string.Join(",",Uses.ToArray())
+      +";"+(if(Exclusive) "exclusive" else "shared")+";"+Count
+  }
+}
+
+public module OwnershipRules
+{
+  public static Words : list[string]=["owned","shared","exclusive","immutable"];
+  static Order : list[string]=["read","write","lend","move"];
+
+  /// The parts a rule's metadata text names: a one-word rule, or the parts as `Format' writes them.
+  public Shape(text : string) : OwnershipRuleShape
+  {
+    match(text)
+    {
+      | null => null
+      | "owned" => OwnershipRuleShape("always",null,["read","write","lend","move"],true,"many")
+      | "shared" => OwnershipRuleShape("call",null,["read","lend"],false,"many")
+      | "exclusive" => OwnershipRuleShape("call",null,["read","write","lend"],true,"many")
+      | "immutable" => OwnershipRuleShape("always",null,["read","lend"],false,"many")
+      | _ =>
+        mutable live=null;
+        mutable within=null;
+        mutable uses=[];
+        mutable exclusive=false;
+        mutable count="many";
+        mutable valid=true;
+        foreach(part in text.Split(';'))
+        {
+          if(part.StartsWith("live="))
+          {
+            def value=part.Substring(5);
+            def at=value.IndexOf(" within ");
+            if(at>0) { live=value.Substring(0,at); within=value.Substring(at+8); } else live=value;
+          }
+          else if(part.StartsWith("use=")) foreach(word in part.Substring(4).Split(',')) when(word.Length>0) uses ::= word;
+          else if(part=="exclusive") exclusive=true
+          else if(part=="shared") exclusive=false
+          else if(part=="many" || part=="once" || part=="must") count=part
+          else valid=false;
+        }
+        if(!valid || live==null) null else OwnershipRuleShape(live,within,Order.Filter(word=>uses.Contains(word)),exclusive,count)
+    }
+  }
+
+  /// The mode of a rule's metadata text (null when it is no rule).
+  public Mode(text : string) : string
+  {
+    def shape=Shape(text);
+    if(shape==null) null else shape.Mode
+  }
+
+  /// A rule body as written, `live call; use read, lend; shared;' or one word: its metadata text, or an error.
+  public Parse(statements : list[list[string]]) : string * string
+  {
+    match(statements)
+    {
+      | [[word]] when Words.Contains(word) => (word,null)
+      | _ =>
+        mutable live=null;
+        mutable within=null;
+        mutable uses=null;
+        mutable sharing=null;
+        mutable count=null;
+        mutable error=null;
+        def fail(message : string) : void { when(error==null) error=message; }
+        foreach(statement in statements)
+          match(statement)
+          {
+            | [] => ();
+            | "live" :: rest =>
+              when(live!=null) fail("a rule says `live' once");
+              match(rest)
+              {
+                | [name] => live=name
+                | [name,"within",outer] => live=name; within=outer;
+                | _ => fail("expected `live call;', `live always;', `live x;' or `live x within y;'")
+              }
+              when(live=="always" && within!=null) fail("`live always' lasts within nothing else");
+              when(live=="call" && within!=null) fail("`live call' lasts for its call: name a borrow to say `within'");
+            | "use" :: rest =>
+              when(uses!=null) fail("a rule says `use' once");
+              when(rest.IsEmpty) fail("`use' lists at least one of: read, write, lend, move");
+              foreach(word in rest)
+                unless(Order.Contains(word)) fail("`use' lists read, write, lend and move, not `"+word+"'");
+              uses=rest;
+            | ["shared"] | ["exclusive"] =>
+              when(sharing!=null) fail("a rule is either shared or exclusive");
+              sharing=statement.Head;
+            | ["many"] | ["once"] | ["must"] =>
+              when(count!=null) fail("a rule says one of many, once and must");
+              count=statement.Head;
+            | [word] when Words.Contains(word) => fail("`"+word+"' is a whole rule: a rule is exactly one of owned, shared, exclusive and immutable, or written in parts");
+            | other => fail("unexpected `"+string.Join(" ",other.ToArray())+"' in a rule: a rule is exactly one of owned, shared, exclusive and immutable, or its parts: live, use, shared or exclusive, and many, once or must");
+          }
+        // (the first problem is the one reported)
+        when(live==null) fail("a rule says how long it lives: `live call;', `live always;' or `live x;'");
+        when(uses==null) fail("a rule says what it may be used for: `use read;', with write, lend and move as it needs");
+        when(sharing==null) fail("a rule says whether others may hold it too: `shared;' or `exclusive;'");
+        if(error!=null) (null,error)
+        else
+        {
+          def shape=OwnershipRuleShape(live,within,Order.Filter(word=>uses.Contains(word)),sharing=="exclusive",count ?? "many");
+          if(shape.Writes && !shape.Exclusive) (null,"a shared rule only reads: others may hold it too, so writing needs `exclusive'")
+          else if(shape.Count!="many" && !shape.Moves && shape.Count=="must") (null,"`must' needs `move': it is used up by moving it or disposing of it")
+          else if(shape.Moves && shape.Live=="call") (null,"`move' gives it away for good: it lives `always' (or as long as a borrow)")
+          else if(shape.Moves && !shape.Exclusive) (null,"a rule that moves is `exclusive': one holder gives it away")
+          else (shape.Format(),null)
+        }
+    }
+  }
+}
+
+/// The parts of the rule a binding names, by the rule's full name (one compilation's).
+public module OwnershipRuleShapes
+{
+  shapes : System.Runtime.CompilerServices.ConditionalWeakTable[Nemerle.Compiler.manager_class.ManagerClass,SCG.Dictionary[string,OwnershipRuleShape]]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public Of(rule : string) : OwnershipRuleShape
+  {
+    when(rule==null) return null;
+    def manager=Nemerle.Compiler.manager_class.ManagerClass.Instance;
+    def known=shapes.GetValue(manager,_=>SCG.Dictionary());
+    lock(known)
+    {
+      mutable found;
+      when(known.TryGetValue(rule,out found)) return found;
+    }
+    def text=try { Text(manager,rule) } catch { | _ is System.Exception => null };
+    def result=OwnershipRules.Shape(text);
+    lock(known) known[rule]=result;
+    result
+  }
+
+  static Path(rule : string) : list[string]
+  {
+    mutable parts=[];
+    foreach(part in rule.Replace('+','.').Split('.')) parts ::= part;
+    parts.Rev()
+  }
+
+  static Text(manager : Nemerle.Compiler.manager_class.ManagerClass, rule : string) : string
+  {
+    def info=match(manager.CoreEnv.LookupType(Path(rule))) { | Some(info) => info | _ => null };
+    when(info==null) return null;
+    mutable text : string=null;
+    match(info)
+    {
+      | builder is Nemerle.Compiler.type_builder.TypeBuilder =>
+        match(manager.CoreEnv.LookupType(["Nemerle","Internal","OwnershipRuleAttribute"]))
+        {
+          | Some(marker) =>
+            foreach((_,arguments) in builder.GetModifiers().FindAttributesWithArgs(marker,builder.GlobalEnv))
+              match(arguments) { | [PExpr.Literal(Literal.String(found))] => text=found | _ => () }
+          | _ => ();
+        }
+      | _ =>
+        foreach(attribute in info.SystemType.GetCustomAttributesData())
+          when((attribute.AttributeType.FullName ?? "").Replace('+','.')=="Nemerle.Internal.OwnershipRuleAttribute"
+               && attribute.ConstructorArguments.Count==1)
+            match(attribute.ConstructorArguments[0].Value) { | found is string => text=found | _ => () }
+    }
+    text
+  }
+
+  /// Whether the rule allows a use (`read', `write', `lend', `move'); a binding with no known rule allows all.
+  public Allows(rule : string, use : string) : bool
+  {
+    def shape=Of(rule);
+    shape==null || shape.Uses.Contains(use)
+  }
+}
