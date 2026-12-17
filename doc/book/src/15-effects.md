@@ -408,8 +408,51 @@ System.Console.WriteLine(Answer());
 The first continuation produces 2; the second produces 3. The clause adds those
 results. This copies continuation control state, not the outside world: IO and
 access to explicitly shared mutable cells can happen again on each branch.
-Live affine or exclusive bindings cannot be duplicated by a multishot
-continuation; ownership checking rejects such captures.
+
+### Owned values and `resume[Owner]`
+
+A value that is still owned at a `perform` belongs to the rest of the computation, as
+it does to a closure that captures it. So the handler owns `resume`:
+
+```nemerle
+rule Owner { owned; }
+effect Ask { def ask():int; }
+
+class File : System.IDisposable
+{
+  public Read(n : int) : int { System.Console.WriteLine("read"); n }
+  public Dispose() : void { System.Console.WriteLine("closed"); }
+}
+
+Work() : int
+{
+  let file[Owner] : File = File();
+  def n = perform Ask.ask();
+  file.Read(n)
+}
+
+System.Console.WriteLine(handle { Work() } with { Ask.ask(resume[Owner]) => resume(42) });
+System.Console.WriteLine(handle { Work() } with { Ask.ask(resume[Owner]) => 0 });
+```
+
+```text
+read
+closed
+42
+closed
+0
+```
+
+Calling an owned `resume` uses it up: a second call on the same path, a call in a loop,
+or keeping it for later is an error. When it is never called, the value is cleaned up.
+With a plain `resume`, which may be called many times, a value held across the operation
+is an error at the place that holds it. The compiler follows this through calls and
+libraries. Where a caller cannot know it (a function value, an interface or an overridden
+method), holding an owned value across an operation is an error. All operations of one
+effect that a handler answers are owned together.
+
+An `async` function or an iterator handles the effects of its body itself; it cannot leave
+them to its caller.
 
 A clause may return without calling `resume`, abandoning the remaining body:
 

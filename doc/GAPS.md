@@ -85,8 +85,9 @@ it violates the type system, the same way generic types were "not here yet" befo
   they are. Open: borrow rules on function types, ownership-qualified results across suspension, and types that store
   a borrow beyond the sealed classes accepted today. General lifetime relationships are not planned. Keep ownership
   opt-in through policies and leave managed memory with the CLR.
-- **Owned values and handlers.** An owned value that is live across a `perform` is rejected, also when every handler
-  resumes at most once. A value owned by an `async` function that never resumes is not disposed of.
+- **Owned values and handlers.** A handler takes them with `resume[Owner]`, which is called at most once. Open: a
+  function value or an interface method that holds one across an effect it leaves to its caller. An `async` function
+  cannot leave an effect to its caller at all. A value held across an `await` whose task never ends is not disposed of.
 - **Flix-inspired regions.** Named regions cover fresh scalar arrays, loops and branches, and helpers that read, write
   or allocate in the caller's region and return the array. Open: storage other than scalar arrays, allocating with `@`
   inside a loop body or a local function, and `State(r)` as an effect of its own. Today it is a checked label for
