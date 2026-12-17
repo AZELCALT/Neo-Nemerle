@@ -85,8 +85,10 @@ it violates the type system, the same way generic types were "not here yet" befo
   they are. Function types lend their arguments by rule, `(x[Reader]:File) -> int`; handing ownership through one (`x[Owner]`) is
   open. Types store a borrow with `File[x]` fields
   (`struct LineReader[x]`), checked in the function that has the holder and kept in libraries; a borrow reached
-  through another name the function cannot see (a field that also refers to the object) is not tracked. General
-  lifetime relationships are not planned. Keep ownership opt-in through policies and leave managed memory with the
+  through another name the function cannot see (a field that also refers to the object) is not tracked. Rules are
+  written in parts, `rule Tx { live always; use write, move; exclusive; must; }`: how long (`live call`, `always`, a
+  borrow `x`, `x within y`), what for (read, write, lend, move), shared or exclusive, and how often (many, once,
+  must). Lifetimes are written only where a borrow is held, as `live x within y`. Keep ownership opt-in through policies and leave managed memory with the
   CLR.
 - **Owned values and handlers.** A handler takes them with `resume[Owner]`, which is called at most once. Open: a
   function value or an interface method that holds one across an effect it leaves to its caller. An `async` function

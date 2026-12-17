@@ -197,8 +197,9 @@ The next section covers the policies (`owned`, `shared`, `exclusive`, `immutable
 
 ## Ownership-qualified locals
 
-A `rule` gives a name to one ownership policy. Its body contains exactly one of
-`owned;`, `shared;`, `exclusive;`, or `immutable;`. A `let` uses that rule on a local binding
+A `rule` gives a name to one ownership policy. Its body is one of
+`owned;`, `shared;`, `exclusive;`, or `immutable;`, or the policy's parts (see
+[Rules in parts](#rules-in-parts)). A `let` uses that rule on a local binding
 and always states a fixed type:
 
 ```nemerle
@@ -385,6 +386,96 @@ the sharing bound just because their element types are immutable. Generic
 forwarders need their own proof, such as a matching bound. Compiled libraries
 carry these requirements in metadata. Publish an ordinary CLR wrapper that
 satisfies the bound for any concrete types it exposes to C#.
+
+### Rules in parts
+
+A rule can also be written as its parts: how long it lives, what it may be used
+for, whether others may hold it too, and how often it is used up.
+
+| Part | Values |
+| --- | --- |
+| `live` | `call` (the call it is given to), `always`, or a borrow's name, `live x`, as `File[x]` names it; `live x within y` |
+| `use` | `read`, `write`, `lend` (give it to a call or a holder for a while), `move` (give it away) |
+| sharing | `shared` or `exclusive` |
+| count | `many` (the default), `once` (used up at most once), `must` (given away exactly once before its scope ends) |
+
+The one-word rules are these combinations:
+
+| Rule | Parts |
+| --- | --- |
+| `owned` | `live always; use read, write, lend, move; exclusive;` |
+| `shared` | `live call; use read, lend; shared;` |
+| `exclusive` | `live call; use read, write, lend; exclusive;` |
+| `immutable` | `live always; use read, lend; shared;` |
+
+A rule allows only the uses it lists. A binding given to a parameter must allow
+all the parameter's rule asks for:
+
+```nemerle
+rule Mine { live always; use read, write, lend, move; exclusive; }
+rule Fill { live call; use write; exclusive; }
+
+Set(a[Fill] : array[int]) : void { a[0] = 42; }
+
+Run() : void {
+  let values[Mine] : array[int] = array[0];
+  Set(values);
+  System.Console.WriteLine(values[0]);
+}
+Run();
+```
+
+```text
+42
+```
+
+`must` is a linear value: it is not left to its scope, so it is given away on
+every path, as a transaction that is committed or rolled back. Calling a function
+value whose rule is `once` or `must` uses it up:
+
+```nemerle
+rule Tx { live always; use read, write, lend, move; exclusive; must; }
+rule Owner { owned; }
+class Log { public mutable N : int; }
+
+Commit(t[Owner] : Log) : int { t.N }
+
+Run() : void {
+  let t[Tx] : Log = Log();
+  t.N = 42;
+  System.Console.WriteLine(Commit(t));
+}
+Run();
+```
+
+```text
+42
+```
+
+`live x within y` says what is borrowed as `y` may be held as `x`. With it, a
+function may return or store a `y` borrow as its `x` borrow, and its callers keep
+both borrowed:
+
+```nemerle
+class File { public mutable N : int; }
+rule Owner { owned; }
+rule In { live x within y; use read, lend; shared; }
+
+Pick(a[In] : File[x], b : File[y]) : File[x] { b }
+
+Run() : void {
+  let a[Owner] : File = File();
+  def b = File();
+  b.N = 42;
+  def r = Pick(a, b);
+  System.Console.WriteLine(r.N);
+}
+Run();
+```
+
+```text
+42
+```
 
 ### Immutable policies
 

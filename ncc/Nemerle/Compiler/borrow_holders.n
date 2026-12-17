@@ -20,8 +20,23 @@ internal sealed class BorrowSignature
 {
   public Parameters : list[list[string]];
   public Result : list[string];
+  /// `x within y' (a rule's `live x within y'): what is borrowed as y may be held as x.
+  public mutable Within : list[string*string]=[];
   public this(parameters : list[list[string]], result : list[string]) { Parameters=parameters; Result=result; }
   public Any : bool { get { !Result.IsEmpty || Parameters.Exists(fun(labels : list[string]) { !labels.IsEmpty }) } }
+  /// Whether what is borrowed as `inner' may be held as `outer' (the same borrow, or `outer within inner', in steps).
+  public Covers(outer : string, inner : string) : bool
+  {
+    mutable seen=[outer];
+    mutable next=[outer];
+    while(!next.IsEmpty)
+    {
+      def at=next.Head; next=next.Tail;
+      when(at==inner) return true;
+      foreach((x,y) in Within) when(x==at && !seen.Contains(y)) { seen ::= y; next ::= y; }
+    }
+    false
+  }
   public Parameter(index : int) : list[string] { if(index<Parameters.Length) Parameters.Nth(index) else [] }
   public Format() : string
   {
@@ -29,6 +44,7 @@ internal sealed class BorrowSignature
     def parts=SCG.List();
     foreach(labels in Parameters) { parts.Add("p"+index.ToString()+"="+BorrowSignature.Join(labels,",")); index++; }
     parts.Add("r="+BorrowSignature.Join(Result,","));
+    unless(Within.IsEmpty) parts.Add("w="+string.Join(",",Within.Map((x,y)=>x+">"+y).ToArray()));
     string.Join(";",parts)
   }
   public static Join(items : list[string], separator : string) : string { string.Join(separator,items.ToArray()) }
@@ -45,16 +61,22 @@ internal sealed class BorrowSignature
   {
     mutable parameters=[];
     mutable result=[];
+    mutable within=[];
     foreach(part in text.Split(';'))
     {
       def equals=part.IndexOf('=');
       when(equals>0)
       {
         def labels=Words(part.Substring(equals+1));
-        if(part.StartsWith("r=")) result=labels else when(part.StartsWith("p")) parameters ::= labels;
+        if(part.StartsWith("r=")) result=labels
+        else if(part.StartsWith("w="))
+          foreach(pair in labels) { def at=pair.IndexOf('>'); when(at>0) within ::= (pair.Substring(0,at),pair.Substring(at+1)); }
+        else when(part.StartsWith("p")) parameters ::= labels;
       }
     }
-    BorrowSignature(parameters.Rev(),result)
+    def signature=BorrowSignature(parameters.Rev(),result);
+    signature.Within=within.Rev();
+    signature
   }
 }
 
@@ -98,7 +120,16 @@ internal sealed class BorrowHolders
     {
       | builder is MethodBuilder =>
         def header=builder.Header;
-        BorrowSignature(header.Parameters.Map(parameter=>BorrowTypes.LabelsAt(parameter.TypeLocation) ?? []),BorrowTypes.LabelsAt(header.ReturnTypeLocation) ?? [])
+        def signature=BorrowSignature(header.Parameters.Map(parameter=>BorrowTypes.LabelsAt(parameter.TypeLocation) ?? []),BorrowTypes.LabelsAt(header.ReturnTypeLocation) ?? []);
+        // `live x within y' in a parameter's rule
+        foreach(parameter in header.Parameters)
+        {
+          def policy=if(parameter.decl==null) null else parameter.decl.BindingOwnership;
+          def shape=if(policy==null) null else Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(policy.Rule);
+          when(shape!=null && shape.Within!=null && !signature.Within.Contains((shape.Live,shape.Within)))
+            signature.Within=signature.Within+[(shape.Live,shape.Within)];
+        }
+        signature
       | _ =>
         mutable found=BorrowSignature([],[]);
         match(manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowSignatureAttribute"]))
@@ -114,7 +145,9 @@ internal sealed class BorrowHolders
         }
         found
     };
-    lock(signatures) signatures[method]=result;
+    // (kept once the parameters' rules are known)
+    def settled=match(method) { | builder is MethodBuilder => builder.Header.Parameters.ForAll(parameter=>parameter.decl!=null) | _ => true };
+    when(settled) lock(signatures) signatures[method]=result;
     result
   }
 
@@ -241,6 +274,19 @@ internal sealed class BorrowHolders
     foreach(parameter in parameters)
     {
       def labels=signature.Parameter(index);
+      // a rule that lives as long as a borrow (`live x') is on a parameter borrowed as it
+      def policy=if(parameter.decl==null) null else parameter.decl.BindingOwnership;
+      def shape=if(policy==null) null else Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(policy.Rule);
+      when(shape!=null && shape.Live!="call" && shape.Live!="always" && !labels.Contains(shape.Live))
+      {
+        def rule=policy.Rule.Substring(policy.Rule.LastIndexOfAny(array['.','+'])+1);
+        Message.Error(parameter.Location,"rule `"+rule+"' lives as long as borrow `"+shape.Live+"': write the parameter's type with it, as `"+parameter.Name+" : T["+shape.Live+"]'");
+      }
+      when(shape!=null && shape.Within!=null && !signature.Parameters.Exists(given=>given.Contains(shape.Within)) && !signature.Result.Contains(shape.Within))
+      {
+        def rule=policy.Rule.Substring(policy.Rule.LastIndexOfAny(array['.','+'])+1);
+        Message.Error(parameter.Location,"rule `"+rule+"' lasts within borrow `"+shape.Within+"', which this signature does not name");
+      }
       when(!labels.IsEmpty || HolderType(parameter.ty)!=null) borrowed[parameter.decl]=BorrowFacts(labels,[]);
       index++;
     }
@@ -299,7 +345,7 @@ internal sealed class BorrowHolders
                 foreach(argument in arguments)
                 {
                   def labels=callSignature.Parameter(at);
-                  when(!labels.IsEmpty && (callee.IsConstructor || labels.Exists(label=>callSignature.Result.Contains(label))))
+                  when(!labels.IsEmpty && (callee.IsConstructor || labels.Exists(label=>callSignature.Result.Exists(held=>callSignature.Covers(held,label)))))
                   {
                     def inner=facts(argument.expr);
                     if(inner!=null) result=result.Merge(inner)
@@ -508,7 +554,7 @@ internal sealed class BorrowHolders
       {
         if(!found.Origins.IsEmpty)
           Message.Error(value.Location,name(value)+" "+describe(found)+" and cannot be returned: name the borrow in the parameter and the result, `f:File[x]' and `R[x]'")
-        else unless(found.Labels.ForAll(label=>signature.Result.Contains(label)))
+        else unless(found.Labels.ForAll(label=>signature.Result.Exists(held=>signature.Covers(held,label))))
           Message.Error(value.Location,name(value)+" "+describe(found)+" and cannot be returned: the result does not name it")
       }
     }
@@ -559,7 +605,7 @@ internal sealed class BorrowHolders
               def valid=method.IsConstructor && self(receiver) && match(Ownership.Strip(value))
               {
                 | TExpr.LocalRef(source) => parameters.Exists(parameter=>parameter.decl.Equals(source))
-                    && FieldLabels(field).ForAll(label=>borrowed.ContainsKey(source) && borrowed[source].Labels.Contains(label))
+                    && FieldLabels(field).ForAll(label=>borrowed.ContainsKey(source) && borrowed[source].Labels.Exists(given=>signature.Covers(label,given)))
                 | _ => false
               };
               unless(valid)
