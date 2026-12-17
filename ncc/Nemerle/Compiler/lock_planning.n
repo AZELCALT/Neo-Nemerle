@@ -1,0 +1,236 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.local_value;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG=System.Collections.Generic;
+
+// What an automatic lock is taken on, as code can name it.
+internal variant LockRoot
+{
+  | Local { value : LocalValue }
+  | This
+  | Owner { name : string; type : TExpr }
+  // what the caller's references point into
+  | Incoming
+
+  internal Same(other : LockRoot) : bool
+  {
+    match((this,other))
+    {
+      | (Local(a),Local(b)) => a.Equals(b)
+      | (This,This) | (Incoming,Incoming) => true
+      | (Owner(a,_),Owner(b,_)) => a==b
+      | _ => false
+    }
+  }
+}
+
+// The locks a stretch of code may still take before it lets go of them all. `Unknown': also some that nothing in scope
+// there names (an object read from another, the elements of a loop).
+internal sealed class LockSet
+{
+  internal Roots : list[LockRoot];
+  internal Unknown : bool;
+  internal static Empty : LockSet=LockSet([],false);
+  internal static Any : LockSet=LockSet([],true);
+  internal this(roots : list[LockRoot], unknown : bool) { Roots=roots; Unknown=unknown; }
+
+  internal Has(root : LockRoot) : bool { Roots.Exists(known=>known.Same(root)) }
+  internal Add(root : LockRoot) : LockSet
+  {
+    if(root==null) LockSet(Roots,true) else if(Has(root)) this else LockSet(root::Roots,Unknown)
+  }
+  internal Without(root : LockRoot) : LockSet { LockSet(Roots.Filter(known => !known.Same(root)),Unknown) }
+  internal Join(other : LockSet) : LockSet
+  {
+    mutable result=if(other.Unknown && !Unknown) LockSet(Roots,true) else this;
+    foreach(root in other.Roots) result=result.Add(root);
+    result
+  }
+  internal Covers(other : LockSet) : bool { (Unknown || !other.Unknown) && other.Roots.ForAll(Has) }
+  // Before `local' gets its value, its lock is that of what it is given.
+  internal Given(local : LocalValue, value : LockRoot) : LockSet
+  {
+    def root=LockRoot.Local(local);
+    if(Has(root)) Without(root).Add(value) else this
+  }
+}
+
+// Two threads that take the same locks in different orders wait for each other forever. So a stretch of code that may
+// hold several takes them all where it starts, before it has read or written anything: there it can let go of them and
+// start again without losing anything. This finds, going backwards from each `End', what each `Touch' may still be
+// followed by.
+internal sealed class LockPlanner
+{
+  guard : LocalValue;
+  plans : SCG.Dictionary[TExpr,LockSet]=SCG.Dictionary.[TExpr,LockSet](SCG.ReferenceEqualityComparer.Instance);
+  labels : SCG.Dictionary[int,LockSet]=SCG.Dictionary();
+  mutable handlers : LockSet=LockSet.Empty;
+  mutable grew : bool;
+
+  internal this(guard : LocalValue) { this.guard=guard; }
+
+  internal Plan(body : TExpr) : void
+  {
+    do { grew=false; _=Before(body,LockSet.Empty) } while(grew);
+  }
+
+  internal After(touch : TExpr) : LockSet
+  {
+    mutable plan;
+    if(plans.TryGetValue(touch,out plan)) plan else LockSet.Any
+  }
+
+  // The name of the guard's method that `call' calls, else null.
+  internal GuardCall(call : TExpr) : string
+  {
+    match(call)
+    {
+      | TExpr.Call(TExpr.MethodRef(TExpr.LocalRef(local),method,_,_),_,_) when local.Equals(guard) => method.Name
+      | _ => null
+    }
+  }
+
+  internal static Takes(name : string) : bool { name=="Touch" || name=="TouchType" || name=="TouchIndirect" }
+
+  internal static RootOf(value : TExpr) : LockRoot
+  {
+    match(value)
+    {
+      | TExpr.LocalRef(local) => LockRoot.Local(local)
+      | TExpr.This => LockRoot.This()
+      | TExpr.TypeConversion(inner,_,ConversionKind.UpCast,_) | TExpr.DebugInfo(inner,_) => RootOf(inner)
+      | TExpr.MacroEnvelope(_,_,inner,_) => RootOf(inner)
+      | _ => null
+    }
+  }
+
+  internal static TouchedBy(name : string, arguments : list[Parm]) : LockRoot
+  {
+    match((name,arguments))
+    {
+      | ("TouchIndirect",_) => LockRoot.Incoming()
+      | ("TouchType",[argument]) =>
+        match(argument.expr) { | TExpr.TypeOf(type) => LockRoot.Owner(type.Fix().ToString(),argument.expr) | _ => null }
+      | (_,[argument]) => RootOf(argument.expr)
+      | _ => null
+    }
+  }
+
+  Record(touch : TExpr, after : LockSet) : void
+  {
+    mutable known;
+    if(plans.TryGetValue(touch,out known))
+    { unless(known.Covers(after)) { plans[touch]=known.Join(after); grew=true } }
+    else { plans[touch]=after; grew=true }
+  }
+
+  All(values : list[TExpr], after : LockSet) : LockSet { values.FoldRight(after,Before) }
+
+  // An exception may come before or after an assignment in `body'.
+  Anywhere(handler : LockSet, body : TExpr) : LockSet
+  {
+    mutable result=handler;
+    unless(handler.Roots.IsEmpty)
+      Nemerle.Compiler.expr_walker.ExprWalker().Walk(body,info=>
+        match(info.Node)
+        {
+          | TExpr.Assign(TExpr.LocalRef(local),_) | TExpr.DefValIn(local,_,_) => result=result.Given(local,null)
+          | TExpr.MultipleAssign(assigned) => foreach((local,_) in assigned) result=result.Given(local,null)
+          | _ => ()
+        });
+    result
+  }
+
+  Protected(body : TExpr, after : LockSet, handler : LockSet) : LockSet
+  {
+    def outer=handlers;
+    handlers=Anywhere(handler,body);
+    try { Before(body,after) } finally { handlers=outer }
+  }
+
+  Opaque(value : TExpr) : bool
+  {
+    mutable found=false;
+    Nemerle.Compiler.expr_walker.ExprWalker().Walk(value,info=>
+      match(info.Node)
+      {
+        | TExpr.Label | TExpr.Goto => found=true
+        | node is TExpr when GuardCall(node)!=null => found=true
+        | _ => ()
+      });
+    found
+  }
+
+  // The locks that may be taken from the start of `value' on, when those of `after' may be once it is done.
+  Before(value : TExpr, after : LockSet) : LockSet
+  {
+    match(value)
+    {
+      | null => after
+      | TExpr.Call(function,arguments,_) =>
+        match(GuardCall(value))
+        {
+          | "End" => LockSet.Empty
+          | name when name!=null && Takes(name) =>
+            def rest=after.Join(handlers);
+            Record(value,rest);
+            rest.Add(TouchedBy(name,arguments))
+          | _ => Before(function,All(arguments.Map(argument=>argument.expr),after))
+        }
+      | TExpr.Assign(TExpr.LocalRef(local),source) => Before(source,after.Given(local,RootOf(source)))
+      | TExpr.Assign(target,source) => Before(target,Before(source,after))
+      | TExpr.DefValIn(local,initial,body) => Before(initial,Before(body,after).Given(local,RootOf(initial)))
+      | TExpr.Sequence(first,second) => Before(first,Before(second,after))
+      | TExpr.If(condition,yes,no,_,_) => Before(condition,Before(yes,after).Join(Before(no,after)))
+      | TExpr.Switch(selected,fallback,cases) =>
+        mutable all=match(fallback) { | Some(body) => Before(body,after) | None => after };
+        foreach((_,body) in cases) all=all.Join(Before(body,after));
+        Before(selected,all)
+      | TExpr.Label(id,body) =>
+        def entry=Before(body,after);
+        mutable known;
+        unless(labels.TryGetValue(id,out known)) known=LockSet.Empty;
+        unless(known.Covers(entry)) { labels[id]=known.Join(entry); grew=true }
+        entry.Join(known)
+      | TExpr.Goto(id,_) =>
+        mutable known;
+        if(labels.TryGetValue(id,out known)) known else LockSet.Empty
+      | TExpr.Throw(thrown) => Before(thrown,handlers)
+      | TExpr.TryFinally(body,handler) =>
+        def last=Before(handler,after.Join(handlers));
+        Protected(body,last,last)
+      | TExpr.Try(body,cases) =>
+        mutable caught=handlers;
+        foreach(branch in cases)
+          match(branch)
+          {
+            | Try_case.Catch(local,handler) => caught=caught.Join(Before(handler,after).Given(local,null))
+            | Try_case.Fault(handler) => caught=caught.Join(Before(handler,after))
+            | Try_case.Filter(local,filter,handler) =>
+              caught=caught.Join(Before(filter,Before(handler,after)).Given(local,null))
+          };
+        Protected(body,after,caught)
+      | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_)
+      | TExpr.HasType(inner,_) | TExpr.FieldMember(inner,_) | TExpr.TupleIndexer(inner,_,_)
+      | TExpr.MethodRef(inner,_,_,_) => Before(inner,after)
+      | TExpr.ArrayIndexer(storage,indices) => Before(storage,All(indices,after))
+      | TExpr.Array(elements,sizes) => All(sizes,All(elements,after))
+      | TExpr.Tuple(elements) => All(elements,after)
+      | TExpr.LocalRef | TExpr.StaticRef | TExpr.This | TExpr.Literal | TExpr.OpCode => after
+      // (a part this does not follow takes nothing, or anything at any point)
+      | _ when Opaque(value) =>
+        Nemerle.Compiler.expr_walker.ExprWalker().Walk(value,info=>
+          match(info.Node)
+          {
+            | node is TExpr when Takes(GuardCall(node) ?? "") => Record(node,LockSet.Any)
+            | TExpr.Label(id,_) => labels[id]=LockSet.Any
+            | _ => ()
+          });
+        LockSet.Any
+      | _ => after
+    }
+  }
+}

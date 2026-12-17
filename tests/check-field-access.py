@@ -162,7 +162,7 @@ cases = [
      'mutable method=typeof(Probe).GetMethod("Update") :> System.Reflection.MethodInfo;'
      'mutable body=method.GetMethodBody() :> System.Reflection.MethodBody;'
      'foreach(local in body.LocalVariables) when((local.LocalType.FullName ?? "").Replace("+",".")=='
-     '"Nemerle.synchronization_runtime.SynchronizationSegment") count++;count;}}'
+     '"Nemerle.synchronization_runtime.SegmentGuard") count++;count;}}'
      'Probe.Update();System.Console.WriteLine(Aliased.Shared[0]);System.Console.WriteLine(Probe.Guards());',
      '43\n1', None),
 ]

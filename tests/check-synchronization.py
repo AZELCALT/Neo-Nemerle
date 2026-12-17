@@ -52,10 +52,11 @@ prelude = ('using Nemerle.Imperative; using System;\n'
            'private static GuardCount(method:System.Reflection.MethodInfo):int {mutable count=0; '
            'def body=method.GetMethodBody(); when(body==null) throw System.Exception("missing body"); '
            'foreach(local in body.LocalVariables) '
-           'when((local.LocalType.FullName ?? "").Replace("+",".")=="Nemerle.synchronization_runtime.SynchronizationSegment") count++; count}'
+           'when((local.LocalType.FullName ?? "").Replace("+",".")=="Nemerle.synchronization_runtime.SegmentGuard") count++; count}'
            '}\n')
 cases = [
     ('instance', 'def cell=Cell(); def Work():void {repeat(1000) cell.Value=cell.Value+1;} RunWorkers(Work); System.Console.WriteLine(cell.Value);', '4000'),
+    ('begins-while-one-runs', 'def cell=Cell(); mutable go=true; def Work():void {repeat(200000) cell.Value=cell.Value+1;} mutable threads:list[System.Threading.Thread]=[]; repeat(4) {def thread=System.Threading.Thread(Work); thread.Start(); threads=thread::threads; repeat(20000) cell.Value=cell.Value+1;} foreach(thread in threads) thread.Join(); _=go; System.Console.WriteLine(cell.Value);', '880000'),
     ('static', 'RunWorkers(Counter.Work); System.Console.WriteLine(Counter.Value);', '4000'),
     ('captured-cell', 'mutable value:int=0; def view=ref value; def Work():void {repeat(1000) view=view+1;} RunWorkers(Work); System.Console.WriteLine(value);', '4000'),
     ('array', 'def values=array[0]; def alias=values; def Work():void {repeat(1000) alias[0]=values[0]+1;} RunWorkers(Work); System.Console.WriteLine(values[0]);', '4000'),
@@ -295,6 +296,19 @@ if not a.case or 'clr-ref-return-order' in a.case:
                          capture_output=True, text=True, timeout=120)
     assert run.returncode == 0 and run.stdout.strip() == expected, (run.stdout, run.stderr)
     print('PASS: CLR ref-return evaluation order and reference stores as script', flush=True)
+
+if not a.case or 'lock-order' in a.case:
+    source = pathlib.Path(__file__).with_name('lock_order.n')
+    built = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(source), '-out:' + str(work / 'lock-order.exe'),
+                            '-target-references:' + str(tc / 'references'), '-no-color'], capture_output=True, text=True, timeout=180)
+    assert built.returncode == 0, built.stdout + built.stderr
+    shutil.copy2(tc / 'ncc.runtimeconfig.json', work / 'lock-order.runtimeconfig.json')
+    names = ['two known', 'move and sum', 'sum while moving', 'chain', 'ring', 'arrays', 'static', 'static total', 'caught']
+    wanted = sorted([name + ': exact' for name in names] + ['half-done moves seen: 0', 'taken outside a plan: 0'])
+    for _ in range(5):
+        run = subprocess.run(['dotnet', str(work / 'lock-order.exe')], capture_output=True, text=True, timeout=300)
+        assert run.returncode == 0 and sorted(run.stdout.split('\n')[:-1]) == wanted, (run.stdout, run.stderr)
+    print('PASS: threads using the same objects in opposite orders finish, with exact totals', flush=True)
 
 if not a.case or 'clr-ref-return-multicast' in a.case:
     # These CLR masks use the same public handoff/guard protocol as emitted
