@@ -452,6 +452,11 @@ Run();
 42
 ```
 
+A rule that is `live always` and `exclusive` is an owner; it gives its value away
+only when it lists `move`. Such a keeper of an ordinary (not disposable) type can
+be held across an effect whose handler resumes more than once; an owner that may
+move, is counted, or is disposed of by its scope needs `resume[Owner]`.
+
 `live x within y` says what is borrowed as `y` may be held as `x`. With it, a
 function may return or store a `y` borrow as its `x` borrow, and its callers keep
 both borrowed:

@@ -210,6 +210,7 @@ suites = [
     ('region-effects', ['check-region-effects.py', '--toolchain', T]),
     ('borrow-holders', ['check-borrow-holders.py', '--toolchain', T]),
     ('rule-parts', ['check-rule-parts.py', '--toolchain', T]),
+    ('function-contracts', ['check-function-contracts.py', '--toolchain', T]),
     ('corners', ['check-corners.py', '--toolchain', T, '--references', R]),
     ('index-range', ['check-index-range.py', '--toolchain', T]),
     ('dynamic', ['check-dynamic.py', '--toolchain', T, '--references', R]),

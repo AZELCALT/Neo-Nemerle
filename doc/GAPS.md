@@ -82,8 +82,8 @@ it violates the type system, the same way generic types were "not here yet" befo
 
 - **Rust-inspired borrow contracts.** Nemerle checks call-duration borrows and explicit result origins, and an owned
   value can be handed to an `async` function. Ownership is a policy on the variable, so generic types can be owned as
-  they are. Function types lend their arguments by rule, `(x[Reader]:File) -> int`; handing ownership through one (`x[Owner]`) is
-  open. Types store a borrow with `File[x]` fields
+  they are. Function types lend their arguments by rule, `(x[Reader]:File) -> int`, and carry a
+  whole contract, `fun(x[Owner] : File, a[Reader] : File) : File -> [a] \ IO`, handing ownership through them. Types store a borrow with `File[x]` fields
   (`struct LineReader[x]`), checked in the function that has the holder and kept in libraries; a borrow reached
   through another name the function cannot see (a field that also refers to the object) is not tracked. Rules are
   written in parts, `rule Tx { live always; use write, move; exclusive; must; }`: how long (`live call`, `always`, a

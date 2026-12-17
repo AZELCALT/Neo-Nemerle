@@ -208,6 +208,61 @@ internal sealed class OwnershipLowering
     }
   }
 
+  /// The parameters of a lambda or local function that it takes (`[Owner]') and disposes of.
+  OwnedParameters(function : TFunHeader) : list[LocalValue]
+  {
+    def policies=function.OwnershipPolicies;
+    if(policies==null) []
+    else
+    {
+      mutable result=[];
+      mutable index=0;
+      foreach(parameter in function.Parameters)
+      {
+        when(index<policies.Length && policies[index]!=null && policies[index].Mode=="owned"
+             && parameter.decl!=null && Ownership.NeedsCleanup(parameter.decl.Type))
+          result ::= parameter.decl;
+        index++;
+      }
+      result.Rev()
+    }
+  }
+
+  /// Whether a call through a function value or a local function gives an argument away (`(x[Owner] : File) -> int').
+  ValueConsumes(func : TExpr) : bool
+  {
+    def policies=Ownership.ValuePolicies(func);
+    policies!=null && System.Array.Exists(policies,policy=>policy!=null && policy.Mode=="owned")
+  }
+
+  /// A call through a function value that takes an argument: the caller no longer disposes of it once the arguments
+  /// are evaluated, as what the value calls takes it (the checker lets only such a function go there).
+  ValueTransferCall(call : TExpr.Call, owner : TFunHeader) : TExpr
+  {
+    def policies=Ownership.ValuePolicies(call.func);
+    mutable index=0;
+    mutable released=Void();
+    mutable saved=[];
+    mutable arguments=[];
+    foreach(argument in call.parms)
+    {
+      def local=NewLocal(owner,argument.expr.Type,"ownership_argument",false);
+      saved ::= (local,argument.expr);
+      arguments ::= Parm(argument.kind,Ref(local),argument.name,argument.required_type);
+      when(index<policies.Length && policies[index]!=null && policies[index].Mode=="owned")
+      {
+        def source=CapturedSource(argument.expr);
+        when(source!=null && flags.ContainsKey(source)) released=Sequence(released,SetFlag(flags[source],false));
+        released=Sequence(released,CommitMoves(argument.expr,owner));
+      }
+      index++;
+    }
+    mutable body : TExpr=Sequence(released,TExpr.Call(call.Location,call.Type,Rewrite(call.func,owner),arguments.Rev(),false));
+    foreach((local,expression) in saved)
+      body=TExpr.DefValIn(call.Type,local,Rewrite(expression,owner),body);
+    body
+  }
+
   TransferCall(call : TExpr.Call, method : IMethod, owner : TFunHeader) : TExpr
   {
     def runtime=TransferRuntime();
@@ -341,7 +396,20 @@ internal sealed class OwnershipLowering
           foreach (function in functions)
             match (function.body)
             {
-              | FunBody.Typed(child) => function.body = FunBody.Typed(Rewrite(child, function));
+              | FunBody.Typed(child) =>
+                // a lambda's or local function's `[Owner]' parameters: it has them, and disposes of what it keeps
+                def taken=OwnedParameters(function);
+                foreach(parameter in taken)
+                  flags[parameter]=NewLocal(function,ctx.Manager.InternalType.Boolean,"ownership_parameter_live",true,like=parameter);
+                mutable lowered=Rewrite(child, function);
+                foreach(parameter in taken.Rev())
+                {
+                  def flag=flags[parameter];
+                  function.uses_try_block=true;
+                  lowered=TExpr.DefValIn(lowered.Type,flag,TExpr.TrueLiteral(ctx.Manager),
+                    TExpr.TryFinally(lowered.Type,lowered,GuardedDrop(parameter,flag,function)));
+                }
+                function.body = FunBody.Typed(lowered);
               | _ => ();
             }
           foreach(function in functions)
@@ -429,6 +497,8 @@ internal sealed class OwnershipLowering
           ResultCall(call,contracts.CalledMethod(call.func),owner)
         | TExpr.Call as call when contracts.Consumes(contracts.CalledMethod(call.func)) =>
           TransferCall(call,contracts.CalledMethod(call.func),owner)
+        | TExpr.Call as call when contracts.CalledMethod(call.func)==null && ValueConsumes(call.func) =>
+          ValueTransferCall(call,owner)
         | _ => null;
       }
     })

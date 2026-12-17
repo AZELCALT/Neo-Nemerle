@@ -71,6 +71,11 @@ CASES = [
     ('fits-write','rule Peek { live always; use read, lend, move; exclusive; } rule Edit { live call; use read, write, lend; exclusive; } Set(a[Edit]:array[int]):void { a[0]=1; } Run():void { let x[Peek]:array[int]=array[0]; Set(x); } W(1);','!does not allow what parameter rule `Edit\' asks: write'),
     ('fits-ok','rule Mine { live always; use read, write, lend, move; exclusive; } rule Edit { live call; use read, write, lend; exclusive; } Set(a[Edit]:array[int]):void { a[0]=42; } Run():void { let x[Mine]:array[int]=array[0]; Set(x); W(x[0]); } Run();','42'),
     ('fits-read-from-write-only','rule Put { live always; use write, lend, move; exclusive; } rule Look { live call; use read, lend; shared; } Get(a[Look]:array[int]):int { a[0] } Run():void { let x[Put]:array[int]=array[0]; W(Get(x)); } W(1);','!asks: read'),
+    ('keeper-multishot','rule Keep { live always; use read, write, lend; exclusive; } effect Ask { def ask():int; } Work():int { let a[Keep]:array[int]=array[1]; def n=perform Ask.ask(); a[0]+=n; a[0] } Answer():int { handle { Work() } with { Ask.ask(resume) => resume(1)+resume(2) } } W(Answer());','6'),
+    ('owner-multishot','rule Owner { owned; } effect Ask { def ask():int; } Work():int { let a[Owner]:array[int]=array[1]; def n=perform Ask.ask(); a[0]+=n; a[0] } Answer():int { handle { Work() } with { Ask.ask(resume) => resume(1)+resume(2) } } W(Answer());','!take it as `resume[Owner]\''),
+    ('keeper-no-move','rule Keep { live always; use read, write, lend; exclusive; } effect Ask { def ask():int; } rule Owner { owned; } Take(a[Owner]:array[int]):int { a[0] } Run():void { let a[Keep]:array[int]=array[1]; W(Take(a)); } W(1);','!does not allow it to move'),
+    ('keeper-fresh','rule Keep { live always; use read, write, lend; exclusive; } effect Ask { def ask():int; } Run():void { let a[Keep]:array[int]=array[41]; a[0]+=1; W(a[0]); } Run();','42'),
+    ('keeper-disposable-multishot','rule Keep { live always; use read, write, lend; exclusive; } effect Ask { def ask():int; } class F : System.IDisposable { public Dispose():void { } } Work():int { let f[Keep]:F=F(); def n=perform Ask.ask(); _=f; n } Answer():int { handle { Work() } with { Ask.ask(resume) => resume(1)+resume(2) } } W(Answer());','!take it as `resume[Owner]\''),
 ]
 
 def ncc(path, out, *extra):

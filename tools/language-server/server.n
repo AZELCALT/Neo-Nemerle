@@ -1345,10 +1345,93 @@ public sealed class Server
     found
   }
 
+  static ContractWords : array[string] = array["live", "use", "within", "call", "always", "read", "write", "lend", "move",
+                                                "shared", "exclusive", "owned", "immutable", "many", "once", "must"];
+
+  /// The contract pieces of a text: rules (`rule Tx { ... }', `x[Owner]'), borrows (`-> [a]', `live x') and effects
+  /// (`\ IO', `\ {}'), outside comments and strings. Inside a function type written in a parameter,
+  /// `fun(x[Owner] : File) : int \ IO', a piece is `inner' (again plain one level further in).
+  public static ContractTokens(r : AnalysisResult) : SCG.List[int * int * int * int]
+  {
+    def text = r.Text;
+    def result = SCG.List.[int * int * int * int]();
+    def quoted = SCG.List.[int * int]();
+    foreach ((offset, length, kind) in r.Tokens)
+      when (kind == Legend.Comment || kind == Legend.String) quoted.Add((offset, offset + length));
+    def outside(at : int) : bool { !quoted.Exists(fun (q) { at >= q[0] && at < q[1] }) }
+    // the function types: `fun(' ... up to where its parameter ends, when no body follows
+    def ranges = SCG.List.[int * int]();
+    foreach (found :> Match in Regex.Matches(text, @"\bfun\s*\("))
+      when (outside(found.Index))
+      {
+        mutable at = found.Index + found.Length; mutable depth = 1;
+        while (at < text.Length && depth > 0) { match (text[at]) { | '(' | '[' => depth++ | ')' | ']' => depth-- | _ => () } at++ }
+        mutable stop = at; mutable level = 0; mutable body = false; mutable going = true;
+        while (going && stop < text.Length)
+        {
+          match (text[stop])
+          {
+            | '(' | '[' => level++
+            | ')' | ']' when level == 0 => going = false
+            | ')' | ']' => level--
+            | ',' | ';' | '=' when level == 0 => going = false
+            | '{' when level == 0 =>
+              // (braces after `\' are effects, others a body)
+              mutable back = stop - 1;
+              while (back > 0 && char.IsWhiteSpace(text[back])) back--;
+              if (text[back] == '\\') { mutable close = stop; while (close < text.Length && text[close] != '}') close++; stop = close }
+              else { body = true; going = false }
+            | _ => ()
+          }
+          when (going) stop++
+        }
+        unless (body) ranges.Add((found.Index, stop))
+      }
+    def add(offset : int, length : int, kind : int, declared : bool) : void
+    {
+      when (length > 0 && outside(offset))
+      {
+        mutable depth = 0;
+        foreach ((from, to) in ranges) when (offset >= from && offset < to) depth++;
+        result.Add((offset, length, kind, (if (declared) Legend.Declaration else 0) | (if (depth % 2 == 1) Legend.Inner else 0)))
+      }
+    }
+    // rules: the name where it is declared, and the parts of its body
+    def rules = SCG.HashSet.[string]();
+    foreach (found :> Match in Regex.Matches(text, @"\brule\s+([A-Z][A-Za-z0-9_]*)\s*\{([^}]*)\}"))
+    {
+      _ = rules.Add(found.Groups[1].Value);
+      add(found.Groups[1].Index, found.Groups[1].Length, Legend.Policy, true);
+      def body = found.Groups[2];
+      foreach (word :> Match in Regex.Matches(body.Value, @"[A-Za-z_][A-Za-z0-9_]*"))
+      {
+        def at = body.Index + word.Index;
+        if (Array.IndexOf(ContractWords, word.Value) >= 0) add(at, word.Length, Legend.Policy, false)
+        else add(at, word.Length, Legend.Borrow, false)   // (a borrow's name: `live x within y')
+      }
+    }
+    // `x[Owner]' before `:' (a parameter, a field, a `let'), and any declared rule in brackets (`resume[Owner]')
+    foreach (found :> Match in Regex.Matches(text, @"(?<=[A-Za-z0-9_]\s*)\[\s*([A-Z][A-Za-z0-9_]*)\s*\](?=\s*:|\s*\))"))
+      when (rules.Contains(found.Groups[1].Value) || Regex.IsMatch(text.Substring(found.Index + found.Length), @"^\s*:"))
+        add(found.Index, found.Length, Legend.Policy, false);
+    // `-> [a, b]': what a result borrows
+    foreach (found :> Match in Regex.Matches(text, @"->\s*\[[^\]\n]*\]"))
+      add(found.Index, found.Length, Legend.Borrow, false);
+    // `\ IO', `\ {IO, State}', `\ State(r) + Ask'
+    foreach (found :> Match in Regex.Matches(text, @"\\\s*(\{[^}\n]*\}|[A-Z][A-Za-z0-9_.]*(\([^)\n]*\))?(\s*[+&|-]\s*[A-Z][A-Za-z0-9_.]*(\([^)\n]*\))?)*)"))
+      add(found.Index, found.Length, Legend.Effect, false);
+    result
+  }
+
   SemanticTokens(r : AnalysisResult, path : string) : JsonNode
   {
     // the parse's tokens, cut where a name's meaning goes over them, then the names
-    def meanings = Meanings(r, path);
+    // contracts (rules, borrows, effects) go over what the names mean
+    def contracts = ContractTokens(r);
+    def meanings = SCG.List.[int * int * int * int]();
+    meanings.AddRange(contracts);
+    foreach ((m, ml, mk, mm) in Meanings(r, path))
+      unless (contracts.Exists(fun (c) { m < c[0] + c[1] && m + ml > c[0] })) meanings.Add((m, ml, mk, mm));
     def tokens = SCG.List.[int * int * int * int]();
     foreach ((offset, length, kind) in r.Tokens)
     {

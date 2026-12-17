@@ -41,7 +41,7 @@ CASES = [
     ('writer-to-plain','Run(f:File->int):int { f(File()) } W(Run(fun(x[Writer]:File) { x.N=9; 0 }));','!error'),
     ('reader-to-plain','Run(f:File->int):int { f(File()) } W(Run(fun(x[Reader]:File) { x.N+1 }));','2'),
     ('two-parameters','Run(f:(x[Reader]:File, n:int)->int):int { '+O+'f(file,10) } W(Run((x,n)=>x.N+n));','closed|11'),
-    ('owned-lambda','Run(f:(x[Owner]:File)->void):void { f(File()) } Run(x=>W(x.N));','!cannot take ownership'),
+    ('owned-lambda','Run(f:(x[Owner]:File)->void):void { f(File()) } Run(x=>W(x.N));','1|closed'),
     ('not-a-rule','Run(f:(x[int]:File)->int):int { 0 } W(1);','!ownership rule'),
     ('stored','Run(f:(x[Reader]:File)->int):int { def g:(x[Reader]:File)->int=f; '+O+'g(file) } W(Run(x=>x.N+1));','closed|2'),
     ('returned','Make():(x[Reader]:File)->int { fun(x[Reader]:File) { x.N+4 } } Run(f:(x[Reader]:File)->int):int { '+O+'f(file) } W(Run(Make()));','closed|5'),
