@@ -557,6 +557,29 @@ try:
     got = {w: kinds(macuri, mac, w) for w in ('if', 'else', 'foreach', 'printf', 'default', 'def', 'match')}
     check(all(got[w] == ['macro'] for w in ('if', 'else', 'foreach', 'printf', 'default')) and got['def'] == ['keyword'] and got['match'] == ['keyword'],
           'macros coloured as macros, keywords as keywords: %s' % got)
+    # contracts have colours of their own: rules, borrows and effects, and the ones of a function type written in a
+    # parameter are `inner', so each contract stands apart from the one around it
+    con = ('rule Owner { owned; }\nrule In { live x within y; use read, lend; shared; }\nclass File { public N : int; }\n'
+           'Run(f : fun(x[Owner] : File) : int \\ IO, file[Owner] : File) : int \\ IO { f(file) }\n'
+           'Pick(f : fun(a[In] : File) : File -> [a]) : int { 0 }\n')
+    (more / 'contracts.n').write_text(con)
+    conuri = (more / 'contracts.n').as_uri()
+    c.notify('textDocument/didOpen', {'textDocument': {'uri': conuri, 'languageId': 'nemerle', 'version': 1, 'text': con}})
+    mods = caps['semanticTokensProvider']['legend']['tokenModifiers']
+    def contract(needle, nth=0):
+        data = c.request('textDocument/semanticTokens/full', {'textDocument': {'uri': conuri}})['data']
+        line = 0; char = 0; at = position(con, offset_of(con, needle, nth))
+        for i in range(0, len(data), 5):
+            dl, dc, length, kind, bits = data[i:i + 5]
+            line += dl; char = dc if dl else char + dc
+            if line == at[0] and char <= at[1] < char + length:
+                return legend[kind] + ''.join('.' + m for b, m in enumerate(mods) if bits & (1 << b))
+        return None
+    got = {w: contract(n, k) for w, n, k in [('rule', 'Owner {', 0), ('part', 'within', 0), ('label', 'y;', 0), ('inner', '[Owner] : File) : int', 0),
+           ('outer', '[Owner] : File) : int \\ IO {', 0), ('inner effect', '\\ IO, file', 0), ('outer effect', '\\ IO {', 0), ('origins', '-> [a]', 0)]}
+    check(got == {'rule': 'policy.declaration', 'part': 'policy', 'label': 'borrow', 'inner': 'policy.inner', 'outer': 'policy',
+                  'inner effect': 'effect.inner', 'outer effect': 'effect', 'origins': 'borrow.inner'},
+          'contracts coloured as rules, borrows and effects, inner ones apart: %s' % got)
     c.request('shutdown', None); c.notify('exit', None)
     print('PASS: signature help, document highlight, workspace symbols, inlay hints and tokens by meaning (Nemerle and Nitra)')
 finally:

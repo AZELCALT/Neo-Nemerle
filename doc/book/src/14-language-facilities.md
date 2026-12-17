@@ -129,8 +129,58 @@ closed
 A lambda that keeps its argument (`x => { saved = x; 0 }`) is an error there,
 and so is a plain `File -> int` value. A function that only reads may go where
 an exclusive borrow is lent, and a plain function type accepts a function that
-only reads. Interfaces, overrides and libraries keep the rules. A function type
-cannot take ownership of its argument (`x[Owner]`) yet.
+only reads. Interfaces, overrides and libraries keep the rules.
+
+A function type can carry a whole contract, written like a declaration without
+a name or a body: `fun(x[Owner] : File) : int \ IO`. A call through it gives an
+`[Owner]` argument away, so the caller no longer has it, and what goes there
+takes it and disposes of it. Its result borrows the parameters `-> [...]` names,
+and its effect bounds the function that goes there. Without `: R` the result is
+`void`:
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+class File : System.IDisposable
+{
+  public mutable N : int = 1;
+  public Dispose() : void { System.Console.WriteLine("closed"); }
+}
+
+Give(f : fun(x[Owner] : File) : int) : int
+{
+  let file[Owner] : File = File();
+  f(file)
+}
+
+Pick(f : fun(a[Reader] : File, b[Reader] : File) : File -> [a]) : int
+{
+  let x[Owner] : File = File();
+  x.N = 42;
+  let y[Owner] : File = File();
+  let r[Reader] : File = f(x, y);
+  y.N = 3;
+  r.N
+}
+
+System.Console.WriteLine(Give(x => x.N + 41));
+System.Console.WriteLine(Pick((a, b) => a));
+```
+
+```text
+closed
+42
+closed
+closed
+42
+```
+
+`f(x, y)` borrows `x` only, so `y` can change while `r` is alive. A lambda that
+returns `b` there is an error, and so is a function whose parameter is plain
+where `[Owner]` gives the argument away. The language server colours rules,
+borrows and effects, and those of a function type written in a parameter apart
+from the ones around them.
 
 A type can store a borrow without rules. `File[x]` is a `File` borrowed as `x`,
 and a type whose fields name `x` holds that borrow, `LineReader[x]`. A function

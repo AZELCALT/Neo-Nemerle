@@ -293,8 +293,6 @@ internal module Ownership
         {
           | PExpr.Call(name,[PExpr.Typeof(policy)]) when name.ToString().EndsWith("OwnershipParameterAttribute") =>
             found=RulePolicy(bind(policy),policy.Location);
-            when(found!=null && found.Mode=="owned")
-              Message.Error(policy.Location,"a lambda or local function cannot take ownership of an argument yet: use a named function");
           | _ => ();
         }
       found
@@ -341,10 +339,10 @@ internal module Ownership
     }
     def header=ClosureHeader(value);
     def policies=Nemerle.Compiler.effect_types.EffectTypes.Policies(type);
-    when(header!=null && policies!=null && header.OwnershipPolicies==null && header.Parameters.Length==policies.Length
-         && !System.Array.Exists(policies,policy=>policy!=null && policy.Mode=="owned"))
+    when(header!=null && policies!=null && header.OwnershipPolicies==null && header.Parameters.Length==policies.Length)
     {
       header.OwnershipPolicies=policies;
+      header.OwnershipOrigins=Nemerle.Compiler.effect_types.EffectTypes.Origins(type);
       header.cannot_inline=true;
     }
   }
@@ -1047,6 +1045,50 @@ internal sealed class OwnershipChecker
         || Nemerle.Compiler.ownership_places.OwnershipPlace.Overlap(path,state.SourcePath)) return true;
     }
     false
+  }
+
+  /// Whether a binding held across a `perform' needs the rest of the computation to run at most once: an exclusive
+  /// borrow, or an owner that may give it away, counts its uses, or is disposed of by its scope. An owner that keeps it
+  /// (`live always; use read, write; exclusive;') of an ordinary type can be continued more than once.
+  Affine(local : LocalValue, policy : OwnershipBinding) : bool
+  {
+    def shape=Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(policy.Rule);
+    policy.Mode!="owned" || shape==null || shape.Moves || shape.Count!="many"
+      || match(local.Type.Hint) { | Some(FixedType.Class(info,_)) => Ownership.DisposableType(info) || info.LookupMember("Dispose").Exists(member=>member is IMethod) | Some(_) => false | None => true }
+  }
+
+  /// A lambda's results that borrow the parameters its function type names (`-> [a]'); a result that borrows another
+  /// lent parameter is an error.
+  NamedResults(function : TFunHeader, body : TExpr, lent : list[LocalValue]) : list[TExpr]
+  {
+    when(function.OwnershipOrigins==null) return [];
+    def named=function.OwnershipOrigins.Filter(index=>index<function.Parameters.Length)
+      .Map(index=>function.Parameters.Nth(index).Declaration);
+    def leaves(value : TExpr) : list[TExpr]
+    {
+      match(value)
+      {
+        | TExpr.If(_,yes,no,_,_) => leaves(yes)+leaves(no)
+        | TExpr.Match(_,cases) => Nemerle.Collections.NList.Flatten(cases.Map(branch=>leaves(branch.body)))
+        | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => leaves(last)
+        | TExpr.TypeConversion(inner,_,_,_) | TExpr.DebugInfo(inner,_) => value :: leaves(inner)
+        | _ => [value]
+      }
+    }
+    mutable result=[];
+    mutable rest=leaves(body);
+    while(!rest.IsEmpty)
+    {
+      def leaf=rest.Head; rest=rest.Tail;
+      match(Ownership.Strip(leaf))
+      {
+        | TExpr.LocalRef(local) when named.Exists(parameter=>parameter!=null && parameter.Equals(local)) => result ::= leaf;
+        | TExpr.LocalRef(local) when lent.Exists(parameter=>parameter.Equals(local)) =>
+          Message.Error(leaf.Location,"the result borrows `"+local.Name+"', which the function type's `-> [...]' does not name");
+        | _ => ();
+      }
+    }
+    result
   }
 
   /// Whether a rule counts its uses (`once' or `must').
@@ -1892,7 +1934,8 @@ internal sealed class OwnershipChecker
         | TExpr.Call(func, arguments, _) =>
           node.SourceAffineBindings=[];
           foreach(binding in facts)
-            when(binding.Value.Availability %&& 1 && ["owned","exclusive"].Contains(binding.Value.Policy.Mode))
+            when(binding.Value.Availability %&& 1 && ["owned","exclusive"].Contains(binding.Value.Policy.Mode)
+                 && Affine(binding.Key,binding.Value.Policy))
               node.SourceAffineBindings ::= binding.Key;
           def method=if(contracts==null) null else contracts.CalledMethod(func);
           when(method!=null && contracts.CallReturnsOwned(method))
@@ -1981,7 +2024,8 @@ internal sealed class OwnershipChecker
                 Message.Error(argument.expr.Location,"an ownership argument cannot be ref or out");
               else if(callPolicy.Mode=="owned")
               {
-                when(!contracts.CanTransfer(method) || System.String.IsNullOrEmpty(contracts.TransferId(method)))
+                // (a function value takes it by its type's rule: what goes there is checked to take it)
+                when(method!=null && (!contracts.CanTransfer(method) || System.String.IsNullOrEmpty(contracts.TransferId(method))))
                   Message.Error(argument.expr.Location,"the consuming call has no checked transfer identity");
                 if(known && state.Policy.Mode=="owned")
                 {
@@ -2140,8 +2184,11 @@ internal sealed class OwnershipChecker
                       lent ::= parameter.Declaration;
                     });
                 }
+                def borrowedResults=NamedResults(function,closureBody,lent);
                 function.body = FunBody.Typed(nested.Run(closureBody,
-                  captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures+lent.Rev()));
+                  captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures+lent.Rev(),borrowedLeaves=borrowedResults,
+                  resultOrigins=if(function.OwnershipOrigins==null) null
+                    else function.OwnershipOrigins.Filter(index=>index<function.Parameters.Length).Map(index=>function.Parameters.Nth(index).Declaration)));
               | _ => ();
             }
           Visit(rest,acceptOwnedResult,ownAggregate); node
