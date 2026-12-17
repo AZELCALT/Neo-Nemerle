@@ -93,6 +93,23 @@ CASES = [
     ('helper-gets-nested','Bump(a:RegionArray[int,r]):void { a[0]+=1; } Answer():int \\ {} { region s { def b=array[41] @ s; def a=array[b] @ s; Bump(a[0]); b[0] } } W(Answer());','42'),
     ('ctor-arg-escape','class Holder { public X:array[int]; public this(x:array[int]) { X=x } } Run():void { region s { def a=array[1] @ s; def h=Holder(a) @ s; _=h; } } W(1);','!cannot escape its region'),
     ('struct-not-object','[Record] struct Pt { public mutable X:int; } Answer():int { region s { def p=Pt(1) @ s; p.X } } W(1);','!fresh array or object'),
+    ('two-regions','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Answer():int \\ {} { region outer { def a=array[42] @ outer; region inner { def b=array(1) @ inner; Copy(a,b); b[0] } } } W(Answer());','42'),
+    ('two-regions-same','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Answer():int \\ {} { region s { def a=array[42] @ s; def b=array(1) @ s; Copy(a,b); b[0] } } W(Answer());','42'),
+    ('two-regions-inferred','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void { into[0]=from[0]; } Answer():int \\ {} { region o { def a=array[42] @ o; region i { def b=array(1) @ i; Copy(a,b); b[0] } } } W(Answer());','42'),
+    ('two-regions-written-one','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ State(r) { into[0]=from[0]; } W(1);','!does not match inferred {State(q), State(r)}'),
+    ('only-writes-into','Fill(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ State(r) { into[0]=1; _=from; } W(1);','!'),
+    ('reads-only-from','Size(from:RegionArray[int,q], into:RegionArray[int,r]):int \\ {} { from.Length+into.Length } Answer():int \\ {} { region o { def a=array[1] @ o; region i { def b=array(1) @ i; Size(a,b) } } } W(Answer());','2'),
+    ('two-regions-outer-suspends','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Answer(f:int->int):int \\ {} { region outer { def a=array[42] @ outer; _=f(1); region inner { def b=array(1) @ inner; Copy(a,b); b[0] } } } W(1);','!does not match'),
+    ('two-regions-outside','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Run():void { region inner { def b=array(1) @ inner; Copy(array[1],b); } } W(1);','!same named region'),
+    ('same-region-twice-mixed','Update(a:RegionArray[int,r],b:RegionArray[int,r]):void { a[0]+=b[0]; } Run():void { region outer {def a=array[41] @ outer; region inner {def b=array[1] @ inner; Update(a,b);}}} Run(); W(1);','!same named region'),
+    ('helper-calls-two','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Twice(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { Copy(from,into); into[0]+=from[0]; } Answer():int \\ {} { region o { def a=array[21] @ o; region i { def b=array(1) @ i; Twice(a,b); b[0] } } } W(Answer());','42'),
+    ('helper-swaps','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Back(x:RegionArray[int,q], y:RegionArray[int,r]):void \\ {State(q), State(r)} { Copy(y,x); } Answer():int \\ {} { region o { def a=array(1) @ o; region i { def b=array[42] @ i; Back(a,b); a[0] } } } W(Answer());','42'),
+    ('helper-swap-written-wrong','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Back(x:RegionArray[int,q], y:RegionArray[int,r]):void \\ State(q) { Copy(y,x); } W(1);','!does not match inferred {State(q), State(r)}'),
+    ('alloc-in-second','Make(from:RegionArray[int,q], n:int):RegionArray[int,r] { def b=array(n) @ r; b[0]=from[0]; b } Answer():int \\ {} { region o { def a=array[42] @ o; region i { def b=Make(a,1) @ i; b[0] } } } W(Answer());','42'),
+    ('alloc-in-wrong-region','Make(from:RegionArray[int,q], n:int):RegionArray[int,r] { def b=array(n) @ q; b[0]=from[0]; b } W(1);','!a region helper requires'),
+    ('alloc-returns-param','Make(from:RegionArray[int,q], n:int):RegionArray[int,r] { _=n; from } W(1);','!a region helper requires'),
+    ('local-helper-region','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Use(x:RegionArray[int,q]):int \\ State(q) { region t { def y=array(1) @ t; Copy(x,y); y[0] } } Answer():int \\ {} { region s { def a=array[42] @ s; Use(a) } } W(Answer());','42'),
+    ('five-regions','F(a:RegionArray[int,p],b:RegionArray[int,q],c:RegionArray[int,r],d:RegionArray[int,t],e:RegionArray[int,u]):void \\ State(p) { a[0]=1; _=b; _=c; _=d; _=e; } W(1);','!at most four regions'),
 ]
 
 def ncc(path, out, *extra):
@@ -139,6 +156,7 @@ public Bump(a:RegionArray[Pt,r]):void { a[0].X+=1; }
 public Make(n:int):RegionArray[string,r] { def a=array(n) @ r; a[0]="made"; a }
 public Twice(n:int):int { n*2 }
 public Call(a:RegionArray[int,r]):void { a[0]=Twice(a[0]); }
+public Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; }
 ''')
     code, text = ncc(library, dll, '-target:library')
     assert code == 0, text
@@ -150,6 +168,7 @@ public Call(a:RegionArray[int,r]):void { a[0]=Twice(a[0]); }
         ('library-alloc', r'Answer():string \ {} { region s { def a=Make(1) @ s; a[0] } } System.Console.WriteLine(Answer());', 'made'),
         ('library-may-suspend', r'Answer():int \ {} { region s { def a=array[21] @ s; Call(a); a[0] } } System.Console.WriteLine(Answer());', '!inferred {State}'),
         ('library-outside-region', 'Log(array[1]);', '!same named region'),
+        ('library-two-regions', r'Answer():int \ {} { region o { def a=array[42] @ o; region i { def b=array(1) @ i; Copy(a,b); b[0] } } } System.Console.WriteLine(Answer());', '42'),
     ]:
         main = work / 'use.n'
         main.write_text('using helpers;\n' + source + '\n')

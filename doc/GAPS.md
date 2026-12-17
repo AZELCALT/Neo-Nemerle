@@ -93,8 +93,9 @@ it violates the type system, the same way generic types were "not here yet" befo
   branches, `@` in loops and in local functions that are only called, and helpers that read, write or allocate in the
   caller's region. `State(r)` is an effect of its own: a helper may do IO and other work, and the caller's region ends
   only `State(r)`. Objects of any class are region storage too, tagged with the region like arrays, and nested storage
-  stays in the region. Open: a helper with more than one region, and proofs that let a class's constructor and methods
-  (and a method of a struct element) count as region state instead of their own effects.
+  stays in the region. A helper has up to four regions, `State(q)` and `State(r)` each its own. Open: proofs that let
+  a class's constructor and methods (and a method of a struct element) count as region state instead of their own
+  effects.
 - **Effects of .NET calls.** An ordinary .NET call counts as `IO`. Looking inside such calls is a later experiment.
 - **Testing.** Planned: random programs checked against an oracle, a comparison with `rustc`, and switching the
   checker's rules off one at a time to see which no test notices.

@@ -230,6 +230,33 @@ System.Console.WriteLine(Answer());
 42
 ```
 
+A helper may have up to four regions, each with its own effect. A region that
+closes ends only its own:
+
+```nemerle
+Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \ {State(q), State(r)}
+{
+  into[0] = from[0];
+}
+
+Answer():int \ {}
+{
+  region outer {
+    def kept = array[42] @ outer;
+    region inner {
+      def scratch = array(1) @ inner;
+      Copy(kept, scratch);
+      scratch[0]
+    }
+  }
+}
+System.Console.WriteLine(Answer());
+```
+
+```text
+42
+```
+
 `\ State` does not cover `State(r)`, and `\ State(r)` allows no other state. A
 helper may call other helpers with its region's storage. It keeps that storage to
 itself: storing it, giving it to another call, or capturing it is an error.
