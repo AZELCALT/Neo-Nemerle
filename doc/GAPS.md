@@ -91,7 +91,6 @@ it violates the type system, the same way generic types were "not here yet" befo
   or allocate in the caller's region and return the array. Open: storage other than scalar arrays, allocating with `@`
   inside a loop body or a local function, and `State(r)` as an effect of its own. Today it is a checked label for
   `State`, so a helper that also uses state outside its region keeps the whole effect.
-- **Effects on local functions.** They are inferred; writing one (`def f(x : int) : int \ {}`) is an error.
 - **Effects of .NET calls.** An ordinary .NET call counts as `IO`. Looking inside such calls is a later experiment.
 - **Testing.** Planned: random programs checked against an oracle, a comparison with `rustc`, and switching the
   checker's rules off one at a time to see which no test notices.

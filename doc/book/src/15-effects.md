@@ -34,8 +34,29 @@ set: `Next` computes a value without tracked side effects, and `Report` performs
 infers those summaries from their bodies and calls, including recursive calls.
 
 A function without an annotation may do anything. The compiler is strict only where
-you write an effect. A local function's effects are always inferred; write them on the
-function around it.
+you write an effect. Local functions, lambdas and `async` functions take one too, in the
+same place:
+
+```nemerle
+Total(prices : array[int]) : int
+{
+  mutable sum = 0;
+  def add(price : int) : void \ State { sum += price }
+  def half = fun (price : int) : int \ {} { price / 2 };
+
+  foreach (price in prices) add(half(price));
+  sum
+}
+System.Console.WriteLine(Total(array[20, 64]));
+```
+
+```text
+42
+```
+
+`add` changes a variable of the function around it, so it has `State`. That variable is
+`Total`'s own, so `Total` itself gets no effect from it. It would if a closure that may be
+kept changed it. An `async` function has `IO`, since it waits through the .NET task runtime.
 
 The built-in effect names are:
 
