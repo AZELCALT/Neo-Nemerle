@@ -53,7 +53,7 @@ CASES = [
     ('structs','[Record] struct Pt { public mutable X:int; public mutable Y:int; } Answer():int \\ {} { region s { def a : array[Pt]=array(2) @ s; a[0].X=40; a[1].Y=2; a[0].X+a[1].Y } } W(Answer());','42'),
     ('nested-structs','[Record] struct In { public mutable V:int; } [Record] struct Out { public mutable I:In; } Answer():int \\ {} { region s { def a : array[Out]=array(1) @ s; a[0].I.V=42; a[0].I.V } } W(Answer());','42'),
     ('anonymous-structs','[Record] struct Pt { public mutable X:int; } Answer():int \\ {} { region { def a=array(1) : array[Pt]; a[0].X=42; a[0].X } } W(Answer());','42'),
-    ('struct-method-escapes','struct Pt { public mutable X:int; public Bump():void { X++ } } Answer():int \\ {} { region s { def a : array[Pt]=array(1) @ s; a[0].Bump(); a[0].X } } W(1);','!'),
+    ('struct-method-region','struct Pt { public mutable X:int; public Bump():void { X++ } } Answer():int \\ {} { region s { def a : array[Pt]=array(1) @ s; a[0].Bump(); a[0].X } } W(Answer());','1'),
     ('two-dimensional','Answer():int \\ {} { region s { def a : array.[2][int]=array(2,2) @ s; a[1,1]=42; a[1,1] } } W(Answer());','42'),
     ('jagged','Answer():int \\ {} { region s { def b=array[1] @ s; def a=array[b] @ s; a[0][0] } } W(Answer());','1'),
     ('alloc-in-while','Answer():int \\ {} { region s { mutable t=0; mutable i=0; while(i<3) { def b=array[i] @ s; b[0]+=1; t+=b[0]; i++ } t } } W(Answer());','6'),
@@ -71,7 +71,7 @@ CASES = [
     ('helper-alloc-in-loop','Fill(a:RegionArray[int,r]):void { for(mutable i=0;i<2;i++) { def b=array[i] @ r; a[i]=b[0]+20+i; } } Answer():int \\ {} { region s { def a=array(2) @ s; Fill(a); a[0]+a[1] } } W(Answer());','42'),
     ('generic-element','Count[T](a:RegionArray[T,r]):int \\ {} { a.Length } Answer():int \\ {} { region s { def a=array["x"] @ s; Count(a)+41 } } W(Answer());','42'),
     ('scalar-unchanged','Answer():int \\ {} { region s { def a=array[41] @ s; a[0]+=1; a[0] } } W(Answer());','42'),
-    ('object','class Counter { public mutable N:int; public Bump():void { N++ } } Answer():int \\ State { region s { def c=Counter() @ s; c.N=41; c.Bump(); c.N } } W(Answer());','42'),
+    ('object','class Counter { public mutable N:int; public Bump():void { N++ } } Answer():int \\ {} { region s { def c=Counter() @ s; c.N=41; c.Bump(); c.N } } W(Answer());','42'),
     ('object-escape-return','class Counter { public mutable N:int; public Bump():void { N++ } } Make():Counter { region s { def c=Counter() @ s; c } } W(1);','!cannot escape its region'),
     ('object-escape-field','class Counter { public mutable N:int; public Bump():void { N++ } } mutable keep:Counter=null; Run():void { region s { def c=Counter() @ s; keep=c; } } W(1);','!cannot escape its region'),
     ('object-escape-call','class Counter { public mutable N:int; public Bump():void { N++ } } Use(c:Counter):void { _=c } Run():void { region s { def c=Counter() @ s; Use(c); } } W(1);','!cannot escape its region'),
@@ -80,7 +80,7 @@ CASES = [
     ('clr-list','Answer():int \\ IO { region s { def xs=System.Collections.Generic.List.[int]() @ s; xs.Add(40); xs.Add(2); xs[0]+xs[1] } } W(Answer());','42'),
     ('clr-list-escape','Make():System.Collections.Generic.List[int] { region s { def xs=System.Collections.Generic.List.[int]() @ s; xs } } W(1);','!cannot escape its region'),
     ('clr-stays-io','Answer():int \\ {} { region s { def xs=System.Collections.Generic.List.[int]() @ s; xs.Add(42); xs.Count } } W(1);','!inferred {IO}'),
-    ('alias-def','class Counter { public mutable N:int; public Bump():void { N++ } } Answer():int \\ State { region s { def c=Counter() @ s; def d=c; d.N=42; c.N } } W(Answer());','42'),
+    ('alias-def','class Counter { public mutable N:int; public Bump():void { N++ } } Answer():int \\ {} { region s { def c=Counter() @ s; def d=c; d.N=42; c.N } } W(Answer());','42'),
     ('alias-escape','class Counter { public mutable N:int; public Bump():void { N++ } } Make():Counter { region s { def c=Counter() @ s; def d=c; d } } W(1);','!cannot escape its region'),
     ('alias-mutable','Answer():int \\ {} { region s { def a=array[1] @ s; def b=array[41] @ s; mutable cur=a; cur=b; cur[0]+=1; b[0] } } W(Answer());','42'),
     ('nested-arrays','Answer():int \\ {} { region s { def b=array[41] @ s; def a=array[b] @ s; a[0][0]+=1; b[0] } } W(Answer());','42'),
@@ -110,6 +110,25 @@ CASES = [
     ('alloc-returns-param','Make(from:RegionArray[int,q], n:int):RegionArray[int,r] { _=n; from } W(1);','!a region helper requires'),
     ('local-helper-region','Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; } Use(x:RegionArray[int,q]):int \\ State(q) { region t { def y=array(1) @ t; Copy(x,y); y[0] } } Answer():int \\ {} { region s { def a=array[42] @ s; Use(a) } } W(Answer());','42'),
     ('five-regions','F(a:RegionArray[int,p],b:RegionArray[int,q],c:RegionArray[int,r],d:RegionArray[int,t],e:RegionArray[int,u]):void \\ State(p) { a[0]=1; _=b; _=c; _=d; _=e; } W(1);','!at most four regions'),
+    ('own-object','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=Counter() @ s; c.Add(); c.Add(); c.Get() } } W(Answer());','2'),
+    ('own-object-field','class Box { public mutable v:int; } Answer():int \\ {} { region s { def b=Box() @ s; b.v=41; b.v+=1; b.v } } W(Answer());','42'),
+    ('own-calls-own','class C2 { mutable n:int; public Add():void { n++; } public Twice():void { Add(); Add(); } public Get():int { n } } Answer():int \\ {} { region s { def c=C2() @ s; c.Twice(); c.Get() } } W(Answer());','2'),
+    ('own-recursive','class R { mutable n:int; public Down(k:int):void { when(k>0) { n++; Down(k-1); } } public Get():int { n } } Answer():int \\ {} { region s { def c=R() @ s; c.Down(5); c.Get() } } W(Answer());','5'),
+    ('own-without-region','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Answer():int \\ {} { def c=Counter(); c.Add(); c.Get() } W(1);','!does not match'),
+    ('touches-global','mutable g:int=0; class G { mutable n:int; public Add():void { n++; g++; } public Get():int { n } } Answer():int \\ {} { region s { def c=G() @ s; c.Add(); c.Get() } } W(Answer());','!does not match'),
+    ('touches-other','class O { public mutable v:int; } class T { mutable n:int; public Poke(o:O):void { o.v++; n++; } public Get():int { n } } Answer(o:O):int \\ {} { region s { def c=T() @ s; c.Poke(o); c.Get() } } W(1);','!does not match'),
+    ('prints','class P { mutable n:int; public Add():void { n++; System.Console.WriteLine(n); } public Get():int { n } } Answer():int \\ IO { region s { def c=P() @ s; c.Add(); c.Get() } } W(Answer());','1|1'),
+    ('ctor-leaks-this','mutable last:object=null; class L { mutable n:int; public this() { last=this; } public Add():void { n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=L() @ s; c.Add(); c.Get() } } W(Answer());','!does not match'),
+    ('method-leaks-this','class M { mutable n:int; public Add():void { n++; } public Self():M { this } public Get():int { n } } Answer():int \\ {} { region s { def c=M() @ s; c.Add(); c.Get() } } W(Answer());','1'),
+    ('virtual-not-proven','class V { protected mutable n:int; public virtual Add():void { n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=V() @ s; c.Add(); c.Get() } } W(Answer());','!does not match'),
+    ('sealed-override','class B0 { public virtual Add():void { } } sealed class S0 : B0 { mutable n:int; public override Add():void { n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=S0() @ s; c.Add(); c.Get() } } W(Answer());','!does not match'),
+    ('closure-in-method','class F { mutable n:int; public Add():void { def f=()=>n++; f(); } public Get():int { n } } Answer():int \\ {} { region s { def c=F() @ s; c.Add(); c.Get() } } W(Answer());','!does not match'),
+    ('local-fun-in-method','class F2 { mutable n:int; public Add():void { def f() { n++; } f(); } public Get():int { n } } Answer():int \\ {} { region s { def c=F2() @ s; c.Add(); c.Get() } } W(Answer());','1'),
+    ('own-in-helper','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Use(c:RegionArray[Counter,r]):int \\ State(r) { c[0].Add(); c[0].Get() } W(1);','!'),
+    ('own-escapes','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Answer():Counter { region s { def c=Counter() @ s; c } } W(1);','!cannot escape'),
+    ('struct-element-method','[Record] struct Pt { public mutable x:int; public Bump():void { x++; } } Answer():int \\ {} { region s { def a : array[Pt]=array(2) @ s; a[0].Bump(); a[0].x } } W(Answer());','1'),
+    ('base-ctor','class A1 { protected mutable n:int; public this() { n=1; } } sealed class A2 : A1 { public this() { base(); n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=A2() @ s; c.Get() } } W(Answer());','!does not match'),
+    ('other-region-object','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Answer(f:int->int):int \\ {} { region s { def c=Counter() @ s; _=f(1); c.Add(); c.Get() } } W(1);','!does not match'),
 ]
 
 def ncc(path, out, *extra):
@@ -157,6 +176,10 @@ public Make(n:int):RegionArray[string,r] { def a=array(n) @ r; a[0]="made"; a }
 public Twice(n:int):int { n*2 }
 public Call(a:RegionArray[int,r]):void { a[0]=Twice(a[0]); }
 public Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q), State(r)} { into[0]=from[0]; }
+public class Tally { mutable n:int; public Bump():void { n++; } public Count():int { n } }
+public class Loud { mutable n:int; public Bump():void { n++; System.Console.WriteLine(n); } public Count():int { n } }
+mutable seen:int=0;
+public class Leaky { mutable n:int; public Bump():void { n++; seen++; } public Count():int { n } }
 ''')
     code, text = ncc(library, dll, '-target:library')
     assert code == 0, text
@@ -168,6 +191,9 @@ public Copy(from:RegionArray[int,q], into:RegionArray[int,r]):void \\ {State(q),
         ('library-alloc', r'Answer():string \ {} { region s { def a=Make(1) @ s; a[0] } } System.Console.WriteLine(Answer());', 'made'),
         ('library-may-suspend', r'Answer():int \ {} { region s { def a=array[21] @ s; Call(a); a[0] } } System.Console.WriteLine(Answer());', '!inferred {State}'),
         ('library-outside-region', 'Log(array[1]);', '!same named region'),
+        ('library-own-object', r'Answer():int \ {} { region s { def t=Tally() @ s; t.Bump(); t.Bump(); t.Count() } } System.Console.WriteLine(Answer());', '2'),
+        ('library-own-object-io', r'Answer():int \ IO { region s { def t=Loud() @ s; t.Bump(); t.Count() } } System.Console.WriteLine(Answer());', '1|1'),
+        ('library-not-own', r'Answer():int \ {} { region s { def t=Leaky() @ s; t.Bump(); t.Count() } } System.Console.WriteLine(Answer());', '!does not match'),
         ('library-two-regions', r'Answer():int \ {} { region o { def a=array[42] @ o; region i { def b=array(1) @ i; Copy(a,b); b[0] } } } System.Console.WriteLine(Answer());', '42'),
     ]:
         main = work / 'use.n'

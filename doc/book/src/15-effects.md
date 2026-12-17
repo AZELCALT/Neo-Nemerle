@@ -298,27 +298,42 @@ region: a `def` or `mutable` of the region that is given it, and what is read ou
 of region storage that region storage was put in, are the region's as well. They go
 only to the region's places: element and field access, a method call on them, a
 helper's region parameter, and the region's other storage. Returning them, storing
-them outside, giving them to another call or capturing them is an error. The
-object's class runs its own code, so its fields and methods count as their effects:
+them outside, giving them to another call or capturing them is an error.
+
+The compiler checks each constructor and method of our classes and structs. If one
+uses `this` only for its own fields and its object's other checked methods, and
+touches no other state, the object's state is its region's: its fields, its
+constructor and those methods count as `State(r)`, which the region ends. The
+check is kept in the compiled library, so other Nemerle code can rely on it:
 
 ```nemerle
-class Counter { public mutable N:int; public Bump():void { N++ } }
+class Counter
+{
+  mutable count:int;
+  public Bump():void { count++; }
+  public Twice():void { Bump(); Bump(); }
+  public Count():int { count }
+}
 
-Answer():int \ State
+Answer():int \ {}
 {
   region scratch {
     def counter = Counter() @ scratch;
-    def all = array[counter] @ scratch;
-    all[0].Bump();
-    counter.N
+    counter.Twice();
+    counter.Count()
   }
 }
 System.Console.WriteLine(Answer());
 ```
 
 ```text
-1
+2
 ```
+
+A method that touches anything else, makes a closure of its object, or can be
+overridden keeps its own effects, and so does a call on storage read out of other
+storage (`all[0].Bump()` for objects; struct elements, `points[0].Move()`, are
+checked). A class from C# or another .NET library keeps its own effects, `IO`.
 
 ## Effects belong to callable types too
 
