@@ -127,7 +127,8 @@ CASES = [
     ('own-in-helper','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Use(c:RegionArray[Counter,r]):int \\ State(r) { c[0].Add(); c[0].Get() } W(1);','!'),
     ('own-escapes','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Answer():Counter { region s { def c=Counter() @ s; c } } W(1);','!cannot escape'),
     ('struct-element-method','[Record] struct Pt { public mutable x:int; public Bump():void { x++; } } Answer():int \\ {} { region s { def a : array[Pt]=array(2) @ s; a[0].Bump(); a[0].x } } W(Answer());','1'),
-    ('base-ctor','class A1 { protected mutable n:int; public this() { n=1; } } sealed class A2 : A1 { public this() { base(); n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=A2() @ s; c.Get() } } W(Answer());','!does not match'),
+    ('base-ctor','class A1 { protected mutable n:int; public this() { n=1; } } sealed class A2 : A1 { public this() { base(); n++; } public Get():int { n } } Answer():int \\ {} { region s { def c=A2() @ s; c.Get() } } W(Answer());','2'),
+    ('base-ctor-keeps-io','class Base { public this() { System.Console.WriteLine(7); } } sealed class Derived : Base { public this() { base(); } public Get():int { 42 } } Answer():int \\ IO { region s { def c=Derived() @ s; c.Get() } } W(Answer());','7|42'),
     ('other-region-object','class Counter { mutable n:int; public this() { n=0; } public Add():void { n++; } public Get():int { n } } Answer(f:int->int):int \\ {} { region s { def c=Counter() @ s; _=f(1); c.Add(); c.Get() } } W(1);','!does not match'),
 ]
 

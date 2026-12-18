@@ -18,6 +18,7 @@
 - [Projects](13-projects.md)
 - [Effects and handlers](15-effects.md)
 - [Language facilities: intended behavior and implementation status](14-language-facilities.md)
+- [Logic in Nemerle and Neo-Nemerle](17-logic.md)
 
 [Appendix: syntax at a glance](appendix-syntax.md)
 [Appendix: coming from classic Nemerle](appendix-classic.md)

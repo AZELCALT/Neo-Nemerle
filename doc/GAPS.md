@@ -90,7 +90,8 @@ it violates the type system, the same way generic types were "not here yet" befo
   borrow `x`, `x within y`), what for (read, write, lend, move), shared or exclusive, and how often (many, once,
   must). Lifetimes are written only where a borrow is held, as `live x within y`. Keep ownership opt-in through policies and leave managed memory with the
   CLR.
-- **Owned values and handlers.** A handler takes them with `resume[Owner]`, which is called at most once. Open: a
+- **Owned values and handlers.** A handler takes a continuation holding an affine owner or a live borrow with
+  `resume[Owner]`, which is called at most once. Open: a
   function value or an interface method that holds one across an effect it leaves to its caller. An `async` function
   cannot leave an effect to its caller at all. A value held across an `await` whose task never ends is not disposed of.
 - **Flix-inspired regions.** Named regions cover fresh arrays of any element (struct element fields too), loops and
@@ -99,8 +100,8 @@ it violates the type system, the same way generic types were "not here yet" befo
   only `State(r)`. Objects of any class are region storage too, tagged with the region like arrays, and nested storage
   stays in the region. A helper has up to four regions, `State(q)` and `State(r)` each its own. Constructors and
   methods that keep to their object are checked and marked in the library (`RegionOwn`), so a region object's state is
-  the region's. Open: calls on objects read out of other storage, overrides in sealed classes, and `base()` calls
-  (the effect system counts the last two as unknown calls everywhere).
+  the region's. Base constructor calls use the base constructor’s effect summary. Open: calls on
+  objects read out of other storage and overrides in sealed classes.
 - **Effects of .NET calls.** An ordinary .NET call counts as `IO`. Looking inside such calls is a later experiment.
 - **Testing.** Planned: random programs checked against an oracle, a comparison with `rustc`, and switching the
   checker's rules off one at a time to see which no test notices.
