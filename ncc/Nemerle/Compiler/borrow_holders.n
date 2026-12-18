@@ -12,6 +12,7 @@ using Nemerle.Compiler.type_builder;
 using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.Utility;
 using Nemerle.Compiler.borrow_types;
+using Nemerle.Compiler.alias_origins;
 using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
 
@@ -106,6 +107,10 @@ internal sealed class BorrowHolders
   signatures : SCG.Dictionary[IMethod,BorrowSignature]=SCG.Dictionary();
   // whether a method can change its object or its arguments: own writes, and the methods it calls
   writes : SCG.Dictionary[IMethod,bool*list[IMethod]]=SCG.Dictionary();
+  // typed bodies, alias summaries, and the paths a method changes while it borrows an argument
+  bodies : SCG.Dictionary[IMethod,TExpr]=SCG.Dictionary();
+  aliasSummaries : SCG.Dictionary[IMethod,AliasSummary]=SCG.Dictionary();
+  recordedApart : SCG.Dictionary[IMethod,SCG.List[string*string]]=SCG.Dictionary();
   busy : SCG.HashSet[IMethod]=SCG.HashSet();
   // members whose signature names borrows (for the library's metadata)
   public Marked : SCG.List[IMember]=SCG.List();
@@ -224,7 +229,269 @@ internal sealed class BorrowHolders
         | argument is Parm when argument.kind!=ParmKind.Normal => own=true;
         | _ => ();
       });
-    manager.OnCommit(()=>lock(writes) writes[method]=(own,calls));
+    manager.OnCommit(()=>{ lock(writes) writes[method]=(own,calls); lock(bodies) bodies[method]=body; });
+  }
+
+  static SelfValue(value : TExpr) : bool
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.This => true
+      | TExpr.LocalRef(local) => local.ValKind is LocalValue.Kind.ClosurisedThisPointer || local.Name=="_N_closurised_this_ptr"
+      | _ => false
+    }
+  }
+
+  /// The text of a library method's `BorrowSignature' attribute, or null.
+  AttributeText(method : IMethod) : string
+  {
+    mutable found=null;
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","BorrowSignatureAttribute"]))
+    {
+      | Some(marker) when !(marker is TypeBuilder) =>
+        def handle=try { method.GetMethodBase() } catch { | _ is System.Exception => null };
+        def attributes=if(handle==null) null else try { handle.GetCustomAttributesData() } catch { | _ is System.Exception => null };
+        when(attributes!=null)
+          foreach(attribute in attributes)
+            when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+              found=attribute.ConstructorArguments[0].Value :> string;
+      | _ => ();
+    }
+    found
+  }
+
+  /// What a method does with the objects it is given (`AliasSummary'); `force' types a method of this compilation
+  /// that is not typed yet.
+  public AliasOf(method : IMethod, force : bool) : AliasSummary
+  {
+    if(force) AliasWhileTyping(method,SCG.Dictionary()) else AliasOf(method,null)
+  }
+
+  /// While typing: worked out from the bodies there are now (a method being typed is taken as doing nothing more), each
+  /// once per question (`memo'), and not kept.
+  AliasWhileTyping(method : IMethod, memo : SCG.Dictionary[IMethod,AliasSummary]) : AliasSummary
+  {
+    mutable known;
+    if(memo.TryGetValue(method,out known)) known
+    else { memo[method]=null; def summary=AliasOf(method,memo); memo[method]=summary; summary }
+  }
+
+  AliasOf(method : IMethod, memo : SCG.Dictionary[IMethod,AliasSummary]) : AliasSummary
+  {
+    def force=memo!=null;
+    when(method==null || Reader(method)) return null;
+    lock(aliasSummaries) { mutable known; when(aliasSummaries.TryGetValue(method,out known)) return known; }
+    match(method)
+    {
+      | source is MethodBuilder =>
+        mutable body : TExpr=null;
+        unless(lock(bodies) bodies.TryGetValue(method,out body))
+          when(force)
+          {
+            manager.CheckShared("alias summaries");
+            Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).TypeNow(source);
+            _=lock(bodies) bodies.TryGetValue(method,out body);
+          }
+        when(body==null)
+        {
+          // (a method of a reused file: its summary from the compile its code comes from)
+          def kept=if(manager.Incremental==null) null else manager.Incremental.PreviousAlias(source);
+          def restored=if(kept==null) null else AliasSummary.Parse(kept);
+          when(restored!=null) lock(aliasSummaries) aliasSummaries[method]=restored;
+          return restored;
+        }
+        // (after typing, every summary comes from `SolveAliases')
+        if(force) ComputeAlias(source,body,callee=>AliasWhileTyping(callee,memo)) else null
+      | _ =>
+        def text=AttributeText(method);
+        def summary=if(text==null) null else AliasSummary.Parse(text);
+        lock(aliasSummaries) aliasSummaries[method]=summary;
+        summary
+    }
+  }
+
+  /// A method's summary from its body, with its callees' summaries as they are now.
+  ComputeAlias(source : MethodBuilder, body : TExpr, summaryOf : IMethod->AliasSummary) : AliasSummary
+  {
+    def method=source : IMethod;
+    def flow=AliasFlow(summaryOf,fun(local : LocalValue) { local },SelfValue);
+    flow.Run(body);
+    def parameters=SCG.Dictionary();
+    mutable index=0;
+    foreach(parameter in source.Header.Parameters)
+    {
+      when(parameter.decl!=null) parameters[flow.Key(parameter.decl)]="p"+index.ToString();
+      index++;
+    }
+    def results=SCG.List();
+    def tails(value : TExpr) : void
+    {
+      match(value)
+      {
+        | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => tails(last)
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => tails(inner)
+        | TExpr.If(_,yes,no,_,_) => tails(yes); tails(no)
+        | TExpr.Match(_,cases) => foreach(branch in cases) tails(branch.body)
+        | other => results.Add(other)
+      }
+    }
+    tails(body);
+    def summary=flow.Summarize(parameters,Nemerle.Collections.NList.FromArray(results.ToArray()));
+    lock(recordedApart) { mutable apart; when(recordedApart.TryGetValue(method,out apart)) summary.Apart.AddRange(apart); }
+    // (what its own calls keep apart, in terms of its parameters)
+    foreach((path,borrowed) in ApartFromCalls(body,flow,parameters,summaryOf))
+      when(summary.Apart.Count<AliasFlow.Most && !summary.Apart.Contains((path,borrowed))) summary.Apart.Add((path,borrowed));
+    summary
+  }
+
+  mutable solved : bool;
+
+  /// All summaries of this compilation at once, after typing: each starts as doing nothing, and all are worked out
+  /// again in a fixed order until none changes, so recursive methods get the same summaries whatever order they were
+  /// typed in (a reused file's methods keep theirs).
+  SolveAliases() : void
+  {
+    when(solved) return;
+    def methods=SCG.List();
+    foreach(entry in lock(bodies) SCG.List(bodies))
+      match(entry.Key) { | method is MethodBuilder => methods.Add((Nemerle.Compiler.incremental.Incremental.Key(method) ?? method.ToString(),method,entry.Value)) | _ => () }
+    methods.Sort(fun(a,b) { string.CompareOrdinal(a[0],b[0]) });
+    lock(aliasSummaries) foreach((_,method,_) in methods) aliasSummaries[method]=AliasSummary();
+    solved=true;
+    // (a worklist in that order: a method is worked out again only when a summary it asked for changed)
+    def index=SCG.Dictionary();
+    foreach((_,method,_) in methods) index[method : IMethod]=index.Count;
+    def callers=array(methods.Count) : array[SCG.HashSet[int]];
+    def pending=SCG.SortedSet();
+    def times=array(methods.Count) : array[int];
+    for(mutable i=0;i<methods.Count;i++) { callers[i]=SCG.HashSet(); _=pending.Add(i); }
+    while(pending.Count>0)
+    {
+      def at=pending.Min; _=pending.Remove(at);
+      def (_,method,body)=methods[at];
+      times[at]++;
+      def next=ComputeAlias(method,body,fun(callee)
+      {
+        mutable other;
+        when(callee!=null && index.TryGetValue(callee,out other)) _=callers[other].Add(at);
+        AliasOf(callee,false)
+      });
+      def known=lock(aliasSummaries) aliasSummaries[method];
+      when(next.Format()!=known.Format())
+      {
+        lock(aliasSummaries) aliasSummaries[method]=next;
+        // (bounded: past 16 times a method's summary stays as it is)
+        foreach(caller in callers[at]) when(times[caller]<16) _=pending.Add(caller);
+      }
+    }
+  }
+
+  /// The pairs a body's calls keep apart that are not apart here: each as two objects of the flow, with the call.
+  ApartFromCalls(body : TExpr, flow : AliasFlow, parameters : SCG.Dictionary[string,string], summaryOf : IMethod->AliasSummary) : SCG.HashSet[string*string]
+  {
+    def found=SCG.HashSet();
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip();
+        | TExpr.Call(function,arguments,_) =>
+          def (callee,receiver)=match(Ownership.Strip(function))
+          {
+            | TExpr.MethodRef(receiver,callee,_,_) => (callee,flow.Refers(receiver))
+            | TExpr.StaticRef(_,callee is IMethod,_) => (callee,SCG.HashSet())
+            | _ => (null,null)
+          };
+          def summary=if(callee==null) null else summaryOf(callee);
+          when(summary!=null)
+            foreach((path,borrowed) in summary.Apart)
+            {
+              // (in terms of this method's parameters: a path of one, and another one itself)
+              def lent=SCG.List();
+              foreach(other in flow.Resolve(borrowed,receiver,arguments))
+              {
+                def named=flow.Path(other,parameters);
+                when(named!=null && named.StartsWith("p") && !named.Contains(".")) lent.Add(named);
+              }
+              when(lent.Count>0)
+                foreach(one in flow.Resolve(path,receiver,arguments))
+                {
+                  def named=flow.Path(one,parameters);
+                  when(named!=null && named.Contains("."))
+                    foreach(other in lent) when(found.Count<AliasFlow.Most && !named.StartsWith(other+".")) _=found.Add((named,other));
+                }
+            }
+        | _ => ();
+      });
+    found
+  }
+
+  /// After typing: a call may not give one object both as a path its callee changes and as what it borrows meanwhile
+  /// (`Use(h, f)' when `Use' changes `h.file' while it borrows `f', and `h.file' may be `f' here).
+  public static Finish(manager : ManagerClass) : void
+  {
+    mutable holders;
+    unless(instances.TryGetValue(manager,out holders)) return;
+    holders.SolveAliases();
+    def recorded=lock(holders.bodies) SCG.List(holders.bodies);
+    foreach(entry in recorded)
+      holders.CheckCalls(entry.Key,entry.Value);
+  }
+
+  CheckCalls(method : IMethod, body : TExpr) : void
+  {
+    mutable flow : AliasFlow=null;
+    def text(value : TExpr) : string
+    {
+      match(Ownership.Strip(value))
+      {
+        | TExpr.LocalRef(local) => local.Name
+        | TExpr.FieldMember(receiver,field) => text(receiver)+"."+field.Name
+        | TExpr.This => "this"
+        | _ => "an argument"
+      }
+    }
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip();
+        | TExpr.Call(function,arguments,_) as call =>
+          def (callee,receiverValue)=match(Ownership.Strip(function))
+          {
+            | TExpr.MethodRef(receiver,callee,_,_) => (callee,receiver)
+            | TExpr.StaticRef(_,callee is IMethod,_) => (callee,null)
+            | _ => (null,null)
+          };
+          def summary=if(callee==null) null else AliasOf(callee,false);
+          when(summary!=null && summary.Apart.Count>0)
+          {
+            when(flow==null)
+            {
+              flow=AliasFlow(fun(other : IMethod) { AliasOf(other,false) },fun(local : LocalValue) { local },SelfValue);
+              flow.Run(body);
+            }
+            def receiver=if(receiverValue==null) SCG.HashSet() else flow.Refers(receiverValue);
+            foreach((path,borrowed) in summary.Apart)
+            {
+              def changed=flow.Resolve(path,receiver,arguments);
+              def lent=flow.Resolve(borrowed,receiver,arguments);
+              when(changed.Overlaps(lent))
+              {
+                def shown(named : string) : string
+                {
+                  def dot=named.IndexOf('.');
+                  def head=if(dot<0) named else named.Substring(0,dot);
+                  def tail=if(dot<0) "" else named.Substring(dot);
+                  mutable index;
+                  if(head=="t") (if(receiverValue==null) "this" else text(receiverValue))+tail
+                  else if(head.StartsWith("p") && int.TryParse(head.Substring(1),out index) && index<arguments.Length) text(arguments.Nth(index).expr)+tail
+                  else named
+                }
+                Message.Error(call.Location,"`"+callee.Name+"' changes `"+shown(path)+"' while it borrows `"+shown(borrowed)+"', and here they may be the same object");
+              }
+            }
+          }
+        | _ => ();
+      });
   }
 
   /// Whether calling a method can change its object or what it is given.
@@ -476,6 +743,16 @@ internal sealed class BorrowHolders
         when(closures.Contains(origin))
           Message.Error(entry.Key.Location,"`"+origin.Name+"' is captured by a closure, so it cannot be borrowed by `"+entry.Key.Name+"'");
       }
+    // what places may refer to (only where something is borrowed)
+    def memo=SCG.Dictionary();
+    def flow=if(holders.Count==0) null else AliasFlow(fun(callee : IMethod) { AliasWhileTyping(callee,memo) },canonical,self);
+    when(flow!=null) flow.Run(body);
+    def parameterKeys=SCG.Dictionary();
+    when(flow!=null)
+    {
+      mutable at=0;
+      foreach(parameter in parameters) { when(parameter.decl!=null) parameterKeys[flow.Key(parameter.decl)]="p"+at.ToString(); at++; }
+    }
     // the borrowed local that keeps `origin' borrowed at `node', or null
     def borrower(origin : LocalValue, node : object) : LocalValue
     {
@@ -509,6 +786,47 @@ internal sealed class BorrowHolders
       def found=facts(value);
       when(found!=null && (!found.Labels.IsEmpty || !found.Origins.IsEmpty))
         Message.Error(value.Location,name(value)+" "+describe(found)+" and cannot be "+place);
+    }
+    // a change through a place that may be a borrowed object by another name (`h.file' after `h.file = f'); and where
+    // it may be one the caller gives, the pair is kept apart at the calls (`p0.file|p1')
+    def aliased(objectValue : TExpr, node : TExpr) : void
+    {
+      when(flow!=null)
+      {
+        def own=match(root(objectValue)) { | null => null | local => flow.Key(local) };
+        def objects=flow.Refers(objectValue);
+        mutable reported=false;
+        foreach(item in objects)
+        {
+          mutable local;
+          when(!reported && item!=own && flow.Locals.TryGetValue(item,out local))
+          {
+            def holder=borrower(local,node);
+            when(holder!=null)
+            {
+              reported=true;
+              Message.Error(node.Location,"this may change `"+local.Name+"' by another name, and `"+local.Name+"' is borrowed by `"+holder.Name+"' until its last use");
+            }
+          }
+        }
+        // (the caller's objects this may be, against the caller's objects borrowed now)
+        foreach(entry in parameterKeys)
+        {
+          mutable local;
+          when(flow.Locals.TryGetValue(entry.Key,out local) && !objects.Contains(entry.Key) && borrower(local,node)!=null)
+            foreach(item in objects)
+            {
+              def path=flow.Path(item,parameterKeys);
+              when(path!=null && path.Contains(".") && !path.StartsWith(entry.Value+"."))
+                lock(recordedApart)
+                {
+                  mutable list;
+                  unless(recordedApart.TryGetValue(method,out list)) { list=SCG.List(); recordedApart[method]=list; }
+                  unless(list.Contains((path,entry.Value))) list.Add((path,entry.Value));
+                }
+            }
+        }
+      }
     }
     // a change of what a local names (or of the object): the borrow it is under must be over, and it is no borrow
     def change(place : TExpr, node : TExpr) : void
@@ -612,6 +930,11 @@ internal sealed class BorrowHolders
                 Message.Error(node.Location,"a borrow field is set in a constructor of its type, from a parameter borrowed as it is (`"+field.Name+" : T["+BorrowSignature.Join(FieldLabels(field),",")+"]')");
             | _ =>
               change(target,node);
+              match(Ownership.Strip(target))
+              {
+                | TExpr.FieldMember(receiver,_) | TExpr.ArrayIndexer(receiver,_) when !self(receiver) => aliased(receiver,node)
+                | _ => ()
+              }
               when(facts(value)!=null) escape(value,"stored here");
           }
           info.Skip();
@@ -645,7 +968,11 @@ internal sealed class BorrowHolders
               else
               {
                 def local=root(receiver);
-                when(local!=null && holders.ContainsKey(canonical(local)) && HolderType(receiver.Type)==null && Writes(callee)) change(receiver,node);
+                when(local!=null && holders.Count>0 && HolderType(receiver.Type)==null && Writes(callee))
+                {
+                  when(holders.ContainsKey(canonical(local))) change(receiver,node);
+                  aliased(receiver,node);
+                }
                 info.Walk(receiver);
               }
             | TExpr.OpCode | TExpr.StaticRef | TExpr.LocalFunRef => ();
@@ -701,6 +1028,7 @@ internal sealed class BorrowHolders
   {
     mutable holders;
     unless(instances.TryGetValue(manager,out holders)) return;
+    Finish(manager);
     def lookup(name : string) : TypeInfo
     {
       match(manager.CoreEnv.LookupType(["Nemerle","Internal",name])) { | Some(marker) when !(marker is TypeBuilder) => marker | _ => null }
@@ -709,12 +1037,44 @@ internal sealed class BorrowHolders
     def parametersMarker=lookup("BorrowParametersAttribute");
     when(signatureMarker==null || parametersMarker==null) return;
     def members=lock(holders.Marked) SCG.List(holders.Marked);
+    // (what methods do with the objects they are given, for the libraries' callers)
+    def aliasText(method : MethodBuilder) : string
+    {
+      def visible = !method.Name.StartsWith("_N_") && (method.Attributes %&& NemerleModifiers.Public || method.Attributes %&& NemerleModifiers.Protected || method.Attributes %&& NemerleModifiers.Internal);
+      def summary=if(!visible) null else holders.AliasOf(method,false);
+      if(summary==null || summary.Empty) "" else summary.Format()
+    }
+    // (every typed method's summary is kept for the next incremental compile, so a reused file's methods keep theirs)
+    when(manager.Incremental!=null)
+      foreach(entry in lock(holders.bodies) SCG.List(holders.bodies))
+        match(entry.Key)
+        {
+          | method is MethodBuilder =>
+            def summary=holders.AliasOf(method,false);
+            manager.Incremental.SaveAlias(method,if(summary==null) "" else summary.Format());
+          | _ => ();
+        }
+    // (and a reused file's emitted methods get the same attributes as when they were typed)
+    def emitted=SCG.HashSet(lock(holders.bodies) holders.bodies.Keys);
+    when(manager.Incremental!=null)
+      foreach(method in manager.Incremental.ReusedMethods) _=emitted.Add(method);
+    foreach(member in emitted)
+      match(member)
+      {
+        | method is MethodBuilder when !members.Contains(method) =>
+          def text=aliasText(method);
+          when(text.Length>0)
+            manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),manager.AttributeCompiler.MakeEmittedAttribute(signatureMarker.SystemType,text));
+        | _ => ();
+      }
     foreach(member in members)
       match(member)
       {
         | method is MethodBuilder =>
           def signature=holders.Signature(method);
           mutable text=signature.Format();
+          def extra=aliasText(method);
+          when(extra.Length>0) text+=";"+extra;
           def owner=method.DeclaringType;
           def holder=if(method.IsConstructor) BorrowTypes.BorrowParameters(owner) else [];
           unless(holder.IsEmpty)

@@ -1,0 +1,265 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.ownership;
+using Nemerle.Compiler.type_info;
+
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// What a method does with the objects it is given, for the callers that hold borrows:
+///   stores  `t.file<p0'      it stores its first argument in its object's field `file'
+///   results `p0.file'        its result may be its first argument's `file'
+///   apart   `p0.file|p1'     it changes `p0.file' while it borrows its second argument: a caller may not give an
+///                            object that is both
+/// (`t' is its object, `pN' its arguments; a path goes through fields, `[]' through array elements.)
+internal sealed class AliasSummary
+{
+  public Stores : SCG.List[string * string]=SCG.List();
+  public Results : SCG.List[string]=SCG.List();
+  public Apart : SCG.List[string * string]=SCG.List();
+  public Empty : bool { get { Stores.Count==0 && Results.Count==0 && Apart.Count==0 } }
+
+  public Format() : string
+  {
+    def parts=SCG.List();
+    def joined(items : SCG.List[string*string], mark : string) : string
+    {
+      def texts=SCG.List();
+      foreach((one,two) in items) texts.Add(one+mark+two);
+      string.Join(",",texts)
+    }
+    when(Stores.Count>0) parts.Add("s="+joined(Stores,"<"));
+    when(Results.Count>0) parts.Add("a="+string.Join(",",Results.ToArray()));
+    when(Apart.Count>0) parts.Add("x="+joined(Apart,"|"));
+    string.Join(";",parts)
+  }
+
+  public static Parse(text : string) : AliasSummary
+  {
+    def result=AliasSummary();
+    foreach(part in text.Split(';'))
+    {
+      def items(prefix : string) : array[string]
+      { if(part.StartsWith(prefix)) part.Substring(prefix.Length).Split(',') else array[] }
+      foreach(item in items("s=")) { def at=item.IndexOf('<'); when(at>0) result.Stores.Add((item.Substring(0,at),item.Substring(at+1))); }
+      foreach(item in items("a=")) when(item.Length>0) result.Results.Add(item);
+      foreach(item in items("x=")) { def at=item.IndexOf('|'); when(at>0) result.Apart.Add((item.Substring(0,at),item.Substring(at+1))); }
+    }
+    result
+  }
+}
+
+/// The objects each place of a function may refer to. An object is a local (`l12', what it was made as or given as),
+/// the function's own object (`t'), or what a field held before the function ran (`l12.file'): a field's set is what
+/// was stored in it here, and what it held before.
+internal sealed class AliasFlow
+{
+  summary : IMethod -> AliasSummary;
+  canonical : LocalValue -> LocalValue;
+  isSelf : TExpr -> bool;
+  public Stored : SCG.Dictionary[string,SCG.HashSet[string]]=SCG.Dictionary();
+  public Extra : SCG.Dictionary[string,SCG.HashSet[string]]=SCG.Dictionary();
+  public Locals : SCG.Dictionary[string,LocalValue]=SCG.Dictionary();
+  mutable grew : bool;
+
+  public this(summary : IMethod -> AliasSummary, canonical : LocalValue -> LocalValue, isSelf : TExpr -> bool)
+  { this.summary=summary; this.canonical=canonical; this.isSelf=isSelf; }
+
+  public Key(local : LocalValue) : string
+  {
+    def at=canonical(local);
+    def key="l"+at.Id.ToString();
+    Locals[key]=at;
+    key
+  }
+
+  /// (bounds: paths of up to two fields, and up to `Most' objects for a place; past them a place is not followed)
+  public static Most : int=32;
+  static Depth(item : string) : int { mutable count=0; foreach(c in item) when(c=='.') count++; count }
+
+  Add(table : SCG.Dictionary[string,SCG.HashSet[string]], key : string, items : SCG.HashSet[string]) : void
+  {
+    when(Depth(key)>2) return;
+    mutable set;
+    unless(table.TryGetValue(key,out set)) { set=SCG.HashSet(); table[key]=set; }
+    foreach(item in items) when(set.Count<Most && Depth(item)<=2 && set.Add(item)) grew=true;
+  }
+
+  /// What a field of these objects may hold: what was stored in it, and what it held before.
+  public Field(objects : SCG.HashSet[string], field : string) : SCG.HashSet[string]
+  {
+    def result=SCG.HashSet();
+    foreach(item in objects)
+      when(result.Count<Most && Depth(item)<2)
+      {
+        def key=item+"."+field;
+        _=result.Add(key);
+        mutable set;
+        when(Stored.TryGetValue(key,out set)) result.UnionWith(set);
+      }
+    result
+  }
+
+  /// The objects a value may be.
+  public Refers(value : TExpr) : SCG.HashSet[string]
+  {
+    match(Ownership.Strip(value))
+    {
+      | null => SCG.HashSet()
+      | TExpr.This => SCG.HashSet(["t"])
+      | other when isSelf(other) => SCG.HashSet(["t"])
+      | TExpr.LocalRef(local) =>
+        def key=Key(local);
+        def result=SCG.HashSet([key]);
+        mutable more;
+        when(Extra.TryGetValue(key,out more)) result.UnionWith(more);
+        result
+      | TExpr.FieldMember(receiver,field) => Field(Refers(receiver),field.Name)
+      | TExpr.ArrayIndexer(receiver,_) => Field(Refers(receiver),"[]")
+      | TExpr.Call(function,arguments,_) =>
+        match(Ownership.Strip(function))
+        {
+          | TExpr.MethodRef(receiver,callee,_,_) => Results(callee,Refers(receiver),arguments)
+          | TExpr.StaticRef(_,callee is IMethod,_) => Results(callee,SCG.HashSet(),arguments)
+          | _ => SCG.HashSet()
+        }
+      | TExpr.If(_,yes,no,_,_) => def result=Refers(yes); result.UnionWith(Refers(no)); result
+      | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) => Refers(last)
+      | _ => SCG.HashSet()
+    }
+  }
+
+  Results(callee : IMethod, receiver : SCG.HashSet[string], arguments : list[Parm]) : SCG.HashSet[string]
+  {
+    def result=SCG.HashSet();
+    def known=if(callee==null) null else summary(callee);
+    when(known!=null) foreach(path in known.Results) result.UnionWith(Resolve(path,receiver,arguments));
+    result
+  }
+
+  /// The objects a summary's path names at a call.
+  public Resolve(path : string, receiver : SCG.HashSet[string], arguments : list[Parm]) : SCG.HashSet[string]
+  {
+    def parts=path.Split('.');
+    mutable objects=if(parts[0]=="t") SCG.HashSet(receiver ?? SCG.HashSet())
+      else
+      {
+        mutable index=0;
+        if(parts[0].StartsWith("p") && int.TryParse(parts[0].Substring(1),out index) && index<arguments.Length)
+          Refers(arguments.Nth(index).expr)
+        else SCG.HashSet()
+      };
+    for(mutable at=1;at<parts.Length;at++) objects=Field(objects,parts[at]);
+    objects
+  }
+
+  /// A call's stores, by its summary.
+  Apply(callee : IMethod, receiver : SCG.HashSet[string], arguments : list[Parm]) : void
+  {
+    def known=if(callee==null) null else summary(callee);
+    when(known!=null)
+      foreach((target,source) in known.Stores)
+      {
+        def dot=target.LastIndexOf('.');
+        when(dot>0)
+        {
+          def owners=Resolve(target.Substring(0,dot),receiver,arguments);
+          def field=target.Substring(dot+1);
+          def values=Resolve(source,receiver,arguments);
+          foreach(owner in owners) Add(Stored,owner+"."+field,values);
+        }
+      }
+  }
+
+  Step(node : object) : void
+  {
+    match(node)
+    {
+      | TExpr.DefValIn(local,value,_) =>
+        match(Ownership.Strip(value))
+        {
+          | TExpr.Call(TExpr.StaticRef(_,callee is IMethod,_),arguments,_)
+          | TExpr.Call(TExpr.MethodRef(_,callee,_,_),arguments,_) when callee.MemberKind==System.Reflection.MemberTypes.Constructor =>
+            Apply(callee,SCG.HashSet([Key(local)]),arguments)
+          | _ => Add(Extra,Key(local),Refers(value))
+        }
+      | TExpr.Assign(target,value) =>
+        match(Ownership.Strip(target))
+        {
+          | TExpr.LocalRef(local) => Add(Extra,Key(local),Refers(value))
+          | TExpr.FieldMember(receiver,field) =>
+            def values=Refers(value);
+            foreach(owner in Refers(receiver)) Add(Stored,owner+"."+field.Name,values)
+          | TExpr.ArrayIndexer(receiver,_) =>
+            def values=Refers(value);
+            foreach(owner in Refers(receiver)) Add(Stored,owner+".[]",values)
+          | _ => ()
+        }
+      | TExpr.Call(function,arguments,_) =>
+        match(Ownership.Strip(function))
+        {
+          | TExpr.MethodRef(receiver,callee,_,_) => Apply(callee,Refers(receiver),arguments)
+          | TExpr.StaticRef(_,callee is IMethod,_) => Apply(callee,SCG.HashSet(),arguments)
+          | _ => ()
+        }
+      | _ => ()
+    }
+  }
+
+  /// Follows the body until nothing more is learned.
+  public Run(body : TExpr) : void
+  {
+    grew=true;
+    mutable rounds=0;
+    while(grew && rounds<8)
+    {
+      grew=false; rounds++;
+      ExprWalker().Walk(body,info=>
+        match(info.Node)
+        {
+          | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip()
+          | node => Step(node)
+        });
+    }
+  }
+
+  /// A path of the function's own objects for an object (`p0.file', `t'), by its parameters; null when it is none.
+  public Path(item : string, parameters : SCG.Dictionary[string,string]) : string
+  {
+    def dot=item.IndexOf('.');
+    def head=if(dot<0) item else item.Substring(0,dot);
+    def tail=if(dot<0) "" else item.Substring(dot);
+    if(head=="t") item
+    else
+    {
+      mutable named;
+      if(parameters.TryGetValue(head,out named)) named+tail else null
+    }
+  }
+
+  /// The summary of a function from its flow: the stores into its own objects' fields, and its results.
+  public Summarize(parameters : SCG.Dictionary[string,string], results : list[TExpr]) : AliasSummary
+  {
+    def result=AliasSummary();
+    foreach(entry in Stored)
+    {
+      def target=Path(entry.Key,parameters);
+      when(target!=null)
+        foreach(item in entry.Value)
+        {
+          def source=Path(item,parameters);
+          when(source!=null && source!=target && result.Stores.Count<Most && !result.Stores.Contains((target,source))) result.Stores.Add((target,source));
+        }
+    }
+    foreach(value in results)
+      foreach(item in Refers(value))
+      {
+        def path=Path(item,parameters);
+        when(path!=null && result.Results.Count<Most && !result.Results.Contains(path)) result.Results.Add(path);
+      }
+    result
+  }
+}
