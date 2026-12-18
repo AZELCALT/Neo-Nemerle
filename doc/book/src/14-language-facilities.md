@@ -230,6 +230,39 @@ error. What it borrows is read-only through it, and its borrow fields are set
 in its constructors from parameters borrowed as they are. A holder can be a
 class or a struct, and can hold another holder. Libraries keep all of this.
 
+Another name for a borrowed object counts too. A field, a local or a result may
+refer to it (`h.file` after `h.file = f`, `Holder(f)`, `h.Set(f)`, or `h.Get()`),
+and changing it through that name while the borrow lives is the same error.
+Across calls, each method's summary says what it stores where, what it returns,
+and which of its arguments it changes while it borrows another; a call that gives
+it one object for both is an error:
+
+```nemerle
+class File { public mutable N : int; public Close() : void { N = 0; } public Read() : int { N } }
+struct LineReader[x] { public file : File[x]; public this(file : File[x]) { this.file = file; } public Next() : int { file.Read() + 1 } }
+Open(f : File[x]) : LineReader[x] { LineReader(f) }
+class Holder { public mutable file : File; public this(f : File) { file = f; } }
+
+Use(h : Holder, f : File) : int
+{
+  def reader = Open(f);
+  h.file.Close();       // fine here: `h.file` may be another file
+  reader.Next()
+}
+
+def f = File();
+f.N = 41;
+System.Console.WriteLine(Use(Holder(File()), f));
+```
+
+```text
+42
+```
+
+`Use(Holder(f), f)` is an error: `Use` changes `h.file` while it borrows `f`, and
+there they are the same object. Aliases stay allowed; only a change through one
+while the object is borrowed is checked. Libraries keep the summaries.
+
 Only programs that were errors before mean borrows here: `File` takes no type
 argument, or `x` is no type. `class Box[x] { items : list[x]; }` is the classic
 generic type it always was.

@@ -84,8 +84,9 @@ it violates the type system, the same way generic types were "not here yet" befo
   value can be handed to an `async` function. Ownership is a policy on the variable, so generic types can be owned as
   they are. Function types lend their arguments by rule, `(x[Reader]:File) -> int`, and carry a
   whole contract, `fun(x[Owner] : File, a[Reader] : File) : File -> [a] \ IO`, handing ownership through them. Types store a borrow with `File[x]` fields
-  (`struct LineReader[x]`), checked in the function that has the holder and kept in libraries; a borrow reached
-  through another name the function cannot see (a field that also refers to the object) is not tracked. Rules are
+  (`struct LineReader[x]`), checked in the function that has the holder and kept in libraries. Other names for a
+  borrowed object (`h.file` after `h.file = f`) are followed by origin sets, and each method's summary of what it
+  stores, returns and keeps apart goes into its library; an ordinary .NET call is taken to store nothing. Rules are
   written in parts, `rule Tx { live always; use write, move; exclusive; must; }`: how long (`live call`, `always`, a
   borrow `x`, `x within y`), what for (read, write, lend, move), shared or exclusive, and how often (many, once,
   must). Lifetimes are written only where a borrow is held, as `live x within y`. Keep ownership opt-in through policies and leave managed memory with the
