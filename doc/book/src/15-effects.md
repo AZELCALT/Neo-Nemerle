@@ -543,7 +543,9 @@ access to explicitly shared mutable cells can happen again on each branch.
 ### Owned values and `resume[Owner]`
 
 A value that is still owned at a `perform` belongs to the rest of the computation, as
-it does to a closure that captures it. So the handler owns `resume`:
+it does to a closure that captures it. So the handler owns `resume`. A live
+shared or exclusive borrow also requires `resume[Owner]`. This lets the handler
+resume once within the call while the loan is still valid:
 
 ```nemerle
 rule Owner { owned; }
