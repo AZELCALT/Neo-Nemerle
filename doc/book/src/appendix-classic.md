@@ -141,6 +141,9 @@ parse error near keyword `mask'
 
 ## Classic behavior worth knowing
 
+See [Logic in Nemerle and Neo-Nemerle](17-logic.md) for classic predicates and guards alongside
+flow-sensitive typing in the revived compiler.
+
 These are classic Nemerle and unchanged, but they surprise people coming from C#:
 
 - `_ % 2 == 0` is not a predicate: the `_` makes a function of the nearest operator, `_ % 2`. Write `x => x % 2 == 0`.

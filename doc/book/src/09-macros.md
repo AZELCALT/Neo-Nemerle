@@ -358,6 +358,9 @@ want declared grammar rules, precedence or composition of languages. A zone is
 the middle ground when directly building and transforming the local AST is
 enough.
 
+For a proposed use of declaration macros and macro zones in program
+verification, see [Contract macros in Neo-Nemerle](17-logic.md#contract-macros-in-neo-nemerle).
+
 ## Macros and the license
 
 Macros change the language. This fork's license therefore asks that a distributed macro library, and any macro or
