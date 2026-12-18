@@ -34,10 +34,11 @@ code that doesn't use them is ordinary Nemerle.
 | Async functions, C# interop, targets | [Working with .NET](12-dotnet.md) |
 | Effect contracts, regions, `perform` and `handle` | [Effects and handlers](15-effects.md) |
 | Ownership policies, borrows, snapshots, synchronization | [Ownership-qualified locals](02-common-concepts.md#ownership-qualified-locals), [status](14-language-facilities.md) |
+| Classic predicates and guards, contract macros, and proposed Hoare verification | [Logic in Nemerle and Neo-Nemerle](17-logic.md) |
 | Moving classic Nemerle code | [Coming from classic Nemerle](appendix-classic.md) |
 
-Every example in this book is compiled and run by `tests/check-book.py`, and its output is compared with what the book
-shows. If an example is here, it works on the current compiler.
+Runnable `nemerle` examples are compiled and run by `tests/check-book.py`, which compares their output with what the
+book shows. The logic chapter also includes illustrative contract notation for a proposed feature.
 
 ## Conventions
 
