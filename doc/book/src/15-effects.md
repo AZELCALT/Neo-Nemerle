@@ -579,10 +579,13 @@ closed
 Calling an owned `resume` uses it up: a second call on the same path, a call in a loop,
 or keeping it for later is an error. When it is never called, the value is cleaned up.
 With a plain `resume`, which may be called many times, a value held across the operation
-is an error at the place that holds it. The compiler follows this through calls and
-libraries. Where a caller cannot know it (a function value, an interface or an overridden
-method), holding an owned value across an operation is an error. All operations of one
-effect that a handler answers are owned together.
+is an error. The compiler follows this through calls and libraries. When a method
+implements an interface or overrides a method in the same compilation, the compiler
+can publish its one-shot requirement on the declared effect in the shared method
+slot. Callers through that slot use `resume[Owner]` for that effect, including when
+they reference the slot from a DLL. A later implementation must fit the published
+requirement. A function value that leaves an effect with a live owner or borrow
+is still rejected. All operations of one effect that a handler answers are owned together.
 
 An `async` function or an iterator handles the effects of its body itself; it cannot leave
 them to its caller.

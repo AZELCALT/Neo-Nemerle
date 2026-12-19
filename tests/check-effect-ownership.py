@@ -48,7 +48,10 @@ CASES = [
     ('nested-inner-owned','W(handle { handle {Work()} with {One.one(resume[Owner])=>resume(1)} } with {One.one(resume)=>resume(2)});','a read|a closed|1'),
     ('clause-holds','C():int { handle { perform One.one()+perform Ask.ask() } with { One.one(resume) => { '+F+'def r=resume(1); file.Read(r) } } } W(handle {C()} with {Ask.ask(resume)=>resume(5)+resume(6); Ask.tell(n,resume)=>resume()});','!plain `resume'),
     ('clause-holds-owned','C():int { handle { perform One.one()+perform Ask.ask() } with { One.one(resume) => { '+F+'def r=resume(1); file.Read(r) } } } W(handle {C()} with {Ask.ask(resume[Owner])=>resume(5); Ask.tell(n,resume[Owner])=>resume()});','a read|a closed|6'),
-    ('interface','interface I { Go():int \\ One; } class A : I { public Go():int \\ One+IO+State+Throw { '+F+'def n=perform One.one(); file.Read(n) } } def i:I=A(); W(handle {i.Go()} with {One.one(resume)=>resume(1)+resume(2)});','!cannot know'),
+    ('interface','interface I { Go():int \\ One+IO; } class A : I { public Go():int \\ One+IO { '+F+'def n=perform One.one(); file.Read(n) } } def i:I=A(); W(handle {i.Go()} with {One.one(resume)=>resume(1)+resume(2)});','!plain `resume'),
+    ('interface-owned','interface I { Go():int \\ One+IO; } class A : I { public Go():int \\ One+IO { '+F+'def n=perform One.one(); file.Read(n) } } def i:I=A(); W(handle {i.Go()} with {One.one(resume[Owner])=>resume(1)});','a read|a closed|1'),
+    ('interface-borrow','interface I { Go(x[Reader]:array[int]):int \\ One+State; } class A : I { public Go(x[Reader]:array[int]):int \\ One+State { def n=perform One.one(); x[0]+n } } def i:I=A(); W(handle {i.Go(array[40])} with {One.one(resume[Owner])=>resume(2)});','42'),
+    ('override-owned','abstract class B { public abstract Go():int \\ One+IO; } class A : B { public override Go():int \\ One+IO { '+F+'def n=perform One.one(); file.Read(n) } } def i:B=A(); W(handle {i.Go()} with {One.one(resume[Owner])=>resume(1)});','a read|a closed|1'),
     ('override','abstract class B { public abstract Go():int; } class A : B { public override Go():int { '+F+'def n=perform One.one(); file.Read(n) } } def i:B=A(); W(handle {i.Go()} with {One.one(resume)=>resume(1)+resume(2)});','!cannot know'),
     ('value-lambda','Run(f:void->int):int { handle { f() } with { One.one(resume)=>resume(1)+resume(2) } } W(Run(()=>{ '+F+'def n=perform One.one(); file.Read(n) }));','!function value'),
     ('value-method','Run(f:void->int):int { handle { f() } with { One.one(resume)=>resume(1)+resume(2) } } W(Run(Work));','!cannot know'),
@@ -118,7 +121,15 @@ for name, source, want in CASES:
 if not a.case or 'library' in a.case:
     library, dll = work / 'held.n', work / 'held.dll'
     library.write_text(PRE.replace('class File', 'public class File').replace('effect ', 'public effect ')
-                       .replace('\nInner', '\npublic Inner').replace('\nWork', '\npublic Work').replace('rule ', 'public rule '))
+                       .replace('\nInner', '\npublic Inner').replace('\nWork', '\npublic Work').replace('rule ', 'public rule ')
+                       + r'''
+public interface IWork { Go():int \ One+IO; }
+public interface IFree { Go():int \ One+IO; }
+public class WorkImpl : IWork {
+    public Go():int \ One+IO { let f[Owner]:File=File("a"); def n=perform One.one(); f.Read(n) }
+}
+public MakeWork():IWork { WorkImpl() }
+''')
     code, text = ncc(library, dll, '-target:library')
     assert code == 0, text
     library.unlink()
@@ -128,6 +139,10 @@ if not a.case or 'library' in a.case:
         ('library-never', 'System.Console.WriteLine(handle {Work()} with {One.one(resume[Owner])=>0});', 'a closed|0'),
         ('library-plain', 'System.Console.WriteLine(handle {Work()} with {One.one(resume)=>resume(42)});', '!plain `resume'),
         ('library-free', 'System.Console.WriteLine(handle {Inner()} with {One.one(resume)=>resume(1)+resume(2)});', '3'),
+        ('library-interface-owned', 'def i=MakeWork(); System.Console.WriteLine(handle {i.Go()} with {One.one(resume[Owner])=>resume(42)});', 'a read|a closed|42'),
+        ('library-interface-plain', 'def i=MakeWork(); System.Console.WriteLine(handle {i.Go()} with {One.one(resume)=>resume(42)});', '!plain `resume'),
+        ('library-interface-new-implementation', r'class A : IWork { public Go():int \ One+IO { let f[Owner]:File=File("a"); def n=perform One.one(); f.Read(n) } } def i:IWork=A(); System.Console.WriteLine(handle {i.Go()} with {One.one(resume[Owner])=>resume(42)});', 'a read|a closed|42'),
+        ('library-interface-strengthened', r'class A : IFree { public Go():int \ One+IO { let f[Owner]:File=File("a"); def n=perform One.one(); f.Read(n) } } System.Console.WriteLine(1);', '!must require one-shot resumption'),
     ]:
         main = work / 'use.n'
         main.write_text('using held;\n' + source + '\n')

@@ -92,8 +92,10 @@ it violates the type system, the same way generic types were "not here yet" befo
   must). Lifetimes are written only where a borrow is held, as `live x within y`. Keep ownership opt-in through policies and leave managed memory with the
   CLR.
 - **Owned values and handlers.** A handler takes a continuation holding an affine owner or a live borrow with
-  `resume[Owner]`, which is called at most once. Open: a
-  function value or an interface method that holds one across an effect it leaves to its caller. An `async` function
+  `resume[Owner]`, which is called at most once. Interface and virtual slots can publish a one-shot requirement
+  for declared effects based on implementations in the same compilation. A later implementation must fit the
+  slot's published requirements. Function values that leave an effect with a live owner or borrow remain open.
+  An `async` function
   cannot leave an effect to its caller at all. A value held across an `await` whose task never ends is not disposed of.
 - **Flix-inspired regions.** Named regions cover fresh arrays of any element (struct element fields too), loops and
   branches, `@` in loops and in local functions that are only called, and helpers that read, write or allocate in the
