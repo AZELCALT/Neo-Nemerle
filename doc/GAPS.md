@@ -123,15 +123,52 @@ and resource limits remain to be designed.
 
 ### Ada 2022 backend and low-level interaction
 
-Explore Ada 2022 as a compilation target for low-level code and as a path to hosting the interpreter outside the
-CLR. Define how code on each side calls across the boundary, represents data and buffers, and declares who owns
-them. Keep the interpreter's host interface usable from both execution environments.
+An Ada 2022 target is deferred until Hoare contracts and the subtype rules it
+needs have a foundation. Start with range constraints and the rules that let
+callers rely on contracts through subtyping. Use the compiler's typed and
+lowered representation before CLR IL emission as the starting point for the
+native lowering.
 
-### Hoare-style contracts
+The native release profile can use ARC for managed allocations on that
+target. Reuse ownership facts to distinguish moves and borrows from references
+that need retain and release. Representation, reference cycles, the ABI,
+and the small runtime needed for features such as `Content` still need design.
+The interpreter's host interface should be usable from both execution
+environments.
 
-Explore Ada- and SPARK-inspired contracts for what a routine requires, what it guarantees on return, and what it
-may change. A buffer append could require a free slot, guarantee that the count increases by one, and identify
-the slot it writes. Decide which conditions are checked at runtime and which can be proved by the compiler.
+### Hoare-style static verification
+
+Ordinary builds enforce preconditions, normal-exit postconditions, and loop
+invariants at runtime. Assemblies record preconditions, postconditions, and
+declared `writes` paths. The compiler checks direct field and array-element
+stores through the receiver and parameters against those paths. The ordinary
+footprint check still needs to follow aliases and transitive calls. Checked
+subtypes support integer ranges and invariants, Boolean and string
+invariants, and enum membership constraints.
+
+The [proof driver](../samples/counter_proof.md) generates Lean obligations
+for supported scalar routines, direct integer fields, and one-dimensional
+integer arrays. It checks overflow, bounds, integer subtype narrowing, and
+loop invariant entry and preservation in the supported fragment. It uses
+parameter ownership and declared write footprints to preserve facts across
+calls. Pinned DLLs can supply certified field and array summaries with
+scalar arguments, including exact indexed effects for straight-line array
+updates. The reports share proof-step references.
+
+- **Storage origins.** Export typed origins for local aliases, nested
+  object paths, and arrays reached through those paths. Carry disjointness
+  and invalidation through alias joins and calls.
+- **Control flow.** Expand typed-body coverage to loop-local declarations,
+  exceptional exits, suspension, and effect handlers. The current call
+  summaries describe normal returns.
+- **Binary summaries.** Generalize indexed frames beyond straight-line
+  updates and extend reusable summaries to the remaining supported methods,
+  including scalar-returning routines. Complex array writers currently
+  supply their certified postconditions while the written contents are
+  treated as unknown.
+- **Proof coverage.** Support general quantified invariants and termination,
+  and reason about predicate subtypes beyond integer ranges, including
+  strings and enums.
 
 ### Prototype dictionaries with Content tracking
 

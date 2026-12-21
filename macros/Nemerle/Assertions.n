@@ -35,6 +35,7 @@ using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.Utility;
 using Nemerle.Compiler.Parsetree;
 using Nemerle.Collections;
+using Nemerle.Imperative;
 
 // ---- assertions.n (Nemerle.Assertions) ----
 /// Enforces that given parameter is not a null value.
@@ -200,6 +201,449 @@ macro ContractScalarSnapshot(expression)
   }
 }
 
+// Confirm the call selected by the normal typer before accepting an exported edge.
+macro ContractProofCheckCall(body, name, ownerType = null)
+{
+  def ctx = Nemerle.Macros.ImplicitCTX();
+  def typed = ctx.TypeExpr(body, ctx.CurrentTypeBuilder.InternalType.Void);
+  def expected = match (name) { | <[ $(text : string) ]> => text | _ => "" };
+  def owner = if (ownerType == null) ctx.CurrentTypeBuilder : TypeInfo else ctx.BindType(ownerType).Fix().TypeInfo;
+  def selected(node : Nemerle.Compiler.Typedtree.TExpr) : IMethod
+  {
+    match (node)
+    {
+      | Nemerle.Compiler.Typedtree.TExpr.DebugInfo(inner, _) => selected(inner)
+      | Nemerle.Compiler.Typedtree.TExpr.Call(
+          Nemerle.Compiler.Typedtree.TExpr.StaticRef(_, callee is IMethod, _), _, _) => callee
+      | _ => null
+    }
+  }
+  def callee = selected(typed);
+  unless (callee != null && callee.Name == expected && callee.DeclaringType.Equals(owner))
+    Message.Error(body.Location, $"contract proof export: the typed call does not match '$expected'");
+  <[ $(typed : typed) ]>
+}
+
+// A source field, array element, or local may type as a different kind of lvalue.
+macro ContractProofCheckStore(body, receiver, member)
+{
+  def ctx = Nemerle.Macros.ImplicitCTX();
+  def typed = ctx.TypeExpr(body, ctx.CurrentTypeBuilder.InternalType.Void);
+  def root = match (receiver) { | <[ $(text : string) ]> => text | _ => "" };
+  def label = match (member) { | <[ $(text : string) ]> => text | _ => "" };
+  def unwrap(node : Nemerle.Compiler.Typedtree.TExpr) : Nemerle.Compiler.Typedtree.TExpr
+  {
+    match (node)
+    {
+      | Nemerle.Compiler.Typedtree.TExpr.DebugInfo(inner, _) => unwrap(inner)
+      | Nemerle.Compiler.Typedtree.TExpr.Delayed(delayed) =>
+        unless (delayed.IsResolved) delayed.Resolve();
+        if (delayed.IsResolved) unwrap(delayed.ResolutionResult) else node
+      | _ => node
+    }
+  }
+  def localMatches(node : Nemerle.Compiler.Typedtree.TExpr) : bool
+  {
+    match (unwrap(node))
+    {
+      | Nemerle.Compiler.Typedtree.TExpr.LocalRef(local) => local.Name == root
+      | _ => false
+    }
+  }
+  def valid = match (unwrap(typed))
+  {
+    | Nemerle.Compiler.Typedtree.TExpr.Assign(target, _) =>
+      def target = unwrap(target);
+      target.Type.Equals(ctx.CurrentTypeBuilder.InternalType.Int32) &&
+      match (target)
+      {
+        | Nemerle.Compiler.Typedtree.TExpr.FieldMember(obj, field) =>
+          field.Name == label && localMatches(obj)
+        | Nemerle.Compiler.Typedtree.TExpr.ArrayIndexer(obj, [_]) =>
+          label == "[]" && localMatches(obj)
+        | Nemerle.Compiler.Typedtree.TExpr.LocalRef(local) => label == "" && local.Name == root
+        | _ => false
+      }
+    | _ => false
+  };
+  unless (valid) Message.Error(body.Location, "contract proof export: the typed assignment target does not match the collected storage");
+  <[ $(typed : typed) ]>
+}
+
+/// True when the given prefix contains no occurrence of the requested value.
+macro NoMatchBefore(arrayExpr, keyExpr, endExpr)
+{
+  <[
+    def key : int = $keyExpr;
+    def finish : int = $endExpr;
+    mutable position : int = 0;
+    while (position < finish && ($arrayExpr)[position] != key)
+      position = position + 1;
+    position == finish
+  ]>
+}
+
+// Export a deliberately small source fragment for the opt-in proof driver.
+internal module ScalarContractExport
+{
+  public Write(directory : string, method : MethodBuilder, body : PExpr, post : PExpr) : string
+  {
+    def stringify(value : string) { System.Text.Json.JsonSerializer.Serialize.[string](value) }
+    def parameters = method.GetParameters();
+    def intType = method.DeclaringType.InternalType.Int32;
+    def longType = method.DeclaringType.InternalType.Int64;
+    def numeric(ty : FixedType) : option[FixedType * long * long]
+    {
+      if (ty.Equals(intType))
+        Some((intType, System.Int32.MinValue : long, System.Int32.MaxValue : long))
+      else if (ty.Equals(longType))
+        Some((longType, System.Int64.MinValue, System.Int64.MaxValue))
+      else match (ty)
+      {
+        | FixedType.Class(info, []) =>
+          Nemerle.Compiler.typer.Typer.CheckedIntegerSubtype(Macros.Manager(), info)
+        | _ => None()
+      }
+    }
+    def number(n : long) { n.ToString(System.Globalization.CultureInfo.InvariantCulture) }
+    def reject(node : PExpr)
+    {
+      throw System.NotSupportedException($"unsupported proof expression at $(node.Location): $node")
+    }
+    def policies = method.GetParameterOwnership();
+    def namedPolicies = NList.Map2(parameters, policies, (parameter, policy) => (parameter.Name, policy));
+    def mode(name : string) : string
+    {
+      def pair = namedPolicies.Find(p => p[0] == name);
+      match (pair) { | Some((_, policy)) when policy != null => policy.Mode | _ => "" }
+    }
+    def fieldPath(node : PExpr) : string
+    {
+      match (node)
+      {
+        | PExpr.Member(PExpr.Ref(receiver), Splicable.Name(field)) =>
+          match (parameters.Find(p => p.Name == receiver.Id))
+          {
+            | Some(parameter) when ["exclusive", "shared"].Contains(mode(receiver.Id)) =>
+              def type = parameter.Type.Fix().TypeInfo;
+              match (type.LookupMember(field.Id))
+              {
+                | [member is IField] when !type.IsValueType && !member.IsStatic && !member.IsVolatile
+                    && member.GetMemType().Equals(intType) =>
+                  receiver.Id + "." + field.Id
+                | _ => reject(node)
+              }
+            | _ => reject(node)
+          }
+        | _ => reject(node)
+      }
+    }
+    def isArray(parameter : Nemerle.Compiler.Typedtree.TParameter) : bool
+    {
+      match (parameter.Type.Fix())
+      {
+        | FixedType.Array(element, 1) => element.Equals(intType) && ["shared", "exclusive"].Contains(mode(parameter.Name))
+        | _ => false
+      }
+    }
+    def arrays = parameters.Filter(isArray);
+    def isArrayName(name : string) { arrays.Exists(p => p.Name == name) }
+    mutable locals : list[string] = [];
+    def wide = match (numeric(method.ReturnType.Fix()))
+    {
+      | Some((ty, _, _)) => ty.Equals(longType)
+      | _ => false
+    };
+    def longValue(node : PExpr) : bool
+    {
+      match (node)
+      {
+        | PExpr.Ref(name) =>
+          parameters.Exists(p => p.Name == name.Id) || name.Id == "value"
+        | PExpr.Member(PExpr.Ref(name), Splicable.Name(member)) =>
+          member.Id == "Value" && (parameters.Exists(p => p.Name == name.Id) || name.Id == "value")
+        | PExpr.Literal(Nemerle.Compiler.AST.Literal.Integer(_, _, type)) =>
+          type != null && type.Equals(longType)
+        | PExpr.Call(PExpr.Ref(op), [inner]) when op.Id == "old" => longValue(inner)
+        | PExpr.Call(PExpr.Ref(op), [left, right]) when op.Id == "+" || op.Id == "-" =>
+          longValue(left) || longValue(right)
+        | _ => false
+      }
+    }
+    def encode(node : PExpr, isPost : bool) : string
+    {
+      def nested(parts : list[PExpr]) { string.Join(",", parts.Map(part => encode(part, isPost)).ToArray()) }
+      match (node)
+      {
+        | PExpr.Member(PExpr.Ref(source), Splicable.Name(member)) when member.Id == "Value"
+            && ((isPost && source.Id == "value") || parameters.Exists(p => p.Name == source.Id
+                && !p.Type.Equals(intType) && !p.Type.Equals(longType) && numeric(p.Type.Fix()).IsSome)) =>
+          stringify(source.Id)
+        | PExpr.Call(PExpr.Ref(name), [PExpr.Member(PExpr.Ref(source), Splicable.Name(member))])
+            when isPost && name.Id == "old" && member.Id == "Value"
+                 && parameters.Exists(p => p.Name == source.Id && !p.Type.Equals(intType)
+                     && !p.Type.Equals(longType) && numeric(p.Type.Fix()).IsSome) =>
+          stringify(source.Id)
+        | PExpr.Member(PExpr.Ref(arrayName), Splicable.Name(member))
+            when isArrayName(arrayName.Id) && member.Id == "Length" =>
+          "[\"length\"," + stringify(arrayName.Id) + "]"
+        | PExpr.Call(PExpr.Ref(name), [PExpr.Indexer(PExpr.Ref(arrayName), [index])])
+            when isPost && name.Id == "old" && isArrayName(arrayName.Id) =>
+          "[\"old_index\"," + stringify(arrayName.Id) + "," + encode(index, false) + "]"
+        | PExpr.Indexer(PExpr.Ref(arrayName), [index]) when isArrayName(arrayName.Id) =>
+          "[\"index\"," + stringify(arrayName.Id) + "," + encode(index, isPost) + "]"
+        | PExpr.Call(PExpr.Member(PExpr.Member(PExpr.Ref(root), Splicable.Name(group)),
+                                  Splicable.Name(member)), [items, key, finish])
+            when root.Id == "Nemerle" && group.Id == "Assertions" && member.Id == "NoMatchBefore" =>
+          match (items)
+          {
+            | PExpr.Ref(arrayName) when isArrayName(arrayName.Id) =>
+              "[\"prefix\"," + stringify(arrayName.Id) + "," + nested([key, finish]) + "]"
+            | _ => reject(items)
+          }
+        | PExpr.Sequence([inner]) => encode(inner, isPost)
+        | PExpr.Literal(Nemerle.Compiler.AST.Literal.Integer(number, negative, _))
+            when number <= (if (wide) (if (negative) 9223372036854775808UL else 9223372036854775807UL)
+                            else if (negative) 2147483648UL else 2147483647UL) =>
+          (if (negative) "-" else "") + number.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        | <[ true ]> => "true"
+        | <[ false ]> => "false"
+        | <[ if ($condition) $yes else $no ]> =>
+          "[\"if\"," + nested([condition, yes, no]) + "]"
+        | PExpr.Call(PExpr.Ref(name), [PExpr.Member as member]) when isPost && name.Id == "old" =>
+          "[\"old_field\"," + stringify(fieldPath(member)) + "]"
+        | PExpr.Member as member =>
+          "[\"field\"," + stringify(fieldPath(member)) + "]"
+        | PExpr.Call(PExpr.Ref(name), [PExpr.Ref(parameter)]) when isPost && name.Id == "old"
+            && parameters.Exists(p => p.Name == parameter.Id) =>
+          stringify(parameter.Id)
+        | PExpr.Ref(name) when (isPost && name.Id == "value") || (parameters.Exists(p => p.Name == name.Id) || locals.Contains(name.Id)) =>
+          stringify(name.Id)
+        | PExpr.Call(PExpr.Ref(op), [a, b])
+            when ["+", "-", "<", "<=", ">", ">=", "==", "!=", "&&", "||"].Contains(op.Id) =>
+          when (wide && (op.Id == "+" || op.Id == "-") && !longValue(a) && !longValue(b))
+            throw System.NotSupportedException("an Int64 proof operation needs a known Int64 operand");
+          "[" + stringify(op.Id) + "," + nested([a, b]) + "]"
+        | PExpr.Call(PExpr.Ref(name), args) when !isPost =>
+          match (method.DeclaringType.LookupMember(name.Id))
+          {
+            | [callee is IMethod] when callee.IsStatic && callee.DeclaringType.Equals(method.DeclaringType)
+                && callee.GetParameters().Length == args.Length =>
+              "[\"call\"," + stringify(name.Id) + ",[" + nested(args) + "]]"
+            | _ => reject(node)
+          }
+        | _ => reject(node)
+      }
+    }
+    try
+    {
+      def fieldMethod = method.ReturnType.Equals(FixedType.Void());
+      def scalars = parameters.Filter(p => numeric(p.Type.Fix()).IsSome);
+      def references = parameters.Filter(p => numeric(p.Type.Fix()).IsNone);
+      def arrayMethod = arrays.Length == 1 && references.Length == 1;
+      def resultShape = numeric(method.ReturnType.Fix());
+      def bits =
+        match (resultShape)
+        {
+          | Some((ty, _, _)) when ty.Equals(longType) => 64
+          | _ => 32
+        };
+      def baseType = if (bits == 64) longType else intType;
+      unless (method.IsStatic && !parameters.Exists(p => p.Name == "value")
+              && scalars.ForAll(fun (parameter)
+                  {
+                    match (numeric(parameter.Type.Fix()))
+                    {
+                      | Some((ty, _, _)) => ty.Equals(baseType)
+                      | _ => false
+                    }
+                  })
+              && (if (fieldMethod)
+                    references.Exists(p => mode(p.Name) == "exclusive")
+                    && references.ForAll(p => ["exclusive", "shared"].Contains(mode(p.Name)))
+                  else resultShape.IsSome && (references.IsEmpty || arrayMethod && bits == 32)))
+        throw System.NotSupportedException("proof export requires a single integer width or a supported array or field method");
+
+      def rangeJson(ty : FixedType) : string
+      {
+        match (numeric(ty))
+        {
+          | Some((_, lo, hi)) => "[" + number(lo) + "," + number(hi) + "]"
+          | _ => "null"
+        }
+      }
+      when (!fieldMethod && !method.ReturnType.Equals(baseType))
+        match (resultShape)
+        {
+          | Some((_, lo, hi)) when
+              (bits == 64 && lo == System.Int64.MinValue && hi == System.Int64.MaxValue) ||
+              (bits == 32 && lo == System.Int32.MinValue && hi == System.Int32.MaxValue) =>
+            throw System.NotSupportedException("proof export cannot establish a predicate subtype result from range metadata");
+          | _ => ()
+        }
+      def unwrap(node : PExpr, pres : list[PExpr]) : PExpr * list[PExpr]
+      {
+        match (node)
+        {
+          | <[ ContractPrecondition($condition, $_, $rest) ]> => unwrap(rest, condition :: pres)
+          | _ => (node, pres.Rev())
+        }
+      }
+      def (result, pres) = unwrap(body, []);
+      def metadata(name : string) : list[string]
+      {
+        method.GetModifiers().GetCustomAttributes().MapFiltered(
+          fun (expression)
+          {
+            match (expression)
+            {
+              | PExpr.Call(PExpr.Member(_, Splicable.Name(attribute)),
+                  [PExpr.Literal(Nemerle.Compiler.AST.Literal.String(_))]) => attribute.Id == name
+              | _ => false
+            }
+          },
+          fun (expression)
+          {
+            match (expression)
+            {
+              | PExpr.Call(_, [PExpr.Literal(Nemerle.Compiler.AST.Literal.String(text))]) => text
+              | _ => ""
+            }
+          })
+      }
+      def writes = metadata("ContractWriteAttribute");
+      def effects = metadata("EffectContractAttribute");
+      def strings(items : list[string]) { string.Join(",", items.Map(stringify).ToArray()) }
+      def flatten(node : PExpr) : list[PExpr]
+      {
+        match (node)
+        {
+          | PExpr.Sequence(items) => items.FoldRight([], (item, tail) => flatten(item) + tail)
+          | PExpr.Void | <[ () ]> => []
+          | _ => [node]
+        }
+      }
+      when (arrayMethod || fieldMethod)
+        foreach (step in flatten(result))
+          match (step)
+          {
+            | PExpr.DefMutable(PExpr.TypeEnforcement(PExpr.Ref(name), <[ int ]>), _) =>
+              when (locals.Contains(name.Id) || parameters.Exists(p => p.Name == name.Id) || name.Id == "value")
+                throw System.NotSupportedException("proof locals must have unique names");
+              locals ::= name.Id;
+            | _ => ()
+          }
+      def encodeStatement(statement : PExpr) : string
+      {
+          match (statement)
+          {
+            | PExpr.DefMutable(PExpr.TypeEnforcement(PExpr.Ref(name), <[ int ]>), initial)
+                when (arrayMethod || fieldMethod) && locals.Contains(name.Id) =>
+              "[\"local_init\"," + stringify(name.Id) + "," + encode(initial, false) + "]"
+            | PExpr.Assign(PExpr.Ref(name), value) when (arrayMethod || fieldMethod) && locals.Contains(name.Id) =>
+              "[\"local_set\"," + stringify(name.Id) + "," + encode(value, false) + "]"
+            | <[ break ]> => "[\"break\"]"
+            | <[ continue ]> => "[\"continue\"]"
+            | <[ return $returned ]> when arrayMethod && !fieldMethod =>
+              "[\"return_value\"," + encode(returned, false) + "]"
+            | <[ return ]> | <[ return () ]> => "[\"return\"]"
+            | <[ if ($guard) $yes else $no ]> =>
+              def arm(code : PExpr) { "[" + string.Join(",", flatten(code).Map(encodeStatement).ToArray()) + "]" }
+              "[\"branch\"," + encode(guard, false) + "," + arm(yes) + "," + arm(no) + "]"
+            | <[ when ($guard) $yes ]> =>
+              def arm = string.Join(",", flatten(yes).Map(encodeStatement).ToArray());
+              "[\"branch\"," + encode(guard, false) + ",[" + arm + "],[]]"
+            | <[ Nemerle.CoreMacros.WhileWithInvariant($guard, $invariantExpr, $loopBody) ]> =>
+              def arm = string.Join(",", flatten(loopBody).Map(encodeStatement).ToArray());
+              "[\"loop\"," + encode(guard, false) + "," + encode(invariantExpr, false) + ",[" + arm + "]]"
+            | <[ Nemerle.CoreMacros.ForWithInvariant($init, $guard, $change, $invariantExpr, $loopBody) ]> =>
+              def initializers = flatten(init).Map(encodeStatement);
+              def arm = string.Join(",", flatten(loopBody).Map(encodeStatement).ToArray());
+              def update = string.Join(",", flatten(change).Map(encodeStatement).ToArray());
+              def loop = "[\"loop\"," + encode(guard, false) + "," + encode(invariantExpr, false) + ",[" + arm + "],[" + update + "]]";
+              "[\"steps\"," + string.Join(",", (initializers + [loop]).ToArray()) + "]"
+            | PExpr.Assign(PExpr.Indexer(PExpr.Ref(arrayName), [index]), value)
+                when isArrayName(arrayName.Id) && mode(arrayName.Id) == "exclusive" =>
+              unless (writes.Contains(arrayName.Id))
+                throw System.NotSupportedException("array assignment is outside the declared writes footprint: " + arrayName.Id);
+              "[\"array_store\"," + stringify(arrayName.Id) + "," + encode(index, false) + "," + encode(value, false) + "]"
+            | PExpr.Assign(PExpr.Member(PExpr.Ref(receiver), _) as target, value) when mode(receiver.Id) == "exclusive" =>
+              def path = fieldPath(target);
+              unless (writes.Contains(path))
+                throw System.NotSupportedException("assignment to " + path + " is outside the declared writes footprint");
+              "[\"store\"," + stringify(path) + "," + encode(value, false) + "]"
+            | PExpr.Call(target, args) =>
+              def (owner, name) =
+                match (target)
+                {
+                  | PExpr.Ref(name) => (method.DeclaringType : TypeInfo, name.Id)
+                  | PExpr.Member(receiver, Splicable.Name(name)) =>
+                    (method.DeclaringType.GlobalEnv.BindType(receiver).Fix().TypeInfo, name.Id)
+                  | _ => throw System.NotSupportedException("unsupported proof call target")
+                };
+              match (owner.LookupMember(name))
+              {
+                | [callee is IMethod] when callee.IsStatic && callee.DeclaringType.Equals(owner)
+                    && callee.GetParameters().Length == args.Length =>
+                  def encodedArguments = NList.Map2(args, callee.GetParameters(), fun (argument, formal)
+                  {
+                    if (numeric(formal.Type.Fix()).IsSome) encode(argument, false)
+                    else match (argument)
+                    {
+                      | PExpr.Ref(actual) when ["exclusive", "shared"].Contains(mode(actual.Id)) => stringify(actual.Id)
+                      | _ => reject(argument)
+                    }
+                  });
+                  def assembly = if (owner is TypeBuilder) "null" else stringify(owner.SystemType.Assembly.GetName().Name);
+                  "[\"field_call\"," + stringify(name) + ",[" + string.Join(",", encodedArguments.ToArray()) + "]," + stringify(owner.FullName) + "," + assembly + "]"
+                | _ => reject(statement)
+              }
+            | _ => reject(statement)
+          }
+      }
+      def bodySteps = flatten(result);
+      def encodedSteps =
+        if (arrayMethod && !fieldMethod)
+          match (bodySteps.Rev())
+          {
+            | (PExpr.Ref as tail) :: rest =>
+              rest.Rev().Map(encodeStatement) + ["[\"return_value\"," + encode(tail, false) + "]"]
+            | _ => bodySteps.Map(encodeStatement)
+          }
+        else if (fieldMethod) bodySteps.Map(encodeStatement)
+        else [];
+      def encodedBody =
+        if (fieldMethod || arrayMethod)
+          "[" + string.Join(",", (stringify("steps") :: encodedSteps).ToArray()) + "]"
+        else encode(result, false);
+      def json = "{\"name\":" + stringify(method.Name) +
+        ",\"owner\":" + stringify(method.DeclaringType.FullName) +
+        ",\"source\":" + stringify(method.Location.ToString()) +
+        ",\"scalarBits\":" + bits.ToString() +
+        ",\"parameterRanges\":[" + string.Join(",", scalars.Map(p => rangeJson(p.Type.Fix())).ToArray()) + "]" +
+        ",\"resultRange\":" + rangeJson(method.ReturnType.Fix()) +
+        ",\"returnsValue\":" + (if (fieldMethod) "false" else "true") +
+        ",\"arrays\":[" + strings(arrays.Map(p => p.Name)) + "]" +
+        ",\"references\":[" + strings(references.Map(p => p.Name)) + "]" +
+        ",\"referenceModes\":[" + strings(references.Map(p => mode(p.Name))) + "]" +
+        ",\"argumentOrder\":[" + strings(parameters.Map(p => p.Name)) + "]" +
+        ",\"writes\":[" + strings(writes) + "]" +
+        ",\"effects\":[" + strings(effects) + "]" +
+        ",\"parameters\":[" + string.Join(",", scalars.Map(p => stringify(p.Name)).ToArray()) +
+        "],\"requires\":[" + string.Join(",", pres.Map(pre => encode(pre, false)).ToArray()) +
+        "],\"result\":" + encodedBody + ",\"ensures\":" + encode(post, true) + "}";
+      System.IO.File.WriteAllText(System.IO.Path.Combine(directory, System.Guid.NewGuid().ToString() + ".json"), json);
+      if (fieldMethod || arrayMethod) "" else null
+    }
+    catch
+    {
+      | error is System.NotSupportedException =>
+        Message.Error(method.Location, "contract proof export: " + error.Message);
+        null
+    }
+  }
+}
+
 /** Enforces given boolean condition at the end of method invocation.  
 
     It checks at runtime, that given condition is true at the end
@@ -223,6 +667,11 @@ macro Ensures (_ : TypeBuilder, m : MethodBuilder, assertion, other = null)
 syntax ("ensures", assertion, Optional ("otherwise", other))
 {
   m.GetModifiers().AddCustomAttribute(ContractClauseMetadata.Create("ensures", assertion, other));
+  def proofDirectory = System.Environment.GetEnvironmentVariable("NEMERLE_PROOF_EXPORT");
+  def checkedBody =
+    if (string.IsNullOrEmpty(proofDirectory)) null
+    else ScalarContractExport.Write(proofDirectory, m, m.Body, assertion);
+
   mutable snapshots : list[PExpr] = [];
   mutable snapshotIndex = 0;
   def condition = Macros.TraverseExpr(None(), assertion, false, (inPattern, after, node) =>
@@ -249,8 +698,44 @@ syntax ("ensures", assertion, Optional ("otherwise", other))
       <[ assert($condition, "The ``Ensures'' contract of method `" +
                  $(m.Name : string) + "' has been violated.") ]>;
 
-  def addChecks(body)
+  def addChecks(original)
   {
+    def verifyCalls(node : PExpr) : PExpr
+    {
+      match (node)
+      {
+        | PExpr.Sequence(items) => PExpr.Sequence(node.Location, items.Map(verifyCalls))
+        | <[ if ($guard) $yes else $no ]> =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ if ($guard) $(verifyCalls(yes)) else $(verifyCalls(no)) ]>)
+        | <[ when ($guard) $yes ]> =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location, <[ when ($guard) $(verifyCalls(yes)) ]>)
+        | <[ Nemerle.CoreMacros.WhileWithInvariant($guard, $invariantExpr, $loopBody) ]> =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ Nemerle.CoreMacros.WhileWithInvariant($guard, $invariantExpr, $(verifyCalls(loopBody))) ]>)
+        | <[ Nemerle.CoreMacros.ForWithInvariant($init, $guard, $change, $invariantExpr, $loopBody) ]> =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ Nemerle.CoreMacros.ForWithInvariant($(verifyCalls(init)), $guard, $(verifyCalls(change)),
+                                                   $invariantExpr, $(verifyCalls(loopBody))) ]>)
+        | <[ break ]> | <[ continue ]> | <[ return ]> | <[ return $_ ]> => node
+        | PExpr.Assign(PExpr.Member(PExpr.Ref(root), Splicable.Name(field)), _) =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ ContractProofCheckStore($node, $(root.Id : string), $(field.Id : string)) ]>)
+        | PExpr.Assign(PExpr.Indexer(PExpr.Ref(root), [_]), _) =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ ContractProofCheckStore($node, $(root.Id : string), "[]") ]>)
+        | PExpr.Assign(PExpr.Ref(root), _) =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ ContractProofCheckStore($node, $(root.Id : string), "") ]>)
+        | PExpr.Call(PExpr.Member(receiver, Splicable.Name(name)), _) =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location,
+            <[ ContractProofCheckCall($node, $(name.Id : string), $receiver) ]>)
+        | PExpr.Call(PExpr.Ref(name), _) =>
+          Nemerle.Compiler.UtilMacros.locate(node.Location, <[ ContractProofCheckCall($node, $(name.Id : string)) ]>)
+        | _ => node
+      }
+    }
+    def body = if (checkedBody == null) original else verifyCalls(original);
     def returnLabel = <[ $("_N_return" : global) ]>;
     def exitBody = PExpr.TypeEnforcement(body.Location, returnLabel, PExpr.Sequence(body.Location, [body]));
     def checks =
