@@ -110,12 +110,24 @@ public macro NotNullOrEmpty(_ : TypeBuilder, m : MethodBuilder, p : ParameterBui
 }
 
 /// Example: foo ([Requires (value != 4)] i : int) : void { ... }
+internal module ContractClauseMetadata
+{
+  public Create(kind : string, condition : PExpr, alternative : PExpr) : PExpr
+  {
+    def text = condition.ToString();
+    def alternate = alternative != null;
+    Nemerle.Compiler.UtilMacros.locate(condition.Location,
+      <[ Nemerle.Internal.ContractClauseAttribute($(kind : string), $(text : string), $(alternate : bool)) ]>)
+  }
+}
+
 [MacroUsage (MacroPhase.BeforeInheritance,
                      MacroTargets.Parameter,
                      Inherited = true, AllowMultiple = true)]
 macro Requires (_ : TypeBuilder, m : ParsedMethod, p : ParsedParameter, assertion, other = null)
 syntax ("requires", assertion, Optional ("otherwise", other))  
 {
+  p.AddCustomAttribute(ContractClauseMetadata.Create("requires", assertion, other));
   mutable loc = m.Body.Location;
   def check =
     if (other != null)
@@ -155,6 +167,7 @@ syntax ("requires", assertion, Optional ("otherwise", other))
 macro Requires (_ : TypeBuilder, m : ParsedMethod, assertion, other = null)
 syntax ("requires", assertion, Optional ("otherwise", other))
 {
+  m.AddCustomAttribute(ContractClauseMetadata.Create("requires", assertion, other));
   def check =
     if (other != null)
       <[ unless ($assertion) $other ]>
@@ -162,12 +175,29 @@ syntax ("requires", assertion, Optional ("otherwise", other))
       <[ assert($assertion, "The ``Requires'' contract of method `" +
                  $(m.Name : string) + "' has been violated.") ]>;
       
-  def newBody = Nemerle.Compiler.UtilMacros.locate(m.Body.Location, <[
-    $check;
-    $(m.Body)
-  ]>);
-    
+  def newBody = Nemerle.Compiler.UtilMacros.locate(m.Body.Location,
+    <[ ContractPrecondition($assertion, $check, $(m.Body)) ]>);
   m.Body = newBody;
+}
+
+// Keep method preconditions recognizable until Ensures has placed its entry reads.
+macro ContractPrecondition(_condition, check, body)
+{
+  <[ $check; $body ]>
+}
+
+macro ContractScalarSnapshot(expression)
+{
+  def ctx = Nemerle.Macros.ImplicitCTX();
+  def typed = ctx.TypeExpr(expression);
+  def ty = typed.ty.Fix();
+  if (ty.IsPrimitive || ty.Equals(ctx.CurrentTypeBuilder.InternalType.String))
+    <[ $(typed : typed) ]>
+  else
+  {
+    Message.Error(expression.Location, "old(...) requires a primitive, enum, or string value.");
+    PExpr.Error(expression.Location)
+  }
 }
 
 /** Enforces given boolean condition at the end of method invocation.  
@@ -192,27 +222,59 @@ syntax ("requires", assertion, Optional ("otherwise", other))
 macro Ensures (_ : TypeBuilder, m : MethodBuilder, assertion, other = null)
 syntax ("ensures", assertion, Optional ("otherwise", other))
 {
+  m.GetModifiers().AddCustomAttribute(ContractClauseMetadata.Create("ensures", assertion, other));
+  mutable snapshots : list[PExpr] = [];
+  mutable snapshotIndex = 0;
+  def condition = Macros.TraverseExpr(None(), assertion, false, (inPattern, after, node) =>
+    match (node)
+    {
+      | PExpr.Call(PExpr.Ref(name), arguments) when after && !inPattern && name.Id == "old" =>
+        match (arguments)
+        {
+          | [operand] =>
+            snapshotIndex++;
+            def local = <[ $("_N_contract_old_" + snapshotIndex.ToString() : dyn) ]>;
+            snapshots = <[ def $local = ContractScalarSnapshot($operand) ]> :: snapshots;
+            local
+          | _ =>
+            Message.Error(node.Location, "old(...) requires one entry expression.");
+            PExpr.Error(node.Location)
+        }
+      | _ => node
+    });
   def check =
     if (other != null)
-      <[ unless ($assertion) $other ]>
+      <[ unless ($condition) $other ]>
     else
-      <[ assert($assertion, "The ``Ensures'' contract of method `" +
+      <[ assert($condition, "The ``Ensures'' contract of method `" +
                  $(m.Name : string) + "' has been violated.") ]>;
-  
-  def newBody = Nemerle.Compiler.UtilMacros.locate(m.Body.Location, 
-    if (m.ReturnType.Equals (FixedType.Void ()))
-      <[
-        $(m.Body);
-        $check;
-      ]>
-    else
-      <[
-        def $("value" : usesite) = $(m.Body);
-        $check;
-        $("value" : usesite);
-      ]>);
-    
-    m.Body = newBody;
+
+  def addChecks(body)
+  {
+    def returnLabel = <[ $("_N_return" : global) ]>;
+    def exitBody = PExpr.TypeEnforcement(body.Location, returnLabel, PExpr.Sequence(body.Location, [body]));
+    def checks =
+      if (m.ReturnType.Equals(FixedType.Void()))
+        [exitBody, check]
+      else
+      {
+        def result = <[ $("value" : usesite) ]>;
+        [<[ def $result = $exitBody ]>, check, result]
+      };
+    PExpr.Sequence(body.Location, snapshots.Rev() + checks)
+  }
+
+  def insert(body)
+  {
+    match (body)
+    {
+      | <[ ContractPrecondition($pre, $before, $rest) ]> => <[ ContractPrecondition($pre, $before, $(insert(rest))) ]>
+      | _ => addChecks(body)
+    }
+  }
+
+  def newBody = Nemerle.Compiler.UtilMacros.locate(m.Body.Location, insert(m.Body));
+  m.Body = newBody;
 }
 
 /*

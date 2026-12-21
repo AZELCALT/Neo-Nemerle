@@ -34,6 +34,7 @@ using Nemerle.Assertions;
 using Nemerle.Utility;
 using Nemerle.CompilerMacros;
 using Nemerle.Compiler.AST;
+using Nemerle.Compiler.constant_folder;
 using Nemerle.Compiler.file_module_registry;
 using Nemerle.Compiler.global_env;
 using Nemerle.Compiler.Lexer;
@@ -69,6 +70,8 @@ using Nemerle.Compiler.Utility;
     | Dollar = 0x0020 // $
     | Where  = 0x0040 // where
     | ResultOrigins = 0x0080 // -> [parameters]
+    | ContractZone = 0x0100 // [requires ..., ensures ..., writes ...]
+    | SubtypeZone = 0x0200 // stops at the checked subtype constraint
     | All = (Pipe | Equal | Braces | Arrow | Where)
   }
 
@@ -1381,6 +1384,7 @@ using Nemerle.Compiler.Utility;
         // (attributes, before what they are on; `[1, 2].Iter(...)', `[a, b] |> F', `[x];' are a list's statement)
         | Token.SquareGroup => !(token.Next is Token.Operator || token.Next is Token.Semicolon);
         | Token.Identifier("type") => true;
+        | Token.Identifier("subtype") when token.Next is Token.Identifier => true;
         | Token.Identifier("hidden") when token.Next is Token.Identifier || token.Next is Token.Keyword => IsMemberStart(token.Next, script) || token.Next is Token.Keyword;
         | Token.Identifier =>
           match (token.Next)
@@ -2448,7 +2452,7 @@ using Nemerle.Compiler.Utility;
             | _                                                       => false
           }
 
-        | Token.Identifier("type") when _tok.Next is Token.Identifier => true
+        | Token.Identifier(word) when (word == "type" || word == "subtype") && _tok.Next is Token.Identifier => true
         
         // This is workaround for complete using directive. Without it compiler
         // parse "u" (which user type for complete "using") as expression and
@@ -2634,6 +2638,8 @@ using Nemerle.Compiler.Utility;
       match (tok)
       {
         | null | Token.Semicolon => true
+        | Token.SquareGroup when stop %&& TokenStoppers.SubtypeZone => true
+        | Token.SquareGroup as group when stop %&& TokenStoppers.ContractZone => IsContractZone(group)
         | Token.Operator("->") when stop %&& TokenStoppers.ResultOrigins && tok.Next is Token.SquareGroup => true
         | Token.LooseGroup(Token.Operator(str))
         | Token.Operator(str) =>
@@ -2933,6 +2939,203 @@ using Nemerle.Compiler.Utility;
       }
     }
 
+    parse_value_subtype(modifiers : AttributesAndModifiers, start : Location) : TopDeclaration
+    {
+      def name = get_splicable_id();
+      expect_operator(":");
+      def baseType = parse_expr(TokenStoppers.SubtypeZone);
+      def baseKind =
+        match (baseType)
+        {
+          | <[ int ]> => "int"
+          | <[ long ]> => "long"
+          | <[ bool ]> => "bool"
+          | <[ string ]> => "string"
+          | _ => "enum"
+        };
+      def numeric = baseKind == "int" || baseKind == "long";
+      def enumMember(expr : PExpr) : bool
+      {
+        match (expr)
+        {
+          | PExpr.Member(receiver, Splicable.Name) => receiver.ToString() == baseType.ToString()
+          | _ => false
+        }
+      }
+      def lowerLimit = if (baseKind == "long") System.Int64.MinValue else System.Int32.MinValue : long;
+      def upperLimit = if (baseKind == "long") System.Int64.MaxValue else System.Int32.MaxValue : long;
+      def zero =
+        match (baseKind)
+        {
+          | "bool" => <[ false ]>
+          | "string" => <[ "" ]>
+          | "enum" => <[ default($baseType) ]>
+          | _ => <[ (0 : $baseType) ]>
+        };
+      def scalar(n : long) : PExpr
+      {
+        if (baseKind == "long") <[ $(n : long) ]>
+        else <[ $(n :> int : int) ]>
+      }
+      def addBounds(lo : long, hi : long) : void
+      {
+        if (baseKind == "long")
+          modifiers.AddCustomAttribute(<[ Nemerle.Internal.CheckedLongRangeAttribute($(lo : long), $(hi : long)) ]>);
+        else
+          modifiers.AddCustomAttribute(<[ Nemerle.Internal.CheckedIntRangeAttribute($(lo :> int : int), $(hi :> int : int)) ]>);
+      }
+      def zone = match (get_token())
+      {
+        | Token.SquareGroup as group => group
+        | other =>
+          Error(other, "expected [range ...] or [invariant ...] after the subtype base type");
+          null
+      };
+      when (zone == null) return TopDeclaration.Class(start, name, modifiers, Typarms.Empty, [], []);
+      def at = start + zone.Location;
+      def clauses = TokenMap(zone, fun () { (get_token(), parse_expr()) });
+
+      def integer(expr : PExpr) : option[long]
+      {
+        match (ConstantFolder.FoldConstants(env, expr))
+        {
+          | PExpr.Literal(Literal.Integer(value, negative, _))
+              when value <= (if (negative) 9223372036854775808UL else 9223372036854775807UL) =>
+            def number =
+              if (value == 9223372036854775808UL) System.Int64.MinValue
+              else if (negative) -(value :> long) else value :> long;
+            if (lowerLimit <= number && number <= upperLimit) Some(number) else None()
+          | _ => None()
+        }
+      }
+
+      def predicate(expr : PExpr, replacement : PExpr) : PExpr
+      {
+        match (expr)
+        {
+          | PExpr.Ref(n) when n.Id == "value" => replacement
+          | PExpr.Member(PExpr.Ref(name), Splicable.Name(member)) when baseKind == "string"
+                && name.Id == "value" && member.Id == "Length" =>
+            PExpr.Member(expr.Location, replacement, Splicable.Name(member))
+          | PExpr.Literal(Literal.String) when baseKind == "string" => expr
+          | _ when baseKind == "enum" && enumMember(expr) => expr
+          | PExpr.Literal(Literal.Integer) | PExpr.Literal(Literal.Bool) => expr
+          | PExpr.Call(PExpr.Ref(op) as callee, args)
+              when ["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "!"].Contains(op.Id) =>
+            PExpr.Call(expr.Location, callee, args.Map(arg => predicate(arg, replacement)))
+          | _ => fatal_error(expr.Location, "unsupported expression in the subtype invariant")
+        }
+      }
+
+      def input = <[ _N_subtype_input ]>;
+      def membership(expr : PExpr) : PExpr
+      {
+        match (expr)
+        {
+          | <[ $left || $right ]> => <[ $(membership(left)) || $(membership(right)) ]>
+          | <[ $left && $right ]> => <[ $(membership(left)) && $(membership(right)) ]>
+          | <[ $(name : dyn) == $member ]> when name == "value" && enumMember(member) =>
+            <[ $input == $member ]>
+          | <[ $member == $(name : dyn) ]> when name == "value" && enumMember(member) =>
+            <[ $member == $input ]>
+          | _ => fatal_error(expr.Location, "an enum subtype invariant must compare value with named members of its base enum");
+        }
+      }
+      def (test, first, checkDefault) = match(clauses)
+      {
+        | [(Token.Identifier("range"), PExpr.Call(PExpr.Ref(op), [lower, upper]))] when op.Id == ".." && numeric =>
+          match (integer(lower), integer(upper))
+          {
+            | (Some(lo), Some(hi)) when lo <= hi =>
+              addBounds(lo, hi);
+              def loExpr = scalar(lo);
+              def hiExpr = scalar(hi);
+              (<[ $input >= $loExpr && $input <= $hiExpr ]>, loExpr, false)
+            | _ =>
+              Message.Error(zone.Location, "a subtype range needs ordered constant bounds of the base type");
+              (<[ false ]>, zero, false)
+          }
+        | (Token.Identifier("invariant"), condition) :: tail
+        | (Token.Keyword("invariant"), condition) :: tail =>
+          def witness =
+            match (tail)
+            {
+              | [] => zero
+              | [(Token.Identifier("default"), expression)]
+              | [(Token.Keyword("default"), expression)] =>
+                match (baseKind, expression)
+                {
+                  | ("bool", PExpr.Literal(Literal.Bool))
+                  | ("string", PExpr.Literal(Literal.String)) => expression
+                  | ("enum", _) when enumMember(expression) => expression
+                  | _ when numeric =>
+                    match (integer(expression))
+                    {
+                      | Some(n) => scalar(n)
+                      | _ =>
+                        Message.Error(expression.Location, "the subtype default must be an integer constant of the base type");
+                        zero
+                    }
+                  | _ =>
+                    Message.Error(expression.Location, "the subtype default must be a literal or named member of the base type");
+                    zero
+                }
+              | _ =>
+                Message.Error(zone.Location, "expected an optional default clause after the invariant");
+                zero
+            };
+          when (numeric) addBounds(lowerLimit, upperLimit);
+          def constraint = if (baseKind == "enum") membership(condition) else predicate(condition, input);
+          def constraint = if (baseKind == "string") <[ $input != null && $constraint ]> else constraint;
+          (constraint, witness, true)
+        | _ =>
+          Message.Error(zone.Location, "expected a numeric range or an invariant condition");
+          (<[ false ]>, zero, false)
+      };
+
+      def subtypeName = PExpr.Ref(name.Location, name.GetName());
+      def message = name.ToString() + " constraint failed";
+      def checkedInput =
+        if (baseKind == "enum") <[ $("_N_subtype_enum" : global) ($input) ]> else input;
+      def defaultValue = if (checkDefault) <[ _N_subtype_default ]> else <[ $first ]>;
+      def defaultMembers =
+        if (checkDefault)
+          [<[ decl: private static _N_subtype_default : $baseType; ]>,
+           <[ decl: static this() { _N_subtype_default = _N_subtype_check($first); } ]>]
+        else [];
+      def members = defaultMembers + [
+        <[ decl: private static _N_subtype_check(_N_subtype_input : $baseType) : $baseType
+          {
+            unless ($test) throw System.ArgumentOutOfRangeException("value", $(message : string));
+            $checkedInput
+          } ]>,
+        <[ decl: private _N_subtype_raw : $baseType; ]>,
+        <[ decl: private _N_subtype_initialized : bool; ]>,
+        <[ decl: private this(_N_subtype_input : $baseType)
+          {
+            def checkedValue = _N_subtype_check(_N_subtype_input);
+            def isDefault = checkedValue == $first;
+            _N_subtype_initialized = !isDefault;
+            _N_subtype_raw = if (isDefault) $zero else checkedValue;
+          } ]>,
+        <[ decl: public Value : $baseType
+          { get { if (_N_subtype_initialized) _N_subtype_raw else $defaultValue } } ]>
+      ];
+      def conversions = [
+        <[ decl: public static op_Implicit(_N_subtype_input : $baseType) : $subtypeName
+          { $subtypeName(_N_subtype_input) } ]>,
+        <[ decl: public static op_Implicit(input : $subtypeName) : $baseType { input.Value } ]>
+      ];
+      foreach (conversion in conversions)
+        conversion.modifiers.mods |= NemerleModifiers.SpecialName;
+      def members = members + conversions;
+      modifiers.mods |= NemerleModifiers.Struct;
+      def declaration = TopDeclaration.Class(at, name, modifiers, Typarms.Empty, [], members);
+      declaration._headerLocation = at;
+      foreach (member in members) member._definedIn = declaration;
+      declaration
+    }
+
     /** Parses toplevel type (like class, interface, etc.).
         Expects [toks] to be first token in type declaration.
      */
@@ -3171,6 +3374,7 @@ using Nemerle.Compiler.Utility;
             }
             
           | Token.Identifier("type") => processType("type")
+          | Token.Identifier("subtype") => parse_value_subtype(mods, startLocation)
           | x => Error (x, "expecting type declaration"); TopDeclaration.Delegate (null);
         };
 
@@ -3253,7 +3457,8 @@ using Nemerle.Compiler.Utility;
               when(initialized) InitBodyLocations(field,null,value.Location);
               field._env=env;
               members.Add(field);
-            | Token.Identifier("type") when peek_second_token() is Token.Identifier => parseNestedTypeDeclaration()
+            | Token.Identifier(word) when (word == "type" || word == "subtype") && peek_second_token() is Token.Identifier =>
+              parseNestedTypeDeclaration()
             | Token.Operator ("$") | Token.Identifier =>
               def id = get_splicable_id ();
               mutable is_property = false;
@@ -3285,7 +3490,11 @@ using Nemerle.Compiler.Utility;
                                                 parmsloc.EndLine, parmsloc.EndColumn);
               def ret_type = parse_return_type(true, prmsCloseLoc.FromEnd(), !is_property);
               def ret_type = if(is_property) ret_type else region_result(ret_type, mods);
-              unless(is_property) parse_result_origins(parms, mods);
+              unless(is_property)
+              {
+                parse_result_origins(parms, mods);
+                parse_contract_zone(mods);
+              }
               def typarms  = parse_where_constraints (tyvars);
 
               if (is_property)
@@ -4599,6 +4808,63 @@ using Nemerle.Compiler.Utility;
       }
     }
 
+    internal static IsContractZone(group : Token.SquareGroup) : bool
+    {
+      match (group.Child)
+      {
+        | Token.LooseGroup(Token.Identifier(name)) | Token.LooseGroup(Token.Keyword(name)) =>
+          name == "requires" || name == "ensures" || name == "writes"
+        | _ => false
+      }
+    }
+
+    parse_contract_zone(modifiers : AttributesAndModifiers) : void
+    {
+      match (peek_token())
+      {
+        | Token.SquareGroup as group when IsContractZone(group) =>
+          shift();
+          def clauses = TokenMap(group, fun ()
+          {
+            def token = get_token();
+            def clause =
+              match (token)
+              {
+                | Token.Identifier("requires") | Token.Keyword("requires") =>
+                  def condition = parse_expr();
+                  <[ Nemerle.Assertions.Requires($condition) ]>
+                | Token.Identifier("ensures") | Token.Keyword("ensures") =>
+                  def condition = parse_expr();
+                  <[ Nemerle.Assertions.Ensures($condition) ]>
+                | Token.Identifier("writes") | Token.Keyword("writes") =>
+                  def target = parse_expr();
+                  def path(node : PExpr) : string
+                  {
+                    match (node)
+                    {
+                      | PExpr.Ref(name) => name.Id
+                      | PExpr.This => "this"
+                      | PExpr.Member(receiver, Splicable.Name(name)) =>
+                        def prefix = path(receiver);
+                        if (prefix == null) null else prefix + "." + name.Id
+                      | _ => null
+                    }
+                  }
+                  match (path(target))
+                  {
+                    | null => fatal_error(target.Location, "writes requires a named storage path")
+                    | name => <[ Nemerle.Internal.ContractWriteAttribute($(name : string)) ]>
+                  }
+                | _ => fatal_error(token, "expected requires, ensures, or writes in the contract zone")
+              };
+            clause.Location = token.Location + clause.Location;
+            clause
+          });
+          modifiers.custom_attrs = modifiers.custom_attrs + clauses;
+        | _ => ()
+      }
+    }
+
     parse_return_type(allow_inference : bool, postHeaderLoc : Location, hasOriginSuffix : bool = false) : PExpr
     {
       match (peek_token ())
@@ -4612,7 +4878,7 @@ using Nemerle.Compiler.Utility;
             | Token.Semicolon | Token.Operator ("=") => PExpr.Error (colon.Location.FromEnd())
             | _ =>
               def stops=(TokenStoppers.Braces | TokenStoppers.Dollar | TokenStoppers.Equal | TokenStoppers.Where);
-              parse_expr(if(hasOriginSuffix) (stops | TokenStoppers.ResultOrigins) else stops)
+              parse_expr(if(hasOriginSuffix) (stops | TokenStoppers.ResultOrigins | TokenStoppers.ContractZone) else stops)
           }
 
         | t =>
@@ -5144,6 +5410,14 @@ using Nemerle.Compiler.Utility;
               rpn_op_stack = (OperatorInfo.Await, loc) :: rpn_op_stack;
               loop ()
 
+            | Token.Keyword(kind)
+                when (kind == "while" || kind == "for") && tok.Next is Token.RoundGroup
+                     && is_loop_contract(tok.Next.Next) =>
+              shift();
+              _expr_stack = parse_loop_contract(tok, kind == "for") :: _expr_stack;
+              _op_context = OpContext.Postfix;
+              loop ()
+
             | Token.Keyword (str)
             | Token.Operator (str) when str != "$" =>
               match (env.SyntaxKeywords.Find (str)) {
@@ -5223,6 +5497,7 @@ using Nemerle.Compiler.Utility;
                 if (should_stop(stop)) (null, loc)
                 else                   (env.LookupOperator(str),  loc)
 
+              | Token.SquareGroup when should_stop(stop) => (null, loc)
               | Token.SquareGroup(g, _, _) with grInfo = OperatorInfo.SquareInfo
               | Token.RoundGroup (g, _, _) with grInfo = OperatorInfo.RoundInfo  =>
                 group = g;
@@ -5455,6 +5730,56 @@ using Nemerle.Compiler.Utility;
       expect_operator("=>");
       def body=parse_expr();
       PExpr.Tuple(operation.Location+body.Location,[operation,body])
+    }
+
+    static is_loop_contract(group : Token) : bool
+    {
+      match (group)
+      {
+        | Token.SquareGroup(Token.LooseGroup(Token.Identifier("invariant")), _, _)
+        | Token.SquareGroup(Token.LooseGroup(Token.Keyword("invariant")), _, _) => true
+        | _ => false
+      }
+    }
+
+    parse_loop_contract(loop : Token, is_for : bool) : PExpr
+    {
+      def header = get_token() :> Token.RoundGroup;
+      def zone = get_token() :> Token.SquareGroup;
+      push_stream(match (header.Child) { | Token.LooseGroup(tokens) => tokens | _ => null });
+      def args =
+        if (is_for)
+        {
+          def part() { if (stream == null || stream is Token.Semicolon) <[ () ]> else parse_expr() }
+          def separator()
+          {
+            if (stream is Token.Semicolon) shift();
+            else Error(peek_token(), "expected ';' in the for loop header");
+          }
+          def init = part();
+          separator();
+          def condition = if (stream is Token.Semicolon) <[ true ]> else part();
+          separator();
+          [init, condition, part()]
+        }
+        else [parse_expr()];
+      pop_stream("loop header");
+
+      def conditions = TokenMap(zone, fun ()
+      {
+        match (get_token())
+        {
+          | Token.Identifier("invariant") | Token.Keyword("invariant") => parse_expr()
+          | other => fatal_error(other, "expected invariant in the loop contract zone")
+        }
+      });
+      def loopCondition = conditions.Tail.FoldLeft(conditions.Head, (a, b) => <[ $a && $b ]>);
+      def body = parse_block([]);
+      def full = args + [loopCondition, body];
+      def result = if (is_for) <[ Nemerle.CoreMacros.ForWithInvariant(..$full) ]>
+                   else <[ Nemerle.CoreMacros.WhileWithInvariant(..$full) ]>;
+      result.Location = loop.Location + body.Location;
+      result
     }
 
     parse_embedded_expr(stop : TokenStoppers) : PExpr

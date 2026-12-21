@@ -404,6 +404,63 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
 
     //public mutable _key : string;
     
+    CheckDirectContractWrites(body : TExpr) : void
+    {
+      when (current_method_builder.GetModifiers().IsEmpty) return;
+      def paths = match (Manager.CoreEnv.LookupType(["Nemerle", "Internal", "ContractWriteAttribute"]))
+      {
+        | Some(marker) =>
+          current_method_builder.GetModifiers().FindAttributesWithArgs(marker, current_type.GlobalEnv)
+            .FoldLeft([], fun ((_, args), paths)
+            {
+              match (args)
+              {
+                | [PExpr.Literal(Literal.String(path))] => path :: paths
+                | _ => paths
+              }
+            })
+        | _ => []
+      };
+      when (paths.IsEmpty) return;
+
+      def place(node : TExpr) : string
+      {
+        match (node)
+        {
+          | TExpr.DebugInfo(inner, _) | TExpr.MacroEnvelope(_, _, inner, _) => place(inner)
+          | TExpr.Delayed(delayed) when delayed.IsResolved => place(delayed.ResolutionResult)
+          | TExpr.This => "this"
+          | TExpr.LocalRef(local) when current_fun.Parameters.Exists(p => p.Declaration == local) => local.Name
+          | TExpr.FieldMember(receiver, field) =>
+            def root = place(receiver);
+            if (root == null) null else root + "." + field.Name
+          | TExpr.ArrayIndexer(receiver, _) => place(receiver)
+          | _ => null
+        }
+      }
+
+      ExprWalker().Walk(body, info =>
+      {
+        match (info.Node)
+        {
+          | TExpr.Assign(target, _) =>
+            def storage = match (target)
+            {
+              | TExpr.Delayed(delayed) when delayed.IsResolved => delayed.ResolutionResult
+              | _ => target
+            };
+            def path = match (storage)
+            {
+              | TExpr.FieldMember | TExpr.ArrayIndexer => place(storage)
+              | _ => null
+            };
+            when (path != null && !paths.Contains(path))
+              Message.Error(target.Location, $"assignment to $path is outside the declared writes footprint");
+          | _ => ()
+        }
+      });
+    }
+
     public RunFullTyping () : void
     {
       def timer = Stopwatch.StartNew();
@@ -484,6 +541,14 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               // only grow and the types are finitely many, and types that never compare equal stop after a few)
               when (facts.Grew && facts.Attempts < 16 && errorCount == Message.ErrorCount) restart_flow ();
               MaybeDumpTypedTree ("after delayed typings");
+              when (current_fun.decl == null && !Manager.IsCompletionInProgress
+                    && errorCount == Message.ErrorCount)
+                match (current_fun.body)
+                {
+                  | FunBody.Typed(body) => CheckDirectContractWrites(body)
+                  | _ => ()
+                }
+
               // an imported file's top-level code (its static constructor) holds the type's lock: threads started there
               // (what follows reads or writes what other methods' typing shares, or lowers the body: in source order on
               // the compiling thread, at the method's commit when it was typed on a worker, see ManagerClass.OnCommit)
@@ -1703,6 +1768,68 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
       | _ => (null, null, null, null)
     }
 
+    public static CheckedIntegerSubtype(manager : ManagerClass, type : TypeInfo) : option[FixedType * long * long]
+    {
+      def bounds(markerName : string, baseType : FixedType) : option[FixedType * long * long]
+      {
+        match (type)
+        {
+          | source is TypeBuilder =>
+            match (manager.CoreEnv.LookupType(["Nemerle", "Internal", markerName]))
+            {
+              | Some(marker) =>
+                match (source.FindAttributesWithArgs(marker))
+                {
+                  | [(_, [<[$(lo : int)]>, <[$(hi : int)]>])] =>
+                    Some((baseType, lo : long, hi : long))
+                  | [(_, [<[$(lo : long)]>, <[$(hi : long)]>])] =>
+                    Some((baseType, lo, hi))
+                  | _ => None()
+                }
+              | _ => None()
+            }
+          | _ =>
+            mutable found = None();
+            when (type.SystemType != null)
+              foreach (attr in type.SystemType.GetCustomAttributesData())
+                when ((attr.AttributeType.FullName ?? "").Replace('+', '.') == "Nemerle.Internal." + markerName &&
+                      attr.ConstructorArguments.Count == 2)
+                  match (attr.ConstructorArguments[0].Value, attr.ConstructorArguments[1].Value)
+                  {
+                    | (lo is int, hi is int) => found = Some((baseType, lo : long, hi : long))
+                    | (lo is long, hi is long) => found = Some((baseType, lo, hi))
+                    | _ => ()
+                  }
+            found
+        }
+      }
+
+      match (bounds("CheckedIntRangeAttribute", manager.InternalType.Int32))
+      {
+        | Some as result => result
+        | _ => bounds("CheckedLongRangeAttribute", manager.InternalType.Int64)
+      }
+    }
+
+    CheckSubtypeRangeLiteral(expr : TExpr, target : TypeVar) : void
+    {
+      match (expr, target.Hint)
+      {
+        | (TExpr.Literal(Literal.Integer(value, negative, _)), Some(FixedType.Class(type, [])))
+            when value <= (if (negative) 9223372036854775808UL else 9223372036854775807UL) =>
+          def literal =
+            if (value == 9223372036854775808UL) System.Int64.MinValue
+            else if (negative) -(value :> long) else value :> long;
+          match (CheckedIntegerSubtype(Manager, type))
+          {
+            | Some((_, lo, hi)) when literal < lo || literal > hi =>
+              ReportLocatedError(expr.Location, messenger, $"integer literal $literal is outside the inclusive range [$lo, $hi] of $(type.Name)");
+            | _ => ()
+          }
+        | _ => ()
+      }
+    }
+
     /// Returns null if has no cast
     NonLiteralCast(expr : TExpr, target : TypeVar, isAllNestedDelayedTypingResolved : out bool, speculative : bool) : TExpr
     {
@@ -1984,7 +2111,9 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
                 | StaticRef (_, meth is IMethod, _) when meth.BuiltinKind is ValueTypeConversion () =>
                   TExpr.TypeConversion (target, expr, target, ConversionKind.IL (local_context.IsChecked))
 
-                | _ => TExpr.TypeConversion (target, expr, target, ConversionKind.MethodCall (meth))
+                | _ =>
+                  unless (speculative) CheckSubtypeRangeLiteral(expr, target);
+                  TExpr.TypeConversion (target, expr, target, ConversionKind.MethodCall (meth))
               }
           }
           else if (target.Hint is Some (FixedType.Void))
@@ -3168,6 +3297,11 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
           def typed=TypeExpr(value,expected);
           DelayAction(expression,expected,DelayedLambdaAction(desc="algebraic operation",fn=last=>
             Nemerle.Compiler.effect_operations.EffectOperations.Mark(this,typed,last)))
+
+        | PExpr.Call(PExpr.Ref(name), [value]) when name.Id == "_N_subtype_enum" =>
+          def typed = TypeExpr(value, expected);
+          if (typed.Type.Fix().IsEnum) typed
+          else ReportFatal(messenger, "a named subtype base must be an enum");
 
         | PExpr.Call(PExpr.Ref(name),[value]) when name.Id=="_N_snapshot_copy" =>
           TypeSnapshot(value,expected)
@@ -9184,6 +9318,14 @@ internal type CustomTyperHandler = TExpr * (TExpr -> TExpr) -> TExpr;
               }
               else
                 Some(res1)
+
+            | Some (FixedType.Class(type, []) as bound)
+                when type.IsValueType && !type.IsPrimitive && !type.LookupMember("op_Implicit").IsEmpty =>
+              match (CheckedIntegerSubtype(typer.Manager, type))
+              {
+                | Some((baseType, _, _)) => Some (LookupOperatorIn (baseType, name))
+                | _ => Some (LookupOperatorIn (bound, name))
+              }
 
             | Some (FixedType.Class as bound) =>
               Some (LookupOperatorIn (bound, name))

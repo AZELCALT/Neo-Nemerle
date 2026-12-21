@@ -103,7 +103,7 @@ enough for method contracts written as attributes. Both forms can generate
 runtime checks. Expanded code goes through ordinary type, ownership and effect
 checking.
 
-## Proposal for the next feature: Hoare logic
+## Hoare logic
 
 A Hoare triple `{P} body {Q}` says that if precondition `P` holds before the
 body and the body terminates normally, postcondition `Q` holds afterward.
@@ -127,41 +127,203 @@ exclusive access, the effect contract describes which effects it may perform,
 and the Hoare contract establishes the relationship between the entry and
 exit states.
 
-### Implementation path
+### Runtime contracts
 
-1. **Prototype contracts with macros.** Extend the existing assertion
-   pattern to capture each supported `old` expression once at entry and
-   check the postcondition on normal returns. Start with scalar snapshots
-   taken through a valid read. Capturing an object reference alone would
-   still observe later mutations. Generate hygienic locals and retain source
-   locations for diagnostics. Account for any assertion failure in the
-   generated code's effect checking.
-2. **Generate proof obligations from typed code.** Begin with synchronous
-   functions over integers and Booleans, including assignments, branches,
-   explicit returns and calls to verified functions. Generate obligations
-   backward from each normal exit. For assignments, substitute the right-hand
-   expression into the required condition. For branches, prove each path
-   under its guard. For loops, add explicit invariants and check initiation,
-   preservation and the exit condition. Use integer semantics that model
-   overflow consistently with the compiler. Report an unproved obligation at
-   its source even when a runtime check is available.
-3. **Use ownership to establish which facts survive mutation.** Start with
-   an exclusive borrow of a counter or a fresh local region. Check that each
-   write is permitted by a live capability and falls within the declared
-   footprint. Preserve facts about disjoint locations across the call.
-   Invalidate facts about locations that may alias a write unless the contract
-   reestablishes them. Reuse the [ownership and lifetime
-   contracts](14-language-facilities.md) to prevent a postcondition from
-   reading a moved value or an expired borrow.
-4. **Use effects to determine which exits and calls need specifications.**
-   Admit pure helpers and supported state updates first. Use the existing
-   [region and callable effect contracts](15-effects.md) to locate potentially
-   affected state. An opaque call requires a trusted summary before a caller
-   can rely on a postcondition across it. Later, specify exceptional exits
-   separately and require explicit rules for suspension and handlers, since
-   a continuation can resume more than once.
+A method signature can end with a contract zone. It comes after the result
+type, any borrow-return origins, and any effect formula. Each of those
+suffixes is optional. Separate clauses inside the zone with commas. The runtime prototype supports
+`requires` on a method with a borrowed result. Checking `ensures` on such a
+method still needs a result temporary that preserves the borrow's origins.
 
-Test the increment contract with a valid implementation, a write outside its
-footprint, and a missing overflow precondition. Add a caller that can retain
-a fact about a disjoint counter and a case where aliasing prevents that proof.
-For the runtime prototype, test entry snapshots and early normal returns.
+```text
+Method(parameters) : ReturnType -> [origin] \ {Effect} [requires condition, ensures condition] { body }
+```
+
+In a method postcondition, `value` is the result and `old(expr)` captures a primitive,
+enum, or string value at entry, after the method's precondition. Each
+occurrence evaluates its operand once. A failed assertion throws. The
+postcondition checks both a final expression and an explicit normal return.
+
+```nemerle
+using Nemerle.Imperative;
+
+class Counter
+{
+  public mutable Count : int;
+
+  public Increment(early : bool) : int
+    [requires Count < System.Int32.MaxValue,
+     writes this.Count,
+     ensures Count == old(Count) + 1 && value == Count]
+  {
+    Count = Count + 1;
+    when (early) return Count;
+    Count
+  }
+}
+
+def counter = Counter();
+System.Console.WriteLine(counter.Increment(true));
+System.Console.WriteLine(counter.Increment(false));
+```
+```text
+1
+2
+```
+
+These checks evaluate the contract on each call. A failed precondition
+ends the contract before snapshots are captured. A throw from the method body
+does not run the postcondition. Use this prototype for synchronous methods.
+An assertion failure contributes the ordinary `Throw` effect. Static
+proof is a separate step. Normal compilation records preconditions,
+postconditions, and declared write paths in the assembly. It emits the
+runtime checks and rejects direct typed writes to receiver or parameter
+storage outside a declared footprint. Call effects, affine checks, and
+verified call summaries account for further constraints.
+
+A `writes` clause declares a storage path such as `this.Count` or
+`counter.Count`. Use a separate clause for each path.
+
+```nemerle,fail
+class Counter
+{
+  public mutable Count : int;
+  public mutable Other : int;
+
+  public Reset() : void [writes this.Count]
+  { Other = 0; }
+}
+```
+```text
+assignment to this.Other is outside the declared writes footprint
+```
+
+An object may be read to obtain a scalar snapshot, but capturing the whole
+object would only retain an alias to mutable state.
+
+```nemerle,fail
+using Nemerle.Assertions;
+
+class Box
+{
+  public mutable Number : int;
+
+  public static Check(box : Box) : bool
+    ensures old(box) == box
+  { true }
+}
+```
+```text
+old(...) requires a primitive, enum, or string value.
+```
+
+A contract zone can follow an explicit effect formula. An empty formula
+rejects this contract because the generated
+assertion can throw. Building the assertion exception also contributes
+`IO` under the current CLR call rules.
+
+```nemerle,fail
+class Contract
+{
+  public static Positive(x : int) : int \ {} [ensures value > 0]
+  { x }
+}
+```
+```text
+the declared effect formula {} does not match inferred {IO, Throw}
+```
+
+### Loop invariants
+
+Place an invariant zone between the loop header and its body. A `while`
+checks the invariant before each condition test, including the first one.
+A `for` checks it after initialization and after each update, before testing
+the condition again. A `continue` follows that same path. A `break`, return,
+or exception exits the loop directly.
+
+```nemerle
+mutable total = 0;
+for (mutable i = 0; i < 3; i = i + 1)
+  [invariant i >= 0 && i <= 3, invariant total == i]
+{
+  total = total + 1;
+}
+System.Console.WriteLine(total);
+```
+```text
+3
+```
+
+### Checked scalar subtypes
+
+An `int` or `long` subtype can declare an inclusive range or an invariant.
+A `bool` subtype can declare an invariant. An invariant names the candidate
+`value` and can use integer and Boolean literals and scalar operators.
+Conversion into the subtype checks the constraint. Conversion back exposes
+the base value, and arithmetic on numeric subtypes uses the base integer type.
+
+```nemerle
+subtype Percent : int [range 0 .. 100];
+subtype Even : int [invariant value % 2 == 0];
+subtype PositiveOdd : int [invariant value > 0 && value % 2 == 1, default 1];
+
+Increase(level : Percent) : Percent { level.Value + 1 }
+
+def level : Percent = 41;
+def increased : int = Increase(level);
+System.Console.WriteLine(increased);
+System.Console.WriteLine(default(PositiveOdd).Value);
+```
+```text
+42
+1
+```
+
+A range subtype defaults to its lower bound. An invariant subtype defaults to
+zero for integers and `false` for Booleans unless it names an explicit default. Its type
+initializer validates that value using the same invariant. Dynamic conversions outside the constraint
+throw `ArgumentOutOfRangeException`.
+
+Strings and enum values can also carry checked subtypes. A string invariant
+can compare literals or use `value.Length`. A string subtype rejects null
+before evaluating the invariant. Its default is the empty string unless
+the declaration supplies a different literal.
+
+An enum invariant lists allowed members by comparing `value` with named
+members of the base enum. A default member may be written explicitly. If
+omitted, the base enum's zero value must satisfy the invariant.
+
+```nemerle
+enum Color { | Red | Green | Blue }
+subtype SignalColor : Color
+  [invariant value == Color.Green || value == Color.Blue, default Color.Green];
+subtype ShortText : string [invariant value.Length <= 4];
+
+def color : SignalColor = Color.Blue;
+def message : ShortText = "go";
+System.Console.WriteLine(color.Value);
+System.Console.WriteLine(message.Value);
+```
+```text
+Blue
+go
+```
+
+The compiler diagnoses an out-of-range integer literal at the conversion
+site.
+
+```nemerle,fail
+subtype Percent : int [range 0 .. 100];
+Accept(level : Percent) : void { _ = level; }
+Accept(101);
+```
+```text
+integer literal 101 is outside the inclusive range [0, 100] of Percent
+```
+
+A checked subtype is represented by its own CLR value type. Its `Value`
+property returns the base value, and C# can use the generated implicit
+conversions. Entering a subtype can throw and must be allowed by the caller's
+effect formula. The verifier still needs rules for
+relationships between different constrained types and for discharging checks
+from known preconditions.
