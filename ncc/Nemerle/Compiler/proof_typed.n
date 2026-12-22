@@ -178,6 +178,8 @@ internal module TypedProofExport
     mutable arrays : list[TParameter];
     /// Each local of the body, by the name it has in the record (unique: a later local of the same name gets `_2').
     locals : SCG.Dictionary[LocalValue, string] = SCG.Dictionary();
+    /// (local arrays a combinator makes: `def b = a.:Map(f)')
+    localArrays : SCG.Dictionary[LocalValue, string] = SCG.Dictionary();
     taken : SCG.HashSet[string] = SCG.HashSet();
     /// `old(e)': the local the Ensures macro gave e's entry value, and e typed.
     snapshots : SCG.Dictionary[LocalValue, TExpr] = SCG.Dictionary();
@@ -264,8 +266,73 @@ internal module TypedProofExport
 
     ArrayName(node : TExpr) : string
     {
-      def parameter = Parameter(node);
-      if (parameter != null && arrays.Exists(p => p.Name == parameter.Name)) parameter.Name else null
+      match (Plain(node))
+      {
+        | TExpr.LocalRef(local) when localArrays.ContainsKey(local) => localArrays[local]
+        | _ =>
+          def parameter = Parameter(node);
+          if (parameter != null && arrays.Exists(p => p.Name == parameter.Name)) parameter.Name else null
+      }
+    }
+
+    /// A lambda of one parameter: the parameter and the body (`x => e' is a local function returning e).
+    static Lambda(node : TExpr) : option[LocalValue * TExpr]
+    {
+      // (only debug information and the return block: an `&&' keeps its macro envelope, which says what it is)
+      def body(e : TExpr) : TExpr { match (e) { | TExpr.DebugInfo(inner, _) | TExpr.Block(_, inner) => body(inner) | _ => e } }
+      match (Plain(node))
+      {
+        | TExpr.DefFunctionsIn([header], rest) =>
+          match ((Plain(rest), header.Parameters, header.body))
+          {
+            | (TExpr.LocalFunRef(local, _), [parameter], FunBody.Typed(e)) when local.Equals(header.decl) && parameter.Declaration != null =>
+              Some((parameter.Declaration, body(e)))
+            | _ => None()
+          }
+        | _ => None()
+      }
+    }
+
+    CombinatorName(node : TExpr) : string { match (Combinator(node)) { | Some((name, _, _, _)) => name | _ => null } }
+
+    /// A call's function and arguments (before Typer2, an extension call keeps its arguments, the receiver first, in
+    /// its resolved delayed typing).
+    static CallParts(node : TExpr) : TExpr * list[Parm]
+    {
+      match (Plain(node))
+      {
+        | TExpr.Call(TExpr.Delayed(delayed) as func, parms, _) =>
+          match (delayed.DtKind)
+          {
+            | Nemerle.Compiler.typer.Typer.DelayedTyping.Kind.Resolved(parms = resolved) when resolved != null => (func, resolved)
+            | _ => (func, parms)
+          }
+        | TExpr.Call(func, parms, _) => (func, parms)
+        | _ => (null, [])
+      }
+    }
+
+    /// A combinator whose law the proof knows (NCollectionsExtensions.ForAll, Exists, Map over an int array, with a
+    /// lambda inside the fragment: it has no effect and writes nothing): its name, the array, the parameter and body.
+    Combinator(node : TExpr) : option[string * string * string * TExpr]
+    {
+      match (CallParts(node))
+      {
+        | (func, [items, function]) when func != null =>
+          match (Plain(func))
+          {
+            | TExpr.StaticRef(_, callee is IMethod, _) when callee.DeclaringType.FullName == "Nemerle.Collections.NCollectionsExtensions"
+                && ["ForAll", "Exists", "Map"].Contains(callee.Name) && ArrayName(items.expr) != null =>
+              match (Lambda(function.expr))
+              {
+                | Some((parameter, body)) when parameter.Type.Fix().Equals(intType) =>
+                  Some((callee.Name, ArrayName(items.expr), Name(parameter), body))
+                | _ => None()
+              }
+            | _ => None()
+          }
+        | _ => None()
+      }
     }
 
     /// `p.f' for a direct integer field of a class parameter that is lent (shared or exclusive).
@@ -343,6 +410,13 @@ internal module TypedProofExport
         | _ when subtype != null => Stringify(subtype)
         | _ when length != null && ArrayName(length) != null => "[\"length\"," + Stringify(ArrayName(length)) + "]"
         | _ when prefix != null => Prefix(prefix, isPost)
+        | _ when ["ForAll", "Exists"].Contains(CombinatorName(plain)) =>
+          match (Combinator(plain))
+          {
+            | Some((name, items, element, body)) =>
+              "[" + Stringify(if (name == "ForAll") "forall" else "exists") + "," + Stringify(items) + "," + Stringify(element) + "," + Encode(body, isPost) + "]"
+            | _ => throw Unsupported(node)
+          }
         | _ when branch.IsSome =>
           match (branch)
           {
@@ -517,6 +591,16 @@ internal module TypedProofExport
             "[\"steps\"," + string.Join(",", initializers.ToArray()) + (if (initializers.Count > 0) "," else "") + loop + "]"
           }
         | _ when tag != null => throw Unsupported(node)
+        | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && CombinatorName(value) == "Map" && !local.IsMutable =>
+          match (Combinator(value))
+          {
+            | Some((_, items, element, body)) =>
+              def name = Name(local);
+              def encoded = Encode(body, false);
+              localArrays[local] = name;
+              "[\"array_init\"," + Stringify(name) + ",[\"map\"," + Stringify(items) + "," + Stringify(element) + "," + encoded + "]]"
+            | _ => throw Unsupported(node)
+          }
         | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && local.Type.Fix().Equals(intType) =>
           "[\"local_init\"," + Stringify(Name(local)) + "," + Encode(value, false) + "]"
         | TExpr.Assign(target, value) =>

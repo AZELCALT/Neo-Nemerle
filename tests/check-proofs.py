@@ -135,6 +135,46 @@ Pick(a[Reader] : array[int], b[Reader] : array[int], first : int) : int
   b[0]
 }
 ''', 8, 'array_data1')]
+# laws of the library's combinators: ForAll and Exists are a fact of every or some element, Map a new array whose every
+# element is the function of the matching one (the lambda stays inside the fragment, so it has no effect)
+LAWS = '''using Nemerle.Imperative;
+using Nemerle.Collections;
+
+Clear(a : array[int]) : void \\ {IO, State, Throw}
+  [requires a.Length == 2, writes a, ensures a.:ForAll(x => x == 0)]
+{
+  a[0] = 0;
+  a[1] = 0;
+}
+
+FirstOrZero(a : array[int]) : int
+  [requires a.Length > 0, ensures value >= 0]
+{
+  when (a.:Exists(x => x < 0)) return 0;
+  a[0]
+}
+
+Bumped(a : array[int], i : int) : int
+  [requires a.:ForAll(x => x >= -5 && x <= 5) && 0 <= i && i < a.Length,
+   ensures value >= 0 && value <= 20]
+{
+  def b = a.:Map(x => x + 5);
+  def c = b.:Map(x => x + x);
+  c[i]
+}
+'''
+TYPED += [('law_map', '''using Nemerle.Collections;
+
+
+Shifted(a : array[int], i : int) : int
+  [requires 0 <= i && i < a.Length && a.:ForAll(x => x >= 0 && x < 100),
+   ensures value >= 1 && value <= 100]
+{
+  def b = a.:Map(x => x + 1);
+  b[i]
+}
+''', 4, 'law of Map: each element is the function of the matching one'),
+          ('law_quantifiers', LAWS, 11, 'for every k_x from 0 below')]
 for name, text, count, bound in TYPED:
     source = work / (name + '.n')
     source.write_text(text, encoding='utf-8')
@@ -350,6 +390,16 @@ for name, sample, (old, new), expected, example in BROKEN:
     check(f'{name}: fails {", ".join(sorted(expected))} with a counterexample' + (', Lean agrees' if rejected is not None else ''),
           ok and (rejected is None or rejected == expected),
           out[-2000:] + (f'\nfailed: {failed}' if failed != expected else '') + (f'\nLean rejects: {rejected}' if rejected else ''))
+
+# a quantified postcondition that one element breaks
+source = work / 'law_broken.n'
+source.write_text(LAWS.replace('  a[1] = 0;', '  a[1] = 1;'), encoding='utf-8')
+code, out, directory = ncc('law_broken', [source])
+failed = set(re.findall(r'(Contract\d+\.check_\w+) at \S+ is not proved', out))
+rejected = lean(directory) if code != 0 else None
+check('law_broken: fails Contract3.check_3_postcondition' + (', Lean agrees' if rejected is not None else ''),
+      code != 0 and failed == {'Contract3.check_3_postcondition'} and (rejected is None or rejected == failed),
+      out[-2000:] + f'\nfailed: {failed}\nLean rejects: {rejected}')
 
 # contracts across files, and verified libraries pinned by digest
 modules = samples / 'proof_modules'

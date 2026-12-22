@@ -257,6 +257,32 @@ function value, keeps its checks in the code, since those callers owe
 the separation like a precondition. Such a method is not exported in a
 verified library. `-prove` types every file, so that no call is missed.
 
+## Laws of the combinators
+
+A higher-order function already states something about every element,
+so a contract needs no quantifier syntax. The proof knows the laws of
+the library's array combinators (`Nemerle.Collections`), applied with
+the extension dot and a lambda:
+
+- `a.:ForAll(x => p)` holds when `p` holds for every element: "for
+  every k from 0 below the length, p(a[k])";
+- `a.:Exists(x => p)` holds when it holds for some element;
+- `def b = a.:Map(x => e)` makes a new array of the same length whose
+  every element is `e` of the matching one, and `e` must fit the
+  integer type for every element.
+
+They may appear in `requires`, `ensures`, conditions and bindings. The
+lambda must stay inside the fragment (comparisons and sums), so it has
+no effect and writes nothing, and a combinator never writes its array.
+The proof uses a fact about every element at each element the
+obligation reads ("from h5 at index i"). To prove one, it takes any
+index ("suppose some_index1 breaks it") and shows it cannot. Lean checks
+the same obligations with `grind`.
+
+`Map`'s result is also a new object for the evidence of the calls.
+Declared `exclusive` and `shared` borrows cannot be passed to these
+library functions yet; parameters without a mode can.
+
 ## Carry a contract across a module boundary
 
 Pass both \`samples/proof_modules/proof_tick.n\` and
