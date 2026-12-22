@@ -75,7 +75,7 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
     if (!check.Goal.StartsWith("(NoMatchBefore "))
     {
       if (check.Goal.Contains("writeArray") || check.Assumptions.Exists(fact => fact.Contains("writeArray")))
-        "by first | omega | (simp [writeArray, *] <;> omega)"
+        "by first | omega | (simp [writeArray, *] <;> omega) | (simp only [writeArray] at *; (repeat' split) <;> (try subst_vars) <;> omega)"
       else "by omega"
     }
     else
@@ -258,8 +258,22 @@ internal module ProofDriver
   /// (a run of one compile: the pins of the libraries it used, and whether it embeds a summary)
   runs : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, SCG.Dictionary[string, string]] = System.Runtime.CompilerServices.ConditionalWeakTable();
 
+  /// (a compile's verified libraries, read before typing: their summaries, pins, and the methods that change nothing)
+  libraries : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, SCG.List[object]] = System.Runtime.CompilerServices.ConditionalWeakTable();
+
   public Prepare(manager : ManagerClass) : void
   {
+    when (manager.Options.ProofOutput != null)
+      try
+      {
+        def (summaries, pins, unchanging) = Libraries(manager.Options.VerifiedLibraries.Reverse());
+        libraries.AddOrUpdate(manager, SCG.List.[object]([summaries : object, pins : object, unchanging : object]))
+      }
+      catch
+      {
+        | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
+        | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
+      }
     when (manager.Options.ProofOutput != null)
     {
       manager.UserData["Nemerle.ProofRecords"] = SCG.List.[string]();
@@ -285,7 +299,10 @@ internal module ProofDriver
       def records = SCG.List();
       lock (sink) foreach (text in sink) records.Add(ProofRecord(JsonDocument.Parse(text).RootElement));
       when (records.Count == 0) throw ProofError("no postconditions were exported: -prove proves methods with `ensures' contracts");
-      def (imported, pins) = Libraries(options.VerifiedLibraries.Reverse());
+      mutable loaded;
+      unless (libraries.TryGetValue(manager, out loaded)) throw ProofError("the verified libraries could not be read");
+      def imported = loaded[0] :> SCG.List[ProofRecord];
+      def pins = loaded[1] :> SCG.Dictionary[string, string];
       def run = ProofRun(records, imported);
       run.Run();
       proofs.AddOrUpdate(manager, run);
@@ -355,6 +372,44 @@ internal module ProofDriver
     }
   }
 
+  /// Whether a pinned verified library says that a method of it changes neither its object nor anything it is given.
+  public LibraryUnchanging(manager : ManagerClass, method : IMethod) : bool
+  {
+    mutable loaded;
+    if (method is MethodBuilder || !libraries.TryGetValue(manager, out loaded)) false
+    else
+    {
+      def unchanging = loaded[2] :> SCG.HashSet[string];
+      def assembly = try { method.DeclaringType.SystemType.Assembly.GetName().Name } catch { | _ is System.Exception => null };
+      assembly != null && unchanging.Contains(assembly + "|" + method.DeclaringType.FullName + "." + method.Name)
+    }
+  }
+
+  /// The methods of this compilation that change neither their object nor anything they are given (all overloads of
+  /// the name), for a verified library's summary.
+  Unchanging(manager : ManagerClass) : SCG.List[string]
+  {
+    def holders = Nemerle.Compiler.borrow_holders.BorrowHolders.For(manager);
+    def writing = SCG.HashSet();
+    def candidates = SCG.SortedSet(System.StringComparer.Ordinal);
+    def visit(type : Nemerle.Compiler.type_builder.TypeBuilder) : void
+    {
+      foreach (member in type.GetDirectMembers())
+        match (member)
+        {
+          | method is MethodBuilder when !method.IsConstructor && !method.Name.StartsWith("_N_") =>
+            def key = type.FullName + "." + method.Name;
+            if (holders.Writes(method)) _ = writing.Add(key) else _ = candidates.Add(key)
+          | _ => ()
+        }
+      foreach (nested in type.DeclaredNestedTypes) visit(nested)
+    }
+    foreach (type in manager.Hierarchy.TopTypeBuilders()) visit(type);
+    def result = SCG.List();
+    foreach (key in candidates) unless (writing.Contains(key)) result.Add(key);
+    result
+  }
+
   /// Whether the check written at this place is proved and left out of the code (for the effect check).
   public SkipsAt(manager : ManagerClass, place : string) : bool
   {
@@ -395,7 +450,7 @@ internal module ProofDriver
           mutable pins;
           _ = runs.TryGetValue(manager, out pins);
           def manifest = System.IO.Path.Combine(directory, "verified.proof");
-          System.IO.File.WriteAllBytes(manifest, Manifest(run.Methods, pins, run.GuardedEffects));
+          System.IO.File.WriteAllBytes(manifest, Manifest(run.Methods, pins, run.GuardedEffects, Unchanging(manager)));
           options.EmbeddedResources = (manifest + "," + ResourceName) :: options.EmbeddedResources;
         }
       }
@@ -422,7 +477,7 @@ internal module ProofDriver
 
   /// The summaries callers may use: the state contracts (methods that return nothing and have steps), each with the
   /// array updates a caller can replay.
-  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string], guardedEffects : SCG.Dictionary[string, string]) : array[byte]
+  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string], guardedEffects : SCG.Dictionary[string, string], unchanging : SCG.List[string]) : array[byte]
   {
     def stream = System.IO.MemoryStream();
     def writer = Utf8JsonWriter(stream);
@@ -454,15 +509,19 @@ internal module ProofDriver
       writer.WriteEndObject();
     }
     writer.WriteEndArray();
+    writer.WriteStartArray("unchanging");
+    foreach (key in unchanging) writer.WriteStringValue(key);
+    writer.WriteEndArray();
     writer.WriteEndObject();
     writer.Flush();
-    when (count == 0) throw ProofError("this run has no reusable field-contract summaries");
+    when (count == 0 && unchanging.Count == 0) throw ProofError("this run has no reusable summaries");
     stream.ToArray()
   }
 
   /// The summaries of the verified libraries, each checked against its pin, and the pins by assembly name.
-  Libraries(specs : list[string]) : SCG.List[ProofRecord] * SCG.Dictionary[string, string]
+  Libraries(specs : list[string]) : SCG.List[ProofRecord] * SCG.Dictionary[string, string] * SCG.HashSet[string]
   {
+    def unchanging = SCG.HashSet(System.StringComparer.Ordinal);
     def summaries = SCG.List();
     def pins = SCG.Dictionary();
     def requirements = SCG.List();
@@ -482,6 +541,9 @@ internal module ProofDriver
       unless (root.TryGetProperty("version", out version) && version.ValueKind == JsonValueKind.Number && version.GetInt32() == 3)
         throw ProofError("unsupported proof summary version: " + assembly);
       requirements.Add((assembly, root.GetProperty("dependencies")));
+      mutable quiet;
+      when (root.TryGetProperty("unchanging", out quiet) && quiet.ValueKind == JsonValueKind.Array)
+        foreach (key in quiet.EnumerateArray()) _ = unchanging.Add(assembly + "|" + key.GetString());
       foreach (summary in root.GetProperty("methods").EnumerateArray())
       {
         def record = ProofRecord(summary);
@@ -498,7 +560,7 @@ internal module ProofDriver
         unless (pins.TryGetValue(dependency.Name, out pin) && pin == dependency.Value.GetString())
           throw ProofError("verified library " + assembly + " requires " + dependency.Name + "=" + dependency.Value.GetString());
       }
-    (summaries, pins)
+    (summaries, pins, unchanging)
   }
 
   /// The assembly's name and its summary resource.

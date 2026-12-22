@@ -68,6 +68,24 @@ for name, count in PROVED:
     check(f'{name}: {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
           ok and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
 
+COPY = '''rule Writer { exclusive; }
+rule Reader { shared; }
+
+CopyFirst(dst[Writer] : array[int], src[Reader] : array[int], count : int) : void \\ {State, IO, Throw}
+  [requires 0 <= count && count <= dst.Length && count <= src.Length,
+   writes dst,
+   ensures count == 0 || dst[0] == src[0]]
+{
+  mutable i = 0;
+  while (i < count)
+    [invariant 0 <= i && i <= count && (i == 0 || dst[0] == src[0])]
+  {
+    dst[i] = src[i];
+    i = i + 1;
+  }
+}
+'''
+
 # read from the typed program: locals need no annotation, may sit in a branch and may share a name
 TYPED = [('typed_locals', '''rule WriteCounter { exclusive; }
 sealed class Counter { public mutable Count : int; }
@@ -104,7 +122,19 @@ Bump(counter[WriteCounter] : Counter, spare[ReadCounter] : Counter, limit : int)
   counter.Count = counter.Count + 1;
   Report(counter, limit - counter.Count);
 }
-''', 4, 'Report changes no field or element (ownership: it writes nothing it is given)')]
+''', 4, 'Report changes no field or element (ownership: it writes nothing it is given)'),
+         # (several arrays: an exclusive one is no other argument's array, so writing it keeps the others)
+         ('copy_arrays', COPY, 16, "dst is no other argument's array (ownership: it is an exclusive borrow)"),
+         ('pick_arrays', '''using Nemerle.Imperative;
+rule Reader { shared; }
+
+Pick(a[Reader] : array[int], b[Reader] : array[int], first : int) : int
+  [requires a.Length > 0 && b.Length > 0, ensures value == a[0] || value == b[0]]
+{
+  when (first > 0) return a[0];
+  b[0]
+}
+''', 8, 'array_data1')]
 for name, text, count, bound in TYPED:
     source = work / (name + '.n')
     source.write_text(text, encoding='utf-8')
@@ -193,6 +223,13 @@ for name, text, ok_expected in [('throw_free', FREE, True),
         check('an unproved precondition keeps the callee check\'s effects',
               code != 0 and "does not match inferred {IO, Throw} for `Bump'" in out, out[-2000:])
 
+# a shared array is not written (the ownership checker refuses it), so the proof may keep it as it was
+source = work / 'copy_shared.n'
+source.write_text(COPY.replace('   writes dst,', '   writes dst,\n   writes src,').replace('    dst[i] = src[i];', '    dst[i] = src[i];\n    src[i] = 0;'),
+                  encoding='utf-8')
+code, out, directory = ncc('copy_shared', [source])
+check('writing a shared array is refused', code != 0 and 'a shared borrow is read-only' in out, out[-2000:])
+
 # a callee that writes and has no contract is not taken as unchanging
 source = work / 'writer_feed.n'
 source.write_text('''rule WriteCounter { exclusive; }
@@ -267,6 +304,62 @@ arrays = library('proof_array', modules / 'proof_array.n')
 code, out, directory = ncc('proof_array_caller', [modules / 'proof_array_caller.n'], '-verified-library:' + arrays)
 words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
 check('a caller replays a library\'s array updates', code == 0 and 'by verified callee update' in words, out[-2000:])
+
+# a verified library also says which of its methods change nothing, and each proved method's effects when its
+# precondition holds: a caller in another assembly keeps its fields across the one and needs no Throw for the other
+HELPERS = '''public rule Writer { exclusive; }
+public rule Reader { shared; }
+
+public sealed class Counter
+{
+  public mutable Count : int;
+}
+
+public Report(counter[Reader] : Counter, note : int) : void \\ {IO, State}
+{
+  System.Console.WriteLine(counter.Count);
+  System.Console.WriteLine(note);
+}
+
+public Step(counter[Writer] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < limit, writes counter.Count,
+   ensures counter.Count == old(counter.Count) + 1]
+{
+  counter.Count = counter.Count + 1;
+}
+'''
+source = work / 'helpers.n'
+source.write_text(HELPERS, encoding='utf-8')
+helpers = library('helpers', source)
+source = work / 'helpers_user.n'
+source.write_text('''using helpers;
+
+Bump(counter[Writer] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < limit, writes counter.Count,
+   ensures counter.Count == old(counter.Count) + 1]
+{
+  Report(counter, limit);
+  Step(counter, limit);
+  Report(counter, 0);
+}
+
+Twice(counter[Writer] : Counter, room : int, limit : int) : void \\ State
+  [writes counter.Count, ensures counter.Count >= old(counter.Count)]
+{
+  when (counter.Count >= 0 && counter.Count < room && room < limit)
+  {
+    Step(counter, limit);
+    Step(counter, limit);
+  }
+}
+''', encoding='utf-8')
+code, out, directory = ncc('helpers_user', [source], '-verified-library:' + helpers)
+words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+rejected = lean(directory) if code == 0 else None
+check('a library\'s unchanging methods and guarded effects reach callers in other assemblies'
+      + (', Lean agrees' if rejected == set() else ''),
+      code == 0 and 'helpers.Report changes no field or element' in words and "the effects of `Twice' are counted" in out
+      and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
 
 if failures:
     raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))

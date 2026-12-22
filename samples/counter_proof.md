@@ -219,6 +219,16 @@ the symbolic array. \`old(values[i])\` reads the entry array. The examples
 prove a replacement and a swap, and both prove that a disjoint index keeps
 its entry value.
 
+## Prove a method over several arrays
+
+A method may take several arrays when each has an ownership mode. An
+exclusive array is no other argument's array: the ownership checker
+refuses a call that passes the same array for it and for another
+argument, and it refuses a write through a shared one. So a write to
+`dst[i]` keeps every element of `src`, and the trace says why. A
+`CopyFirst(dst[Writer], src[Reader], count)` loop that copies
+`dst[i] = src[i]` proves `count == 0 || dst[0] == src[0]`.
+
 ## Carry a contract across a module boundary
 
 Pass both \`samples/proof_modules/proof_tick.n\` and
@@ -237,6 +247,23 @@ that only reads a shared borrow and prints, or `System.Console.WriteLine`.
 Every field and element keeps its value across the call, and the trace
 says why. The call's integer arguments are still checked for overflow and
 bounds. A callee that writes needs a contract of its own.
+
+## Proved checks leave the code
+
+When every obligation of a method is proved, its postcondition and loop
+invariant checks cannot fail, so `-prove` leaves them out of the code it
+emits. The final hint counts them. The precondition check stays, because
+a caller compiled without the proof may still break it.
+
+The effect check follows the code. A method that is fully proved may
+declare the effects without the checks that were left out, and a call to
+another fully proved method counts as that method's effects when its
+precondition holds, because the caller's own proof establishes the
+precondition. A proved `Bump` that calls `Tick` only under Tick's
+precondition may declare `\ {}`, although Tick's checks are `{IO, Throw}`.
+If the guard is wrong, the obligation fails and the effects come back.
+Without `-prove`, nothing changes, and a declaration that lists the
+checks' effects stays valid with `-prove` as well.
 
 ## Contracts in ordinary builds
 
@@ -290,6 +317,13 @@ even though the callee's postcondition only describes the updated index.
 For array methods without a straight-line update sequence, the caller
 uses the certified postcondition and treats the written array as changed.
 General typed control-flow export and nested object origins remain open.
+
+The resource also lists the library's methods that change nothing, as
+the ownership checker found them, and each proved method's effects when
+its precondition holds. A caller in another assembly then keeps its
+fields across a call to such a helper (see "Calls that change nothing"),
+and counts a guarded call to a proved library method without its checks'
+effects.
 
 
 ## Prove a checked subtype boundary
