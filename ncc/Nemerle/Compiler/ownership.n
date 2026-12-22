@@ -1246,6 +1246,32 @@ internal sealed class OwnershipChecker
     }
   }
 
+  /// `a[i] = v' into a `shared' or `exclusive' slot: the element is a borrow of v's binding, held while the array's
+  /// binding lives (who stores it there is who it is bound by).
+  StoreBorrow(target : TExpr, value : TExpr, slot : OwnershipBinding) : void
+  {
+    when(Ownership.Scalar(value) || Ownership.ImmutableType(value.Type) || Ownership.FreshRoot(value)) return;
+    def place=Place(value);
+    def source=if(place==null || place.Root==null) Ownership.IdentitySource(value) else place.Root;
+    mutable state : OwnershipState=null;
+    when(source==null || !facts.TryGetValue(source,out state)) return;
+    def exclusive=slot.Mode=="exclusive";
+    RuleAllows(source,value.Location,"lend");
+    Access(source,value.Location,exclusive);
+    when(exclusive && state.Policy.Mode=="shared")
+      Error(source,value.Location,"an exclusive slot cannot hold a shared borrow");
+    def holder=Root(target);
+    mutable held : OwnershipState=null;
+    if(holder==null || !facts.TryGetValue(holder,out held))
+      Message.Error(target.Location,"an array whose elements hold borrows needs an ownership-qualified binding, as `let a[Owner] : array[File : Reader]'")
+    else
+    {
+      unless(held.Origins.Contains(source)) held.Origins ::= source;
+      if(exclusive) _=state.Writers.Add(holder) else _=state.Readers.Add(holder);
+      _=slotHolders.Add(holder);
+    }
+  }
+
   TransferAggregateElement(value : TExpr) : void
   {
     def place=Place(value);
@@ -1261,8 +1287,45 @@ internal sealed class OwnershipChecker
       Message.Error(value.Location,"an owned aggregate element requires a fresh value, immutable data, or an ownership transfer");
   }
 
+  /// The policy of the slot an element read or written fills (`array[File : Reader]'), or null.
+  static SlotPolicy(value : TExpr) : OwnershipBinding
+  {
+    match (Ownership.Strip(value))
+    {
+      | TExpr.ArrayIndexer(receiver,_) =>
+        match (receiver.Type.Hint)
+        {
+          | Some(FixedType.Array(element,_)) =>
+            if (element.SlotPolicy != null) element.SlotPolicy
+            else match (element.Hint) { | Some(hint) => hint.SlotPolicy | _ => null }
+          | _ => null
+        }
+      | _ => null
+    }
+  }
+
+  /// Arrays whose elements hold borrows of other bindings: they cannot leave those bindings' scope.
+  slotHolders : SCG.HashSet[LocalValue]=SCG.HashSet();
+
+  SlotHolderEscape(expression : TExpr) : void
+  {
+    def local=Root(expression);
+    when(local!=null && slotHolders.Contains(local) && facts.ContainsKey(local) && !facts[local].Origins.IsEmpty)
+      when(reported.Add("slot-holder:"+expression.Location.ToString()))
+        Message.Error(expression.Location,"`"+local.Name+"' holds borrows of "+string.Join(", ",facts[local].Origins.Map(o=>"`"+o.Name+"'").ToArray())
+          +" in its elements, so it cannot leave their scope");
+  }
+
   Escape(expression : TExpr, transfer : bool, callBoundary : bool = false) : void
   {
+    def slot=SlotPolicy(expression);
+    when(slot!=null && slot.Mode!="immutable" && !Ownership.Scalar(expression) && !Ownership.ImmutableType(expression.Type))
+    {
+      when(reported.Add("slot-escape:"+expression.Location.ToString()))
+        Message.Error(expression.Location,"an element of a `"+slot.Mode+"' slot cannot escape into an unqualified binding or call; lend it to a parameter with a rule, or bind it with one");
+      return;
+    }
+    SlotHolderEscape(expression);
     when(BorrowedField(expression)!=null && !Ownership.Scalar(expression) && !Ownership.ImmutableType(expression.Type))
       when(reported.Add("field-escape:"+expression.Location.ToString()))
         Message.Error(expression.Location,"a borrowed field cannot escape into an unqualified binding or call");
@@ -1583,14 +1646,16 @@ internal sealed class OwnershipChecker
       when (state.Source != null && facts.TryGetValue(state.Source, out owner))
       { _ = owner.Readers.Remove(local); _ = owner.Writers.Remove(local); }
       foreach(origin in state.Origins)
-        when(facts.TryGetValue(origin,out owner)) _=owner.Readers.Remove(local);
+        when(facts.TryGetValue(origin,out owner)) { _=owner.Readers.Remove(local); _=owner.Writers.Remove(local); }
       _ = facts.Remove(local);
+      _ = slotHolders.Remove(local);
     }
   }
 
   EscapeResult(expression : TExpr) : void
   {
     when (expression == null || acceptedResults.Contains(expression) || borrowedResultLeaves.Contains(expression)) return;
+    SlotHolderEscape(expression);
     match (expression.Type.Hint) { | Some(FixedType.Void) => return; | _ => (); }
     match (Ownership.Strip(expression))
     {
@@ -1799,7 +1864,8 @@ internal sealed class OwnershipChecker
           def targetPlace=Place(target);
           def fieldPolicy=if(targetPlace!=null && targetPlace.Field!=null)
             Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(targetPlace.Field) else null;
-          def ownedElement=Ownership.Strip(target) is TExpr.ArrayIndexer && OwnedStorage(target);
+          def targetSlot=SlotPolicy(target);
+          def ownedElement=Ownership.Strip(target) is TExpr.ArrayIndexer && (if(targetSlot!=null) targetSlot.Mode=="owned" else OwnedStorage(target));
           def ownedTarget=target is TExpr.LocalRef && local!=null && facts.TryGetValue(local,out state) && state.Policy.Mode=="owned"
             || fieldPolicy!=null && fieldPolicy.Mode=="owned" || ownedElement;
           Visit(value,ownedTarget);
@@ -1887,7 +1953,8 @@ internal sealed class OwnershipChecker
             def place=Place(target);
             CheckPlace(place,true);
             when(place==null) {Access(local,target.Location,true);Visit(target);}
-            if(fieldPolicy!=null && fieldPolicy.Mode=="owned" || ownedElement) TransferAggregateElement(value)
+            if(targetSlot!=null && (targetSlot.Mode=="shared" || targetSlot.Mode=="exclusive")) StoreBorrow(target,value,targetSlot)
+            else if(fieldPolicy!=null && fieldPolicy.Mode=="owned" || ownedElement) TransferAggregateElement(value)
             else
             {
               when(fieldPolicy!=null && fieldPolicy.Mode=="immutable" && !Ownership.ImmutableType(value.Type))
@@ -2023,6 +2090,14 @@ internal sealed class OwnershipChecker
               mutable state : OwnershipState=null;
               def known=source!=null && facts.TryGetValue(source,out state);
               when(known && argument.kind==ParmKind.Normal) Fits(source,state,callPolicy,argument.expr.Location);
+              def slot=SlotPolicy(argument.expr);
+              when(slot!=null && !Ownership.Scalar(argument.expr))
+              {
+                when(callPolicy.Mode=="owned")
+                  Message.Error(argument.expr.Location,"an element cannot be moved out of its `"+slot.Mode+"' slot");
+                when(callPolicy.Mode=="exclusive" && slot.Mode!="exclusive" && slot.Mode!="owned")
+                  Message.Error(argument.expr.Location,"an exclusive borrow cannot be made from a `"+slot.Mode+"' slot");
+              }
               if(argument.kind!=ParmKind.Normal)
                 Message.Error(argument.expr.Location,"an ownership argument cannot be ref or out");
               else if(callPolicy.Mode=="owned")

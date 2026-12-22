@@ -1203,6 +1203,58 @@ agreement. Ownership masks require synchronous static methods or concrete
 methods on reference types. A virtual override must preserve the mask declaration
 as well as its parameter and result contracts.
 
+### Policies on elements
+
+An array's elements are slots without names. A policy for them is written
+where the slot is, inside the type: `array[File : Reader]` is an array whose
+elements are `Reader` borrows. Each element is a borrow of whoever was stored
+there, held while the array's binding lives. Nested arrays work the same:
+`array[array[File : Reader] : Owner]`.
+
+```nemerle
+rule Owner { owned; }
+rule Reader { shared; }
+
+class File { public mutable N : int; public this(n : int) { N = n } }
+
+Read(f[Reader] : File) : int { f.N }
+
+Run() : void
+{
+  let f[Owner] : File = File(20);
+  let g[Owner] : File = File(22);
+  {
+    let a[Owner] : array[File : Reader] = array(2);
+    a[0] = f;
+    a[1] = g;
+    System.Console.WriteLine(Read(a[0]) + Read(a[1]))
+  }
+  f.N = 1;
+  System.Console.WriteLine(f.N)
+}
+
+Run()
+```
+
+```text
+42
+1
+```
+
+While `a` lives, `f` and `g` are borrowed by it, so writing `f.N` there is an
+error. After `a`'s block ends, `f` is free again. The slot also decides what
+an element can do:
+
+- `Reader`: an element lends only shared borrows;
+- `Writer`: an element may lend an exclusive one, and its source can't be read
+  while the array lives;
+- `Owner`: storing a value moves it into the array.
+
+An element never escapes into an unqualified binding or call. An array
+holding borrows can't be returned or stored past their scope, and it needs an
+ownership-qualified binding of its own. For now, slot policies are checked on
+array elements only. On another generic type's arguments they are an error.
+
 ## Types and inference
 
 Every value has a type, fixed at compile time. You rarely write it down: the compiler infers types from how values are
