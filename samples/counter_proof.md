@@ -242,6 +242,13 @@ compiler records about every call, without enforcing anything:
 - a pair of the caller's own parameters is owed by the caller's calls in
   turn.
 
+A call's result is followed through what the compiler records of the
+callee: each method's result may be a new object it makes, one of its
+parameters, or another call's result. So `def b = Backup(a)` is a new
+object made inside that call, `Same(c)` is `c` itself, and a result that
+may be either is checked both ways. A virtual method's result is not
+followed, since an override may return something else.
+
 The report lists the evidence call by call, under the method's "argument
 separation". If a call passes the same object twice, or a value the
 evidence does not follow, that obligation is not proved. A method that

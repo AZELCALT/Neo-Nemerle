@@ -258,15 +258,33 @@ Run();
     'placeholder_returned': ('private ', "\nSame(x : array[int]) : array[int] { x }\nRun() : void { def c = array(2); def b = Same(c); CopyFirst(b, c, 2) }\nRun();\n"),
     'placeholder_owed': ('private ', "\nprivate Mirror(t : array[int], s : array[int]) : void { CopyFirst(t, s, 0) }\nRun() : void { def a = array[1, 2]; Mirror(a, a) }\nRun();\n"),
     'placeholder_value': ('private ', "\nRun() : void { def a = array[1, 2]; def f = CopyFirst; f(a, a, 2) }\nRun();\n"),
+    # (side metadata: what each method's result may be, so a call's result is followed through its callee)
+    'summary_fresh': ('private ', """
+Make(n : int) : array[int] { array(n) }
+Backup(source : array[int]) : array[int] { def copy = Make(source.Length); CopyFirst(copy, source, source.Length); copy }
+Run() : void { def a = array[1, 2, 3]; def b = Backup(a); CopyFirst(b, a, 3); CopyFirst(a, Backup(b), 3) }
+Run();
+"""),
+    'summary_same': ('private ', "\nSame(x : array[int]) : array[int] { x }\nTwice(x : array[int]) : array[int] { Same(Same(x)) }\n"
+                     "Run() : void { def c = array(3); def b = Twice(c); CopyFirst(b, c, 3) }\nRun();\n"),
+    'summary_branch': ('private ', "\nPick(x : array[int], fresh : bool) : array[int] { if (fresh) array(x.Length) else x }\n"
+                       "Run() : void { def c = array(3); def b = Pick(c, System.DateTime.Now.Year > 3000); CopyFirst(b, c, 3) }\nRun();\n"),
+    'summary_virtual': ('private ', "\nclass Source { public virtual Get(x : array[int]) : array[int] { array(x.Length) } }\n"
+                        "class Tricky : Source { public override Get(x : array[int]) : array[int] { x } }\n"
+                        "Run() : void { def c = array(3); def s : Source = Tricky(); def b = s.Get(c); CopyFirst(b, c, 3) }\nRun();\n"),
 }
 EXPECT = {
     'placeholder_private': (True, 'an object made after the other value was bound is not that value', '2 proved runtime check(s) left out'),
     'placeholder_public': (True, 'there the separation is owed like a precondition, so the method\'s checks stay in the code', None),
     'placeholder_same': (False, 'they are the same object', None),
     'placeholder_mutable': (False, 'nothing shows they differ', None),
-    'placeholder_returned': (False, 'nothing shows they differ', None),
+    'placeholder_returned': (False, 'they are the same object', None),
     'placeholder_owed': (False, "Mirror's callers must give different objects for them", None),
     'placeholder_value': (True, 'is also used as a function value', None),
+    'summary_fresh': (True, 'inside the call at', '2 proved runtime check(s) left out'),
+    'summary_same': (False, 'they are the same object', None),
+    'summary_branch': (False, 'may be one of 2 values', None),
+    'summary_virtual': (False, 'nothing shows they differ', None),
 }
 for name, (modifier, calls) in CALLS.items():
     source = work / (name + '.n')
