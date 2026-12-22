@@ -115,6 +115,84 @@ for name, text, count, bound in TYPED:
     check(f'{name}: {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
           ok and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
 
+# a proved program runs without its postcondition and invariant checks; its precondition check stays
+source = work / 'run_proved.n'
+source.write_text('''rule Owner { owned; }
+rule WriteCounter { exclusive; }
+
+sealed class Counter
+{
+  public mutable Count : int;
+}
+
+Fill(counter[WriteCounter] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires 0 <= counter.Count && counter.Count <= limit, writes counter.Count, ensures counter.Count == limit]
+{
+  while (counter.Count < limit)
+    [invariant 0 <= counter.Count && counter.Count <= limit]
+  {
+    counter.Count = counter.Count + 1;
+  }
+}
+
+Run() : void
+{
+  let c[Owner] : Counter = Counter();
+  Fill(c, 5);
+  System.Console.WriteLine(c.Count);
+  try { Fill(c, 2) } catch { | e is System.Exception => System.Console.WriteLine(e.GetType().Name) }
+}
+
+Run();
+''', encoding='utf-8')
+out_dll = work / 'run_proved.dll'
+r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(source), '-out:' + str(out_dll), '-launcher-',
+                    '-target-references:' + str(tc / 'references'), '-no-color', '-prove:' + str(work / 'run_proved')],
+                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+shutil.copy(tc / 'Nemerle.dll', work)
+ran = subprocess.run(['dotnet', str(out_dll)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) if r.returncode == 0 else None
+binary = out_dll.read_bytes() if out_dll.exists() else b''
+check('proved checks are left out of the code, the precondition check stays',
+      ran is not None and ran.stdout.split() == ['5', 'AssertionException'] and '2 proved runtime check(s) left out' in r.stdout
+      and binary.count('Ensures'.encode('utf-16-le')) == 0 and binary.count('loop invariant'.encode('utf-16-le')) == 0
+      and binary.count('Requires'.encode('utf-16-le')) == 1,
+      r.stdout[-2000:] + ('' if ran is None else ran.stdout[-500:]))
+
+# effects follow the proof: a proved check left out of the code has none, and a fully proved caller counts a call
+# with the precondition it establishes (so `Bump' needs neither IO nor Throw); a broken guard brings them back
+FREE = '''class PercentStep
+{
+  public static Tick(x : int) : int \\ {IO, Throw}
+    [requires 0 <= x && x < 100, ensures value == old(x) + 1]
+  {
+    x + 1
+  }
+
+  public static Clamp(x : int) : int \\ {}
+    [ensures 0 <= value && value <= 100]
+  {
+    if (x < 0) 0 else if (x > 100) 100 else x
+  }
+
+  public static Bump(x : int) : int \\ {}
+    [ensures 0 <= value && value <= 100]
+  {
+    if (0 <= x && x < 100) Tick(x) else if (x < 0) 0 else 100
+  }
+}
+'''
+for name, text, ok_expected in [('throw_free', FREE, True),
+                                ('throw_broken', FREE.replace('if (0 <= x && x < 100) Tick(x)', 'if (x < 100) Tick(x)'), False)]:
+    source = work / (name + '.n')
+    source.write_text(text, encoding='utf-8')
+    code, out, directory = ncc(name, [source])
+    if ok_expected:
+        check('a proved method needs no effects for checks that cannot fail',
+              code == 0 and 'counted as its proof leaves them' in out, out[-2000:])
+    else:
+        check('an unproved precondition keeps the callee check\'s effects',
+              code != 0 and "does not match inferred {IO, Throw} for `Bump'" in out, out[-2000:])
+
 # a callee that writes and has no contract is not taken as unchanging
 source = work / 'writer_feed.n'
 source.write_text('''rule WriteCounter { exclusive; }

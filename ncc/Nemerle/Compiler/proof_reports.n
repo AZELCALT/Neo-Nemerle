@@ -1,6 +1,7 @@
 using Nemerle.Compiler;
 using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.Utility;
 using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
@@ -19,6 +20,21 @@ internal sealed class ProofRun
   public Lean : SCG.List[string] = SCG.List();
   public Failed : SCG.List[string] = SCG.List();
   public mutable Total : int;
+  /// The methods of this compilation whose every obligation is proved (`Owner.Name').
+  public FullyProved : SCG.HashSet[string] = SCG.HashSet();
+  /// The contracts each method's proof uses (`Owner.Name' of its callees).
+  public Uses : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
+  /// A fully proved method's effects when its precondition holds (set by the effect check, for a verified library).
+  public GuardedEffects : SCG.Dictionary[string, string] = SCG.Dictionary();
+
+  /// The record of `Owner.Name', of this compilation or of a verified library, or null.
+  public Record(key : string) : ProofRecord
+  {
+    mutable found = null;
+    foreach (m in Methods) when (ProofEngine.Dotted(m.Key) == key) found = m;
+    when (found == null) foreach (m in Imported) when (ProofEngine.Dotted(m.Key) == key) found = m;
+    found
+  }
 
   public this(methods : SCG.List[ProofRecord], imported : SCG.List[ProofRecord])
   {
@@ -147,6 +163,8 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
       def trace = collector.Trace;
       def ns = "Contract" + index.ToString();
       def member = ProofEngine.Dotted(key);
+      def failedBefore = Failed.Count;
+      Uses[member] = ProofEngine.Sorted(collector.Dependencies).ConvertAll(ProofEngine.Dotted);
       Plain.Add(ProofEngine.AsciiMath(trace[0]));
       Plain.Add("Lean namespace: " + ns);
       Math.AddRange(["", "## " + method.Text("name"), "", "Source: " + method.Text("source")]);
@@ -198,6 +216,7 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
         foreach (line in check.Outcome.Steps) Math.Add("    " + line);
         unless (check.Outcome.Proved) Failed.Add(reference + " at " + step);
       }
+      when (Failed.Count == failedBefore) _ = FullyProved.Add(member);
       Plain.Add("");
       Lean.Add("end " + ns); Lean.Add("");
     }
@@ -244,15 +263,22 @@ internal module ProofDriver
     when (manager.Options.ProofOutput != null)
     {
       manager.UserData["Nemerle.ProofRecords"] = SCG.List.[string]();
-      manager.UserData["Nemerle.ProofMethods"] = SCG.HashSet.[MethodBuilder]()
+      manager.UserData["Nemerle.ProofMethods"] = SCG.HashSet.[MethodBuilder]();
+      manager.UserData["Nemerle.ProofChecks"] = SCG.Dictionary.[string, SCG.List[Nemerle.Compiler.Parsetree.PExpr]]()
     }
     when (manager.Options.ProofLibrary && manager.Options.ProofOutput == null) Message.Error("-prove-library needs -prove:DIR");
   }
 
-  public Run(manager : ManagerClass) : void
+  /// (the proof of a compile, made before its code is emitted, so that proved checks are left out of it)
+  proofs : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, ProofRun] = System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  /// Proves the records, once every method is typed and before code is emitted: a fully proved method's
+  /// postcondition and loop invariant checks are not emitted, and the effect check may use the proofs.
+  public Prove(manager : ManagerClass) : void
   {
     def options = manager.Options;
-    when (options.ProofOutput == null || Message.SeenError) return;
+    when (options.ProofOutput == null || Message.SeenError || Proof(manager) != null || manager.UserData.Contains("Nemerle.ProofTried")) return;
+    manager.UserData["Nemerle.ProofTried"] = true;
     try
     {
       def sink = manager.UserData["Nemerle.ProofRecords"] :> SCG.List[string];
@@ -262,19 +288,115 @@ internal module ProofDriver
       def (imported, pins) = Libraries(options.VerifiedLibraries.Reverse());
       def run = ProofRun(records, imported);
       run.Run();
+      proofs.AddOrUpdate(manager, run);
+      runs.AddOrUpdate(manager, pins);
+      match (manager.UserData["Nemerle.ProofChecks"])
+      {
+        | checks is SCG.Dictionary[string, SCG.List[Nemerle.Compiler.Parsetree.PExpr]] =>
+          def skipped = SCG.HashSet.[object](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+          def places = SCG.HashSet();
+          lock (checks) foreach (pair in checks) when (run.FullyProved.Contains(pair.Key))
+            foreach (check in pair.Value) { _ = skipped.Add(check); _ = places.Add(check.Location.ToString()) }
+          manager.UserData["Nemerle.ProvedChecks"] = skipped;
+          manager.UserData["Nemerle.ProvedCheckPlaces"] = places
+        | _ => ()
+      }
+    }
+    catch
+    {
+      | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
+      | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
+    }
+  }
+
+  /// Whether the code of a check (the `assert' a contract macro wrote) is left out because it is proved.
+  public Skips(manager : ManagerClass, check : Nemerle.Compiler.Parsetree.PExpr) : bool
+  {
+    match (manager.UserData["Nemerle.ProvedChecks"])
+    {
+      | skipped is SCG.HashSet[object] => skipped.Contains(check)
+      | _ => false
+    }
+  }
+
+  /// Whether every obligation of a method is proved: in this compilation, or by a verified library that says what
+  /// the method's effects are when its precondition holds.
+  public FullyProved(manager : ManagerClass, method : IMethod) : bool
+  {
+    def run = Proof(manager);
+    def key = method.DeclaringType.FullName + "." + method.Name;
+    run != null && (run.FullyProved.Contains(key) || match (run.Record(key)) { | null => false | record => record.VerifiedAssembly != null && GuardedEffects(manager, method) != null })
+  }
+
+  /// What a verified library says a method's effects are when its precondition holds, or null.
+  public GuardedEffects(manager : ManagerClass, method : IMethod) : string
+  {
+    def run = Proof(manager);
+    def record = if (run == null) null else run.Record(method.DeclaringType.FullName + "." + method.Name);
+    if (record != null && record.VerifiedAssembly != null && record.Has("guardedEffects") && record["guardedEffects"].ValueKind == JsonValueKind.String)
+      record["guardedEffects"].GetString()
+    else null
+  }
+
+  /// Notes each fully proved method's effects when its precondition holds, for a verified library's summary.
+  public NoteEffects(manager : ManagerClass, render : IMethod -> string) : void
+  {
+    def run = Proof(manager);
+    match (manager.UserData["Nemerle.ProofMethods"])
+    {
+      | methods is SCG.HashSet[MethodBuilder] when run != null =>
+        foreach (method in methods)
+        {
+          def key = method.DeclaringType.FullName + "." + method.Name;
+          when (run.FullyProved.Contains(key))
+            match (render(method)) { | null => () | text => run.GuardedEffects[key] = text }
+        }
+      | _ => ()
+    }
+  }
+
+  /// Whether the check written at this place is proved and left out of the code (for the effect check).
+  public SkipsAt(manager : ManagerClass, place : string) : bool
+  {
+    match (manager.UserData["Nemerle.ProvedCheckPlaces"])
+    {
+      | places is SCG.HashSet[string] => places.Contains(place)
+      | _ => false
+    }
+  }
+
+  /// The proof of this compile, or null.
+  public Proof(manager : ManagerClass) : ProofRun
+  {
+    mutable run;
+    if (proofs.TryGetValue(manager, out run)) run else null
+  }
+
+  /// Reports the proof once the ownership and effect checks have passed: the reports, an error per obligation that
+  /// is not proved, and a verified library's summaries.
+  public Run(manager : ManagerClass) : void
+  {
+    def options = manager.Options;
+    def run = Proof(manager);
+    when (options.ProofOutput == null || Message.SeenError || run == null) return;
+    try
+    {
       def directory = System.IO.Path.GetFullPath(options.ProofOutput);
       run.Write(directory);
       def report = System.IO.Path.Combine(directory, "proof.txt");
       foreach (failed in run.Failed) Message.Error("contract proof: " + failed + " is not proved (see " + report + ")");
       when (run.Failed.Count == 0)
       {
-        Message.Hint("contract proof: all " + run.Total.ToString() + " obligations proved (see " + report + ")");
+        def skipped = match (manager.UserData["Nemerle.ProvedChecks"]) { | s is SCG.HashSet[object] => s.Count | _ => 0 };
+        Message.Hint("contract proof: all " + run.Total.ToString() + " obligations proved (see " + report + ")"
+          + (if (skipped > 0) "; " + skipped.ToString() + " proved runtime check(s) left out of the code" else ""));
         when (options.ProofLibrary)
         {
+          mutable pins;
+          _ = runs.TryGetValue(manager, out pins);
           def manifest = System.IO.Path.Combine(directory, "verified.proof");
-          System.IO.File.WriteAllBytes(manifest, Manifest(run.Methods, pins));
+          System.IO.File.WriteAllBytes(manifest, Manifest(run.Methods, pins, run.GuardedEffects));
           options.EmbeddedResources = (manifest + "," + ResourceName) :: options.EmbeddedResources;
-          runs.AddOrUpdate(manager, pins);
         }
       }
     }
@@ -289,7 +411,7 @@ internal module ProofDriver
   public AfterSave(manager : ManagerClass) : void
   {
     mutable pins;
-    when (manager.Options.ProofLibrary && runs.TryGetValue(manager, out pins) && !Message.SeenError)
+    when (manager.Options.ProofLibrary && runs.TryGetValue(manager, out pins) && !Message.SeenError && Proof(manager) != null && Proof(manager).Failed.Count == 0)
     {
       def output = System.IO.Path.GetFullPath(manager.Options.OutputFileName);
       System.Console.WriteLine("Verified library pin " + output + "=" + Digest(System.IO.File.ReadAllBytes(output)));
@@ -300,7 +422,7 @@ internal module ProofDriver
 
   /// The summaries callers may use: the state contracts (methods that return nothing and have steps), each with the
   /// array updates a caller can replay.
-  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string]) : array[byte]
+  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string], guardedEffects : SCG.Dictionary[string, string]) : array[byte]
   {
     def stream = System.IO.MemoryStream();
     def writer = Utf8JsonWriter(stream);
@@ -316,7 +438,10 @@ internal module ProofDriver
       count++;
       writer.WriteStartObject();
       foreach (property in method.Data.EnumerateObject())
-        unless (property.Name == "result" || property.Name == "arrayReplay") property.WriteTo(writer);
+        unless (property.Name == "result" || property.Name == "arrayReplay" || property.Name == "guardedEffects") property.WriteTo(writer);
+      mutable effects;
+      if (guardedEffects.TryGetValue(ProofEngine.Dotted(method.Key), out effects)) writer.WriteString("guardedEffects", effects)
+      else writer.WriteNull("guardedEffects");
       writer.WriteStartArray("result"); writer.WriteStringValue("steps"); writer.WriteEndArray();
       match (ProofEngine.ArrayReplay(method))
       {

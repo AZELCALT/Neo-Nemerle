@@ -192,6 +192,14 @@ internal sealed class EffectAnalysis
   universe : EffectUniverse = EffectUniverse();
   operationTypes : SCG.Dictionary[string,TypeInfo]=SCG.Dictionary();
   mutable names : list[string] = ["IO", "State", "State(r)", "State(r2)", "State(r3)", "State(r4)", "Throw"];
+  // (`ncc -prove': a fully proved method's effects when its precondition holds, which a proved caller counts)
+  // (the declared effects may be the ones counted as before, or the ones the proof leaves: without the checks left
+  // out of the code, and with each call to a fully proved method counted as when its precondition holds)
+  mutable dropProved : bool;
+  mutable dropRequires : bool;
+  mutable guardedCalls : bool;
+  guarded : SCG.Dictionary[IMethod,EffectSet] = SCG.Dictionary();
+  guarding : SCG.HashSet[IMethod] = SCG.HashSet();
   private this(manager : ManagerClass)
   { this.manager=manager; foreach(name in names) universe.Add(name); }
 
@@ -783,6 +791,18 @@ internal sealed class EffectAnalysis
           }
           null
         | TExpr.Throw => terms ::= At(EffectTerm.Atom("Throw"),node.Location); null
+        // (`ncc -prove': a postcondition's or loop invariant's check; once proved it is left out of the code, and so
+        // are its effects)
+        | TExpr.MacroEnvelope(original,the_macro,inner,_) when the_macro.GetName()=="assert" && manager.Options.ProofOutput!=null
+            && Nemerle.Compiler.proof_typed.TypedProofExport.Marks(inner).Exists(m=>
+                 Nemerle.Compiler.proof_typed.TypedProofExport.Tag(m)=="ensures" || Nemerle.Compiler.proof_typed.TypedProofExport.Tag(m)=="invariant") =>
+          terms ::= EffectTerm.Remove(Summarize(inner,freshThis,regional),"proof:"+original.Location.ToString());
+          node
+        // (and a precondition's check, which a caller whose proof establishes the precondition does not count)
+        | TExpr.MacroEnvelope(_,the_macro,inner,_) when the_macro.GetName()=="assert" && manager.Options.ProofOutput!=null
+            && Nemerle.Compiler.proof_typed.TypedProofExport.Marks(inner).Exists(m=>Nemerle.Compiler.proof_typed.TypedProofExport.Tag(m)=="requires") =>
+          terms ::= EffectTerm.Remove(Summarize(inner,freshThis,regional),"requires:");
+          node
         | TExpr.StaticRef(_,method is IMethod,_) | TExpr.MethodRef(_,method,_,_) =>
           when(!regionTargets.Contains(node) && (!EffectRegions.RegionParameters(method).IsEmpty || EffectRegions.RegionResult(method)!=null))
             Message.Error(node.Location,"a region helper must be called directly");
@@ -2538,8 +2558,56 @@ internal sealed class EffectAnalysis
   OpenDispatch(method : IMethod) : bool
   { method.Attributes %&& NemerleModifiers.Virtual && !method.IsFinal }
 
+  /// A body's effects with every call to a fully proved method counted as when its precondition holds (and, with
+  /// `own', without the body's own precondition checks).
+  Counted(body : EffectTerm, own : bool) : EffectSet
+  {
+    def (wasProved,wasDropping,wasGuarded)=(dropProved,dropRequires,guardedCalls);
+    dropProved=true; dropRequires=own; guardedCalls=true;
+    try Evaluate(body) finally { dropProved=wasProved; dropRequires=wasDropping; guardedCalls=wasGuarded; }
+  }
+
+  /// A fully proved method's effects when its precondition holds, or null: of this compilation (its body without its
+  /// precondition checks), or what a verified library says.
+  public Guarded(method : IMethod) : EffectSet
+  {
+    mutable known;
+    mutable source;
+    if(guarded.TryGetValue(method,out known)) known
+    else if(!Nemerle.Compiler.proof_reports.ProofDriver.FullyProved(manager,method) || OpenDispatch(method)) null
+    else if(methods.TryGetValue(method.Header,out source))
+    {
+      if(!Rows(method.Header).IsEmpty || !guarding.Add(method)) null
+      else
+      {
+        def result=try Counted(source.Body,true) finally _=guarding.Remove(method);
+        guarded[method]=result;
+        result
+      }
+    }
+    else match(Nemerle.Compiler.proof_reports.ProofDriver.GuardedEffects(manager,method))
+    {
+      | null => null
+      | text =>
+        try { def result=Value(EffectFormulaParser.Parse(text,[])); guarded[method]=result; result }
+        catch { | _ is System.FormatException => null | _ is System.ArgumentException => null }
+    }
+  }
+
+  /// How a guarded effect set is written in a verified library.
+  public RenderGuarded(method : IMethod) : string
+  {
+    def effect=Guarded(method);
+    if(effect==null || effect.Other) null else Render(effect)
+  }
+
   MethodEffect(method : IMethod, arguments : list[EffectTerm]) : EffectSet
   {
+    when(guardedCalls)
+    {
+      def known=Guarded(method);
+      when(known!=null) return known;
+    }
     def annotation=Contract(method);
     def virtualCall=OpenDispatch(method);
     mutable source;
@@ -2584,6 +2652,9 @@ internal sealed class EffectAnalysis
       | EffectTerm.Require => EffectSet()
       | EffectTerm.GenericCreation => EffectSet()
       | EffectTerm.Join(children) => def result=EffectSet(); foreach(child in children) result.Include(Evaluate(child)); result
+      | EffectTerm.Remove(body,plan) when plan=="requires:" => if(dropRequires) EffectSet() else Evaluate(body)
+      | EffectTerm.Remove(body,plan) when plan.StartsWith("proof:") =>
+        if(dropProved && Nemerle.Compiler.proof_reports.ProofDriver.SkipsAt(manager,plan.Substring(6))) EffectSet() else Evaluate(body)
       | EffectTerm.Remove(body,plan) when plan.StartsWith("=>") =>
         // (a helper call's region effects, all at once: `from=into', where an empty `into' ends it)
         def result=Evaluate(body);
@@ -2804,7 +2875,11 @@ internal sealed class EffectAnalysis
   public static Finish(manager : ManagerClass) : void
   {
     mutable analysis;
-    when(instances.TryGetValue(manager,out analysis)) analysis.Finish();
+    when(instances.TryGetValue(manager,out analysis))
+    {
+      analysis.Finish();
+      Nemerle.Compiler.proof_reports.ProofDriver.NoteEffects(manager,analysis.RenderGuarded);
+    }
   }
 
   /// The effect a local function's header was written with, null when it is inferred.
@@ -2878,7 +2953,12 @@ internal sealed class EffectAnalysis
         {
           def expected=EffectFormulaParser.Parse(annotation,Rows(summary.Method.Header).Map(row=>row[1]));
           def actual=ToFormula(summary.Inferred);
-          unless(universe.Equivalent(actual,expected))
+          // (`ncc -prove': a fully proved method counts its calls with the preconditions its proof establishes)
+          def discharged= !universe.Equivalent(actual,expected) && Nemerle.Compiler.proof_reports.ProofDriver.FullyProved(manager,summary.Method)
+            && universe.Equivalent(ToFormula(Counted(summary.Body,false)),expected);
+          when(discharged)
+            Message.Hint(summary.Method.Location,"the effects of `" + summary.Method.Name + "' are counted as its proof leaves them: its proved checks are left out of the code, and the checks of the contracts it calls cannot fail");
+          unless(discharged || universe.Equivalent(actual,expected))
           {
             def named(text : string) : string { EffectRegions.RegionText(summary.Method,text) }
             Message.Error(summary.Method.Location,"the declared effect formula " + named(SourceContract(summary.Method) ?? annotation) + " does not match inferred "
