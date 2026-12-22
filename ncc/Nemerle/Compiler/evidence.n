@@ -1,0 +1,224 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.type_info;
+using Nemerle.Collections;
+using SCG = System.Collections.Generic;
+
+/// One call as the evidence saw it: who calls what, where, and where each argument's value comes from.
+internal sealed class EvidenceCall
+{
+  public Caller : string;
+  public Callee : string;
+  public Place : string;
+  public Arguments : list[EvidenceOrigin];
+  public this(caller : string, callee : string, place : string, arguments : list[EvidenceOrigin])
+  { Caller = caller; Callee = callee; Place = place; Arguments = arguments }
+}
+
+/// Where a value comes from: a new object made at one place (its own region), a parameter of the method, or
+/// somewhere the evidence does not follow.
+internal sealed class EvidenceOrigin
+{
+  /// "new", "parameter" or "unknown".
+  public Kind : string;
+  /// (an allocation's number in its method, a parameter's name)
+  public Name : string;
+  /// (where an allocation is, or where a parameter is declared)
+  public Place : string;
+  /// (for a new object: when it is made, in the order of the method's bindings)
+  public mutable Made : int;
+  /// (when the named value was bound, in the same order; int.MaxValue when it is not an immutable binding)
+  public mutable Bound : int = int.MaxValue;
+  public this(kind : string, name : string, place : string) { Kind = kind; Name = name; Place = place }
+  /// (the local the value was read from, when it is not a parameter)
+  public mutable Local : string;
+  public At(bound : int, local : string) : EvidenceOrigin
+  {
+    def copy = EvidenceOrigin(Kind, Name, Place);
+    copy.Made = Made;
+    copy.Bound = bound;
+    copy.Local = local;
+    copy
+  }
+  public static Trim(place : string) : string { place.TrimEnd(' ', ':') }
+
+  public Words : string
+  {
+    get
+    {
+      match (Kind)
+      {
+        | "new" => (if (Local != null) "`" + Local + "', " else "") + "a new object made at " + Trim(Place)
+        | "parameter" => "the caller's parameter `" + Name + "'"
+        | _ => if (Local != null) "`" + Local + "', a value the evidence does not follow" else "a value the evidence does not follow"
+      }
+    }
+  }
+}
+
+/// What the compiler sees of values nobody declared a policy, region or effect for. Nothing here is enforced: a
+/// value without a declaration is permissive, and this ledger only records, as evidence a proof may use.
+internal sealed class EvidenceTable
+{
+  public Calls : SCG.List[EvidenceCall] = SCG.List();
+  /// Methods used other than by a direct call (as a function value), whose callers are not all seen.
+  public AsValue : SCG.HashSet[string] = SCG.HashSet();
+  /// Methods whose callers may be outside this assembly.
+  public Visible : SCG.HashSet[string] = SCG.HashSet();
+  /// Each method's parameter names (null when overloads of the name differ).
+  public Parameters : SCG.Dictionary[string, list[string]] = SCG.Dictionary();
+}
+
+internal module Evidence
+{
+  public Key(method : IMethod) : string { method.DeclaringType.FullName + "." + method.Name }
+
+  /// Starts the ledger for a compilation (`ncc -prove').
+  public Prepare(manager : ManagerClass) : void { manager.UserData["Nemerle.Evidence"] = EvidenceTable() }
+
+  public Table(manager : ManagerClass) : EvidenceTable
+  {
+    match (manager.UserData["Nemerle.Evidence"]) { | table is EvidenceTable => table | _ => null }
+  }
+
+  /// Records the calls of a typed method body (after Typer2: properties and operators are calls by then).
+  public Record(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    def table = Table(manager);
+    when (table == null) return;
+    def caller = Key(method);
+    def origins = SCG.Dictionary.[LocalValue, EvidenceOrigin]();
+    def bound = SCG.Dictionary.[LocalValue, int]();
+    // (bindings in preorder: of two bindings around the same call, the earlier is the outer one, bound first)
+    mutable order = 1;
+    // (whether the value being read is a binding's own: its allocation is made when it is bound)
+    mutable binding = false;
+    foreach (parameter in method.GetParameters())
+      when (parameter.Declaration != null && !parameter.Declaration.IsMutable)
+      {
+        origins[parameter.Declaration] = EvidenceOrigin("parameter", parameter.Name, parameter.Location.ToString());
+        bound[parameter.Declaration] = 0;
+      }
+    mutable made = 0;
+    def origin(value : TExpr) : EvidenceOrigin
+    {
+      def fresh(at : Location) { made++; def o = EvidenceOrigin("new", made.ToString(), at.ToString()); o.Made = if (binding) order else order + 1; o }
+      match (Nemerle.Compiler.ownership.Ownership.Strip(value))
+      {
+        | TExpr.Array as node => fresh(node.Location)
+        | TExpr.Call(TExpr.StaticRef(_, constructor is IMethod, _), _, _) as node when constructor.IsConstructor => fresh(node.Location)
+        | TExpr.LocalRef(local) =>
+          mutable known;
+          mutable when_bound;
+          def at = if (bound.TryGetValue(local, out when_bound)) when_bound else int.MaxValue;
+          if (origins.TryGetValue(local, out known)) known.At(at, if (known.Kind == "parameter") null else local.Name) else EvidenceOrigin("unknown", null, null).At(at, local.Name)
+        | _ => EvidenceOrigin("unknown", null, null)
+      }
+    }
+    def called = SCG.HashSet.[object](SCG.ReferenceEqualityComparer.Instance);
+    def calls = SCG.List();
+    def asValue = SCG.List();
+    ExprWalker().Walk(body, info =>
+      match (info.Node)
+      {
+        | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip()
+        // (an immutable local keeps the origin of its value; a mutable one may change, so it has none)
+        | TExpr.DefValIn(local, value, _) when !local.IsMutable =>
+          order += 2;
+          binding = true;
+          origins[local] = origin(value);
+          binding = false;
+          bound[local] = order
+        | TExpr.Call(function, parameters, _) as node =>
+          match (Nemerle.Compiler.ownership.Ownership.Strip(function))
+          {
+            | TExpr.StaticRef(_, callee is IMethod, _) as reference
+            | TExpr.MethodRef(_, callee, _, _) as reference =>
+              _ = called.Add(reference);
+              calls.Add(EvidenceCall(caller, Key(callee), node.Location.ToString(), parameters.Map(p => origin(p.expr))))
+            | _ => ()
+          }
+        | TExpr.StaticRef(_, used is IMethod, _) as reference when !called.Contains(reference) => asValue.Add(Key(used))
+        | TExpr.MethodRef(_, used, _, _) as reference when !called.Contains(reference) => asValue.Add(Key(used))
+        | _ => ()
+      });
+    lock (table)
+    {
+      table.Calls.AddRange(calls);
+      foreach (key in asValue) _ = table.AsValue.Add(key);
+      def names = method.GetParameters().Map(p => p.Name);
+      mutable before;
+      table.Parameters[caller] = if (table.Parameters.TryGetValue(caller, out before) && before != null && !before.Equals(names)) null else names;
+      when ((method.IsPublic || method.IsProtected) && method.DeclaringType.IsExternallyAccessible) _ = table.Visible.Add(caller);
+    }
+  }
+
+  /// Whether every call of `method' gives different objects for each pair of its parameters, with the reasons in
+  /// words. A pair of the caller's own parameters is required of the caller's calls in turn.
+  public Separate(manager : ManagerClass, method : string, parameters : list[string], pairs : list[string * string])
+    : bool * bool * SCG.List[string]
+  {
+    def table = Table(manager);
+    def lines = SCG.List();
+    when (table == null) { lines.Add("no evidence was recorded"); return (false, true, lines) }
+    mutable ok = true;
+    mutable keep = false;
+    def asked = SCG.HashSet();
+    def require(callee : string, names : list[string], pair : string * string, depth : int) : void
+    {
+      def (first, second) = pair;
+      def what = "`" + first + "' and `" + second + "' of " + callee;
+      when (!asked.Add(callee + "|" + first + "|" + second)) return;
+      when (table.Visible.Contains(callee))
+      {
+        keep = true;
+        lines.Add(callee + " may also be called from outside this assembly: there the separation is owed like a precondition, so the method's checks stay in the code");
+      }
+      when (table.AsValue.Contains(callee))
+      {
+        keep = true;
+        lines.Add(callee + " is also used as a function value, whose calls are not seen: the separation is owed like a precondition there, so the method's checks stay in the code");
+      }
+      def position(name : string) : int { mutable at = -1; mutable k = 0; foreach (n in names) { when (n == name && at < 0) at = k; k++ } at }
+      def i = position(first);
+      def j = position(second);
+      when (i < 0 || j < 0) { ok = false; lines.Add(what + ": the parameters are not known"); return }
+      mutable seen = 0;
+      lock (table)
+        foreach (call in table.Calls) when (call.Callee == callee && call.Arguments.Length == names.Length)
+        {
+          seen++;
+          def a = call.Arguments.Nth(i);
+          def b = call.Arguments.Nth(j);
+          def head = "at " + EvidenceOrigin.Trim(call.Place) + ", `" + first + "' is " + a.Words + " and `" + second + "' is " + b.Words;
+          if (a.Kind == "new" && b.Kind == "new" && a.Name != b.Name)
+            lines.Add(head + ": two places that make objects never give the same one")
+          else if (a.Kind == "new" && b.Bound < a.Made || b.Kind == "new" && a.Bound < b.Made)
+            lines.Add(head + ": an object made after the other value was bound is not that value")
+          else if (a.Kind == "parameter" && b.Kind == "parameter" && a.Name != b.Name && depth < 8)
+          {
+            lines.Add(head + ": so " + call.Caller + "'s callers must give different objects for them");
+            mutable outer = null;
+            _ = table.Parameters.TryGetValue(call.Caller, out outer);
+            if (outer == null) { ok = false; lines.Add("  " + call.Caller + "'s parameters are not known") }
+            else require(call.Caller, outer, (a.Name, b.Name), depth + 1)
+          }
+          else
+          {
+            ok = false;
+            lines.Add(head + (if (a.Kind == b.Kind && a.Name == b.Name && a.Kind != "unknown") ": they are the same object" else ": nothing shows they differ"));
+          }
+        }
+      when (seen == 0) lines.Add(what + ": no call of " + callee + " is seen, so nothing is required yet");
+    }
+    foreach (pair in pairs) require(method, parameters, pair, 0);
+    (ok, keep, lines)
+  }
+}

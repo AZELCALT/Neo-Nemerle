@@ -229,6 +229,27 @@ argument, and it refuses a write through a shared one. So a write to
 `CopyFirst(dst[Writer], src[Reader], count)` loop that copies
 `dst[i] = src[i]` proves `count == 0 || dst[0] == src[0]`.
 
+## Parameters without a mode
+
+A reference parameter may have no ownership mode at all. Under `-prove`
+it is a placeholder: exclusive if the method writes it, shared if it
+does not. That it is no other argument's object then comes from what the
+compiler records about every call, without enforcing anything:
+
+- two places that make objects never give the same one;
+- an object made after another value was bound is not that value, so an
+  array made inside a method is none of its parameters;
+- a pair of the caller's own parameters is owed by the caller's calls in
+  turn.
+
+The report lists the evidence call by call, under the method's "argument
+separation". If a call passes the same object twice, or a value the
+evidence does not follow, that obligation is not proved. A method that
+may also be called from outside the assembly, or that is used as a
+function value, keeps its checks in the code, since those callers owe
+the separation like a precondition. Such a method is not exported in a
+verified library. `-prove` types every file, so that no call is missed.
+
 ## Carry a contract across a module boundary
 
 Pass both \`samples/proof_modules/proof_tick.n\` and

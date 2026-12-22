@@ -230,6 +230,59 @@ source.write_text(COPY.replace('   writes dst,', '   writes dst,\n   writes src,
 code, out, directory = ncc('copy_shared', [source])
 check('writing a shared array is refused', code != 0 and 'a shared borrow is read-only' in out, out[-2000:])
 
+# placeholders: a reference parameter without an ownership mode is exclusive when written and shared when not, and the
+# evidence of every call must show it is no other argument's object (a new object made after the other value was bound
+# is not that value; a pair of the caller's own parameters is owed by the caller's calls)
+PLAIN = COPY.replace('rule Writer { exclusive; }\nrule Reader { shared; }\n\n', '').replace('dst[Writer]', 'dst').replace('src[Reader]', 'src')
+CALLS = {
+    'placeholder_private': ('private ', """
+Backup(source : array[int]) : array[int]
+{
+  def copy = array(source.Length);
+  CopyFirst(copy, source, source.Length);
+  copy
+}
+
+Run() : void
+{
+  def b = Backup(array[1, 2, 3]);
+  def c = array(3);
+  CopyFirst(c, b, 3);
+  System.Console.WriteLine(c[2]);
+}
+Run();
+"""),
+    'placeholder_public': ('', "\nRun() : void { def a = array[1, 2]; def b = array(2); CopyFirst(b, a, 2) }\nRun();\n"),
+    'placeholder_same': ('private ', "\nRun() : void { def a = array[1, 2]; def b = a; CopyFirst(a, b, 2) }\nRun();\n"),
+    'placeholder_mutable': ('private ', "\nRun() : void { def a = array[1, 2]; mutable m = array(2); m = a; CopyFirst(a, m, 2) }\nRun();\n"),
+    'placeholder_returned': ('private ', "\nSame(x : array[int]) : array[int] { x }\nRun() : void { def c = array(2); def b = Same(c); CopyFirst(b, c, 2) }\nRun();\n"),
+    'placeholder_owed': ('private ', "\nprivate Mirror(t : array[int], s : array[int]) : void { CopyFirst(t, s, 0) }\nRun() : void { def a = array[1, 2]; Mirror(a, a) }\nRun();\n"),
+    'placeholder_value': ('private ', "\nRun() : void { def a = array[1, 2]; def f = CopyFirst; f(a, a, 2) }\nRun();\n"),
+}
+EXPECT = {
+    'placeholder_private': (True, 'an object made after the other value was bound is not that value', '2 proved runtime check(s) left out'),
+    'placeholder_public': (True, 'there the separation is owed like a precondition, so the method\'s checks stay in the code', None),
+    'placeholder_same': (False, 'they are the same object', None),
+    'placeholder_mutable': (False, 'nothing shows they differ', None),
+    'placeholder_returned': (False, 'nothing shows they differ', None),
+    'placeholder_owed': (False, "Mirror's callers must give different objects for them", None),
+    'placeholder_value': (True, 'is also used as a function value', None),
+}
+for name, (modifier, calls) in CALLS.items():
+    source = work / (name + '.n')
+    source.write_text(PLAIN.replace('CopyFirst(dst', modifier + 'CopyFirst(dst', 1) + calls, encoding='utf-8')
+    out_dll = work / (name + '.dll')
+    r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(source), '-out:' + str(out_dll), '-launcher-',
+                        '-target-references:' + str(tc / 'references'), '-no-color', '-prove:' + str(work / name)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    words = (work / name / 'proof.txt').read_text(encoding='utf-8') if (work / name / 'proof.txt').exists() else ''
+    proved, reason, left = EXPECT[name]
+    ok = (r.returncode == 0) == proved and reason in words and 'argument separation' in words
+    ok = ok and (left in r.stdout if left else 'left out' not in r.stdout)
+    rejected = lean(work / name) if ok and proved else None
+    check(f'{name}: ' + ('proved' if proved else 'not proved') + ' from the evidence of the calls'
+          + (', Lean agrees' if rejected == set() else ''), ok and not rejected, r.stdout[-2000:] + '\n' + words[-1500:])
+
 # a callee that writes and has no contract is not taken as unchanging
 source = work / 'writer_feed.n'
 source.write_text('''rule WriteCounter { exclusive; }

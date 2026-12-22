@@ -24,6 +24,10 @@ internal sealed class ProofRun
   public FullyProved : SCG.HashSet[string] = SCG.HashSet();
   /// The contracts each method's proof uses (`Owner.Name' of its callees).
   public Uses : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
+  /// Whether the calls of a method with placeholder parameters give different objects, and the evidence in words.
+  public Separation : SCG.Dictionary[string, bool * bool * SCG.List[string]] = SCG.Dictionary();
+  /// Proved methods whose checks stay in the code (callers that are not seen owe their argument separation).
+  public KeepChecks : SCG.HashSet[string] = SCG.HashSet();
   /// A fully proved method's effects when its precondition holds (set by the effect check, for a verified library).
   public GuardedEffects : SCG.Dictionary[string, string] = SCG.Dictionary();
 
@@ -216,6 +220,19 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
         foreach (line in check.Outcome.Steps) Math.Add("    " + line);
         unless (check.Outcome.Proved) Failed.Add(reference + " at " + step);
       }
+      mutable separation;
+      when (Separation.TryGetValue(member, out separation))
+      {
+        def (separate, keep, lines) = separation;
+        when (keep) _ = KeepChecks.Add(member);
+        Total++;
+        def reference = member + " argument separation";
+        Plain.Add("  " + reference + " (no ownership mode is declared, so every call must give different objects; the evidence:)");
+        Math.AddRange(["", "**" + reference + "** (no ownership mode is declared, so every call must give different objects):", ""]);
+        foreach (line in lines) { Plain.Add("    | " + line); Math.Add("    " + line) }
+        Plain.Add("    " + (if (separate) "proved" else "NOT PROVED"));
+        unless (separate) Failed.Add(reference);
+      }
       when (Failed.Count == failedBefore) _ = FullyProved.Add(member);
       Plain.Add("");
       Lean.Add("end " + ns); Lean.Add("");
@@ -263,6 +280,7 @@ internal module ProofDriver
 
   public Prepare(manager : ManagerClass) : void
   {
+    when (manager.Options.ProofOutput != null) Nemerle.Compiler.evidence.Evidence.Prepare(manager);
     when (manager.Options.ProofOutput != null)
       try
       {
@@ -304,6 +322,25 @@ internal module ProofDriver
       def imported = loaded[0] :> SCG.List[ProofRecord];
       def pins = loaded[1] :> SCG.Dictionary[string, string];
       def run = ProofRun(records, imported);
+      // (a parameter without an ownership mode: the evidence of every call must show it is no other argument's object)
+      foreach (record in records)
+      {
+        def placeholders = record.Strings("placeholders");
+        when (placeholders.Count > 0)
+        {
+          def names = Nemerle.Collections.NList.FromArray(record.Strings("argumentOrder").ToArray());
+          def references = record.Strings("references");
+          def modes = record.Strings("referenceModes");
+          def pairs = SCG.List();
+          for (mutable i = 0; i < references.Count; i++)
+            for (mutable j = i + 1; j < references.Count; j++)
+              when ((placeholders.Contains(references[i]) || placeholders.Contains(references[j]))
+                    && (modes[i] == "exclusive" || modes[j] == "exclusive"))
+                pairs.Add((references[i], references[j]));
+          def key = ProofEngine.Dotted(record.Key);
+          run.Separation[key] = Nemerle.Compiler.evidence.Evidence.Separate(manager, key, names, Nemerle.Collections.NList.FromArray(pairs.ToArray()))
+        }
+      }
       run.Run();
       proofs.AddOrUpdate(manager, run);
       runs.AddOrUpdate(manager, pins);
@@ -312,7 +349,7 @@ internal module ProofDriver
         | checks is SCG.Dictionary[string, SCG.List[Nemerle.Compiler.Parsetree.PExpr]] =>
           def skipped = SCG.HashSet.[object](System.Collections.Generic.ReferenceEqualityComparer.Instance);
           def places = SCG.HashSet();
-          lock (checks) foreach (pair in checks) when (run.FullyProved.Contains(pair.Key))
+          lock (checks) foreach (pair in checks) when (run.FullyProved.Contains(pair.Key) && !run.KeepChecks.Contains(pair.Key))
             foreach (check in pair.Value) { _ = skipped.Add(check); _ = places.Add(check.Location.ToString()) }
           manager.UserData["Nemerle.ProvedChecks"] = skipped;
           manager.UserData["Nemerle.ProvedCheckPlaces"] = places
@@ -488,7 +525,9 @@ internal module ProofDriver
     writer.WriteEndObject();
     writer.WriteStartArray("methods");
     mutable count = 0;
-    foreach (method when ProofEngine.Head(method["result"]) == "steps" && !method.ReturnsValue in methods)
+    // (a method with placeholder parameters is left out: a caller in another assembly has no evidence of its calls)
+    foreach (method when ProofEngine.Head(method["result"]) == "steps" && !method.ReturnsValue
+                         && method.Strings("placeholders").Count == 0 in methods)
     {
       count++;
       writer.WriteStartObject();
