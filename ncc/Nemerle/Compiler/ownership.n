@@ -1260,7 +1260,7 @@ internal sealed class OwnershipChecker
     Access(source,value.Location,exclusive);
     when(exclusive && state.Policy.Mode=="shared")
       Error(source,value.Location,"an exclusive slot cannot hold a shared borrow");
-    def holder=Root(target);
+    def holder=SlotHolder(target);
     mutable held : OwnershipState=null;
     if(holder==null || !facts.TryGetValue(holder,out held))
       Message.Error(target.Location,"an array whose elements hold borrows needs an ownership-qualified binding, as `let a[Owner] : array[File : Reader]'")
@@ -1287,11 +1287,42 @@ internal sealed class OwnershipChecker
       Message.Error(value.Location,"an owned aggregate element requires a fresh value, immutable data, or an ownership transfer");
   }
 
+  /// For a method of a generic type whose type arguments carry slot policies (`List[File : Reader]'): the slot the
+  /// formal type is, when it is one of the declaring type's parameters. (A generic method gets values of its type
+  /// parameter only from its slots or its arguments, so a parameter of that type stores into a slot and a result of it
+  /// reads one.)
+  static SlotOfFormal(receiver : Nemerle.Compiler.type_var.TypeVar, declaring : TypeInfo, formal : Nemerle.Compiler.type_var.TypeVar) : OwnershipBinding
+  {
+    match ((receiver.Hint, formal.Hint))
+    {
+      | (Some(FixedType.Class(info, arguments)), Some(FixedType.StaticTypeVarRef(parameter))) when info.Equals(declaring) =>
+        def index = System.Array.IndexOf(declaring.Typarms.ToArray(), parameter);
+        if (index < 0 || index >= arguments.Length) null
+        else
+        {
+          def argument = arguments.Nth(index);
+          if (argument.SlotPolicy != null) argument.SlotPolicy
+          else match (argument.Hint) { | Some(hint) => hint.SlotPolicy | _ => null }
+        }
+      | _ => null
+    }
+  }
+
+  /// Methods that only look at a value given them of the slot's type: it is lent for the call, not stored.
+  static slotQueries : list[string] = ["Contains", "IndexOf", "LastIndexOf", "Remove", "BinarySearch", "ContainsKey", "ContainsValue", "TryGetValue"];
+
   /// The policy of the slot an element read or written fills (`array[File : Reader]'), or null.
   static SlotPolicy(value : TExpr) : OwnershipBinding
   {
     match (Ownership.Strip(value))
     {
+      | TExpr.Call(function, _, _) =>
+        match (Ownership.Strip(function))
+        {
+          | TExpr.MethodRef(receiver, method, _, _) when receiver.Type != null =>
+            SlotOfFormal(receiver.Type, method.DeclaringType, method.ReturnType)
+          | _ => null
+        }
       | TExpr.ArrayIndexer(receiver,_) =>
         match (receiver.Type.Hint)
         {
@@ -1302,6 +1333,31 @@ internal sealed class OwnershipChecker
         }
       | _ => null
     }
+  }
+
+  /// The binding an element's slot belongs to: `a' in `a[i]', `l[i][j]', `l.First()'.
+  SlotHolder(value : TExpr) : LocalValue
+  {
+    match (Ownership.Strip(value))
+    {
+      | TExpr.ArrayIndexer(receiver,_) | TExpr.FieldMember(receiver,_) => SlotHolder(receiver)
+      | TExpr.Call(function,_,_) => match (Ownership.Strip(function)) { | TExpr.MethodRef(receiver,_,_,_) => SlotHolder(receiver) | _ => null }
+      | _ => Root(value)
+    }
+  }
+
+  /// `def x = l[0]', and a `foreach' over a slotted holder: the element is bound by its slot, as a borrow of the
+  /// holder for the binding's scope (an owned slot lends it shared).
+  SlotBinding(local : LocalValue, value : TExpr) : void
+  {
+    def slot=SlotPolicy(value);
+    def policy=if(slot.Mode=="owned") OwnershipBinding("shared",null,true,slot.Location) else slot;
+    def holder=SlotHolder(value);
+    mutable held : OwnershipState=null;
+    def known=holder!=null && facts.TryGetValue(holder,out held);
+    when(known) Access(holder,value.Location,policy.Mode=="exclusive");
+    facts[local]=OwnershipState(policy,if(known) holder else null,false);
+    when(known) if(policy.Mode=="exclusive") _=held.Writers.Add(local) else _=held.Readers.Add(local);
   }
 
   /// Arrays whose elements hold borrows of other bindings: they cannot leave those bindings' scope.
@@ -1801,7 +1857,9 @@ internal sealed class OwnershipChecker
               when(facts.TryGetValue(source,out current)) _=current.Readers.Remove(local);
               _=facts.Remove(local);
             }
-            if (policy != null) Initialize(local, value, policy); else Escape(value, false);
+            if (policy != null) Initialize(local, value, policy);
+            else if (SlotPolicy(value) != null && !Ownership.Scalar(value) && !Ownership.ImmutableType(value.Type)) SlotBinding(local, value);
+            else Escape(value, false);
           }
           else when (policy != null)
           {
@@ -2069,8 +2127,27 @@ internal sealed class OwnershipChecker
             | _ => Visit(func);
           }
           mutable argumentIndex=0;
+          // (a call of a generic type's method that takes a value of a slot's type: it is stored into that slot)
+          def (slotReceiver, slotMethod)=match(Ownership.Strip(func)) { | TExpr.MethodRef(receiver,called,_,_) => (receiver,called) | _ => (null,null) };
+          def slotFormals=if(slotMethod==null) [] else slotMethod.GetParameters();
           foreach (argument in arguments)
           {
+            def store=if(slotMethod!=null && argumentIndex<slotFormals.Length && slotReceiver.Type!=null && argument.kind==ParmKind.Normal
+                         && !Ownership.Scalar(argument.expr) && !Ownership.ImmutableType(argument.expr.Type))
+              SlotOfFormal(slotReceiver.Type,slotMethod.DeclaringType,slotFormals.Nth(argumentIndex).Type) else null;
+            when(store!=null)
+            {
+              argumentIndex++;
+              if(slotQueries.Contains(slotMethod.Name) || store.Mode=="immutable")
+              {
+                Visit(argument.expr);
+                def source=Ownership.IdentitySource(argument.expr);
+                when(source!=null && facts.ContainsKey(source)) Access(source,argument.expr.Location,false);
+              }
+              else if(store.Mode=="owned") { Visit(argument.expr,true); TransferAggregateElement(argument.expr); }
+              else { Visit(argument.expr); StoreBorrow(slotReceiver,argument.expr,store); }
+              continue;
+            }
             when(argument.kind!=ParmKind.Normal) CheckFieldWrite(argument.expr);
             def explicitPolicy=if(argumentIndex<callPolicies.Length) callPolicies.Nth(argumentIndex) else null;
             def binding=Ownership.IdentitySource(argument.expr);
@@ -2130,6 +2207,13 @@ internal sealed class OwnershipChecker
               else if(callPolicy.Mode!="shared" && callPolicy.Mode!="exclusive")
                 Message.Error(argument.expr.Location,"invalid, unverified, or unsupported ownership parameter contract");
               else if(Ownership.Scalar(argument.expr) || Ownership.Strip(argument.expr) is TExpr.Array) ();
+              else if(!known && SlotPolicy(argument.expr)!=null)
+              {
+                // (an element read from a generic holder's slot: lent from the holder)
+                def holder=match(Ownership.Strip(argument.expr))
+                  { | TExpr.Call(function,_,_) => match(Ownership.Strip(function)) { | TExpr.MethodRef(receiver,_,_,_) => Root(receiver) | _ => null } | _ => null };
+                when(holder!=null && facts.ContainsKey(holder)) Access(holder,argument.expr.Location,callPolicy.Mode=="exclusive");
+              }
               else if(!known)
                 Message.Error(argument.expr.Location,"a " + callPolicy.Mode + " parameter requires an ownership-qualified argument");
               else
@@ -2302,8 +2386,11 @@ internal sealed class OwnershipChecker
           node
         | TExpr.Match(subject, cases) =>
           Visit(subject);
+          // (a slot's element named by a pattern, as `foreach' over a slotted holder does: bound by its slot)
+          def slotNamed=SlotPolicy(subject)!=null && !Ownership.Scalar(subject) && !Ownership.ImmutableType(subject.Type)
+            && cases.ForAll(branch=>branch.patterns.ForAll(fun (item) { | (Pattern.Wildcard,_,[]) | (Pattern.As(Pattern.Wildcard,_),_,[]) => true | _ => false }));
           // The discard pattern reads its subject without storing a new alias.
-          when(cases.Exists(branch=>branch.patterns.Exists(fun (item)
+          when(!slotNamed && cases.Exists(branch=>branch.patterns.Exists(fun (item)
             { | (Pattern.Wildcard,_,[]) => false | _ => true }))) Escape(subject,false);
           mutable before = CopyFacts();
           def entered = reachable;
@@ -2317,8 +2404,11 @@ internal sealed class OwnershipChecker
               foreach ((_, initializer) in bindings) { Visit(initializer); Escape(initializer, false); }
               Visit(guard);
             }
+            def named=if(slotNamed) branch.patterns.FoldLeft([],fun(item,acc) { match(item) { | (Pattern.As(_,local),_,_) => local :: acc | _ => acc } }) else [];
+            foreach(local in named) SlotBinding(local,subject);
             def guarded = CopyFacts();
             Visit(branch.body);
+            foreach(local in named) EndBinding(local);
             when (reachable)
               if (merged == null) merged = CopyFacts();
               else { Join(merged, CopyFacts()); merged = CopyFacts(); }

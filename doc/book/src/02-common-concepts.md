@@ -1250,10 +1250,19 @@ an element can do:
   while the array lives;
 - `Owner`: storing a value moves it into the array.
 
-An element never escapes into an unqualified binding or call. An array
-holding borrows can't be returned or stored past their scope, and it needs an
-ownership-qualified binding of its own. For now, slot policies are checked on
-array elements only. On another generic type's arguments they are an error.
+An element never escapes into an unqualified binding or call. A binding
+without a rule, such as `def x = a[0]` or a `foreach` variable, is bound by
+its slot: it becomes a borrow of the array for its scope. An array holding
+borrows can't be returned or stored past their scope, and it needs an
+ownership-qualified binding of its own.
+
+Any generic type's arguments take slot policies the same way:
+`List[File : Reader]` or `Dictionary[string, File : Owner]`. A generic method
+gets values of its type parameter only from its slots or its arguments. So a
+parameter of that type (`Add`, the indexer's setter) stores into the slot, and
+a result of that type (the indexer, `First`) reads one. Methods that only look
+at the value they are given, such as `Contains`, `IndexOf` and `Remove`, lend
+it for the call instead.
 
 ## Types and inference
 

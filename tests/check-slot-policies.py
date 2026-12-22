@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Slot policies: `let a[Owner] : array[File : Reader]' writes the policy where the slot is. An element of a `Reader'
+"""Slot policies (arrays and generic types): `let a[Owner] : array[File : Reader]' writes the policy where the slot is. An element of a `Reader'
 slot is a borrow of whoever stored it there, held while the array's binding lives; an `Owner' slot takes ownership; an
 element lends only what its slot allows and never escapes unqualified. Nested arrays work the same."""
 import argparse
@@ -25,7 +25,10 @@ CASES = [
     ('shared', PRE + 'Main() : void { ' + OWN + 'let g[Owner] : File = File(22); let a[Owner] : array[File : Reader] = array(2); a[0] = f; a[1] = g; System.Console.WriteLine(Read(a[0]) + Read(a[1])) }', '42'),
     ('write-while-held', PRE + 'Main() : void { ' + OWN + 'let a[Owner] : array[File : Reader] = array(1); a[0] = f; f.N = 3; System.Console.WriteLine(Read(a[0])) }', '!a shared borrow is still active'),
     ('held-ends', PRE + 'Main() : void { ' + OWN + '{ let a[Owner] : array[File : Reader] = array(1); a[0] = f; System.Console.WriteLine(Read(a[0])) } f.N = 42; System.Console.WriteLine(f.N) }', '20|42'),
-    ('escape-element', PRE + 'Main() : void { ' + OWN + 'let a[Owner] : array[File : Reader] = array(1); a[0] = f; def x = a[0]; System.Console.WriteLine(x.N) }', "!an element of a `shared' slot cannot escape"),
+    # (an element bound without a rule is bound by its slot: a borrow of the holder)
+    ('element-binding', PRE + 'Main() : void { ' + OWN + 'let a[Owner] : array[File : Reader] = array(1); a[0] = f; def x = a[0]; System.Console.WriteLine(Read(x)) }', '20'),
+    ('element-binding-leak', PRE + 'class Keep { public static mutable Last : File; } Main() : void { ' + OWN + 'let a[Owner] : array[File : Reader] = array(1); a[0] = f; def x = a[0]; Keep.Last = x }', '!a borrow cannot escape'),
+    ('escape-element', PRE + 'class Keep { public static mutable Last : File; } Main() : void { ' + OWN + 'let a[Owner] : array[File : Reader] = array(1); a[0] = f; Keep.Last = a[0] }', "!an element of a `shared' slot cannot escape"),
     ('exclusive-from-shared', PRE + 'Main() : void { ' + OWN + 'let a[Owner] : array[File : Reader] = array(1); a[0] = f; Bump(a[0]) }', "!an exclusive borrow cannot be made from a `shared' slot"),
     ('exclusive-slot', PRE + 'Main() : void { ' + OWN + '{ let a[Owner] : array[File : Writer] = array(1); a[0] = f; Bump(a[0]); Bump(a[0]) } System.Console.WriteLine(f.N) }', '22'),
     ('exclusive-slot-read', PRE + 'Main() : void { ' + OWN + 'let a[Owner] : array[File : Writer] = array(1); a[0] = f; System.Console.WriteLine(f.N); Bump(a[0]) }', '!an exclusive borrow is still active'),
@@ -36,7 +39,19 @@ CASES = [
     ('unqualified-holder', PRE + 'Main() : void { ' + OWN + 'def a : array[File : Reader] = array(1); a[0] = f; _ = a }', '!needs an ownership-qualified binding'),
     ('outside-type-argument', PRE + 'Main() : void { let f[Owner] : (File : Reader) = File(1); _ = f }', '!a slot policy is written inside a type argument'),
     ('not-a-rule', PRE + 'Main() : void { let a[Owner] : array[File : File] = array(1); _ = a }', '!expected an ownership rule'),
-    ('generic-argument', PRE + 'Main() : void { let a[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); _ = a }', "!checked on an array's elements so far"),
+    # generic types: a method's parameter of the slot's type stores into the slot, its result of that type reads one
+    ('list', PRE + 'Main() : void { ' + OWN + 'let g[Owner] : File = File(22); let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); l.Add(g); System.Console.WriteLine(Read(l[0]) + Read(l[1])) }', '42'),
+    ('list-write-held', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); f.N = 3; _ = l }', '!a shared borrow is still active'),
+    ('list-held-ends', PRE + 'Main() : void { ' + OWN + '{ let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); System.Console.WriteLine(Read(l[0])) } f.N = 42; System.Console.WriteLine(f.N) }', '20|42'),
+    ('list-query', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Owner] = System.Collections.Generic.List(); System.Console.WriteLine(l.Contains(f)); System.Console.WriteLine(f.N) }', 'False|20'),
+    ('list-owned', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Owner] = System.Collections.Generic.List(); l.Add(f); System.Console.WriteLine(f.N) }', '!moved on at least one path'),
+    ('list-owned-lends', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Owner] = System.Collections.Generic.List(); l.Add(f); System.Console.WriteLine(Read(l[0])) }', '20'),
+    ('list-exclusive-from-shared', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); Bump(l[0]) }', "!an exclusive borrow cannot be made from a `shared' slot"),
+    ('list-foreach', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); foreach (x in l) System.Console.WriteLine(Read(x)) }', '20'),
+    ('list-foreach-leak', PRE + 'class Keep { public static mutable Last : File; } Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); foreach (x in l) Keep.Last = x }', '!a borrow cannot escape'),
+    ('list-nested', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[array[File : Reader] : Owner] = System.Collections.Generic.List(); l.Add(array(1)); l[0][0] = f; System.Console.WriteLine(Read(l[0][0])) }', '20'),
+    ('dictionary', PRE + 'Main() : void { ' + OWN + 'let d[Owner] : System.Collections.Generic.Dictionary[string, File : Reader] = System.Collections.Generic.Dictionary(); d["a"] = f; System.Console.WriteLine(Read(d["a"])) }', '20'),
+    ('dictionary-write-held', PRE + 'Main() : void { ' + OWN + 'let d[Owner] : System.Collections.Generic.Dictionary[string, File : Reader] = System.Collections.Generic.Dictionary(); d["a"] = f; f.N = 1; _ = d }', '!a shared borrow is still active'),
     ('classic', 'Main() : void { def a : array[System.Collections.Generic.List[int]] = array(1); a[0] = System.Collections.Generic.List(); a[0].Add(42); System.Console.WriteLine(a[0][0]) }', '42'),
 ]
 failed = []
