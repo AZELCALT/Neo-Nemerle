@@ -85,10 +85,12 @@ code generation are outside that model.
 
 ## Generate and prove a trace from Nemerle
 
-The scalar compiler export reads the method signature, preconditions, body,
-and postcondition when the assertion macro expands. With `-prove:DIR` the
-compiler proves those records after its ownership and effect checks pass,
-and writes a plain trace, mathematical obligations, and a Lean file to DIR.
+With `-prove:DIR` the compiler reads each contract method's preconditions,
+body, and postcondition from the typed program, so names, calls, fields,
+operators, and literal widths are the ones the typer resolved. It proves
+those obligations after its ownership and effect checks pass, and writes a
+plain trace, mathematical obligations, and a Lean file to DIR. Constant
+arithmetic that the typer folds, such as `0 - 1`, appears as its value.
 
 ```sh
 ncc -target:library -prove:out/scalar-proof samples/scalar_proof.n
@@ -201,8 +203,10 @@ the result access in the postcondition when a match was found. To extend
 the prefix, the proof joins the prefix already known to contain no match with
 the current index, whose mismatch is known on the path back to the loop.
 
-This fragment supports one shared, one-dimensional \`array[int]\`, top-level
-mutable \`int\` locals, and integer return values. It assumes a valid array
+This fragment supports one shared, one-dimensional \`array[int]\`, \`int\`
+locals (declared anywhere in the body, with or without a type annotation,
+and renamed in the reports when two share a name), and integer return
+values. It assumes a valid array
 reference and keeps array contents fixed throughout the proof. General quantified contracts and termination proofs remain open.
 
 

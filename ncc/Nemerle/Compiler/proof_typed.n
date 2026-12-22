@@ -1,0 +1,634 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.Utility;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// `ncc -prove': the record of a method with a contract, read from its typed body once typing is done. The contract
+/// macros mark the parts (`ContractProof(tag, e)': requires, ensures, the body, a loop's guard, invariant, change and
+/// body, break, continue, return); every name, call, field, operator and literal comes from the typer, so a local
+/// that shadows another, an overloaded or imported callee and a literal's width are what the program means.
+internal module TypedProofExport
+{
+  /// Records `method' if its Ensures macro asked for it (see Nemerle.Assertions.ContractProofMarks).
+  public Record(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    match ((manager.UserData["Nemerle.ProofMethods"], manager.UserData["Nemerle.ProofRecords"]))
+    {
+      | (methods is SCG.HashSet[MethodBuilder], sink is SCG.List[string]) when lock (methods) methods.Contains(method) =>
+        try
+        {
+          def json = Reader(manager, method).Read(body);
+          lock (sink) sink.Add(json)
+        }
+        catch { | error is System.NotSupportedException => Message.Error(method.Location, "contract proof export: " + error.Message) }
+      | _ => ()
+    }
+  }
+
+  /// The typed node under debug information, macro marks of other macros and resolved delayed typings.
+  public Plain(node : TExpr) : TExpr
+  {
+    match (node)
+    {
+      | TExpr.DebugInfo(inner, _) => Plain(inner)
+      | TExpr.Delayed(delayed) when delayed.IsResolved => Plain(delayed.ResolutionResult)
+      | TExpr.MacroEnvelope(_, _, inner, _) when Tag(node) == null => Plain(inner)
+      | _ => node
+    }
+  }
+
+  /// The tag of a `ContractProof(tag, e)' mark, or null.
+  public Tag(node : TExpr) : string
+  {
+    match (node)
+    {
+      | TExpr.MacroEnvelope(PExpr.Call(_, [PExpr.Literal(Literal.String(tag)), _]), the_macro, _, _)
+          when the_macro.GetName() == "ContractProof" => tag
+      | _ => null
+    }
+  }
+
+  /// The typed expression inside a mark.
+  public Inside(node : TExpr) : TExpr
+  {
+    match (node)
+    {
+      | TExpr.DebugInfo(inner, _) => Inside(inner)
+      | TExpr.MacroEnvelope(_, _, inner, _) => inner
+      | _ => node
+    }
+  }
+
+  /// The children of a typed node in evaluation order (local functions' bodies included), read-only.
+  public Children(node : TExpr) : list[TExpr]
+  {
+    def parms(items : list[Parm]) { items.Map(p => p.expr) }
+    match (node)
+    {
+      | TExpr.DebugInfo(inner, _) | TExpr.MacroEnvelope(_, _, inner, _) | TExpr.Throw(inner) | TExpr.Block(_, inner)
+      | TExpr.TypeConversion(inner, _, _, _) | TExpr.Label(_, inner) | TExpr.FieldMember(inner, _)
+      | TExpr.PropertyMember(inner, _) | TExpr.TupleIndexer(inner, _, _) | TExpr.HasType(inner, _) => [inner]
+      | TExpr.Delayed(delayed) when delayed.IsResolved => [delayed.ResolutionResult]
+      | TExpr.MethodRef(obj, _, _, _) => [obj]
+      | TExpr.Call(func, items, _) => func :: parms(items)
+      | TExpr.SelfTailCall(func, items) => func :: parms(items)
+      | TExpr.Assign(target, source) => [target, source]
+      | TExpr.DefValIn(_, value, rest) => [value, rest]
+      | TExpr.Sequence(first, second) => [first, second]
+      | TExpr.If(condition, yes, no, _, _) => [condition, yes, no]
+      | TExpr.ArrayIndexer(obj, args) => obj :: args
+      | TExpr.Tuple(args) => args
+      | TExpr.Array(args, dimensions) => args + dimensions
+      | TExpr.TryFinally(body, handler) => [body, handler]
+      | TExpr.Match(scrutinee, cases) =>
+        scrutinee :: cases.FoldRight([], (case, tail) =>
+          case.patterns.FoldRight([], ((_, guard, assigns), rest) => guard :: assigns.Map(a => a[1]) + rest) + (case.body :: tail))
+      | TExpr.DefFunctionsIn(funs, rest) =>
+        funs.FoldRight([rest], (header, tail) => match (header.body) { | FunBody.Typed(e) => e :: tail | _ => tail })
+      | TExpr.MultipleAssign(assigns) => assigns.Map(a => a[1])
+      | _ => []
+    }
+  }
+
+  /// The marks under `node' that are not inside another mark, in order.
+  public Marks(node : TExpr) : list[TExpr]
+  {
+    def found = SCG.List();
+    def visit(n : TExpr) : void
+    {
+      if (Tag(n) != null) found.Add(n)
+      else foreach (child in Children(n)) when (child != null) visit(child)
+    }
+    visit(node);
+    NList.FromArray(found.ToArray())
+  }
+
+  /// `match (c) { | true => yes | _ => no }': the typed `if', `when', `&&' and `||'.
+  public Branch(node : TExpr) : option[TExpr * TExpr * TExpr]
+  {
+    match (Plain(node))
+    {
+      | TExpr.Match(condition, [first, second]) =>
+        match ((first.patterns, second.patterns))
+        {
+          | ([(Pattern.Literal(Literal.Bool(true)), guard, [])], [(Pattern.Wildcard, guard2, [])])
+              when IsTrue(guard) && IsTrue(guard2) => Some((condition, first.body, second.body))
+          | _ => None()
+        }
+      | TExpr.If(condition, yes, no, _, _) => Some((condition, yes, no))
+      | _ => None()
+    }
+  }
+
+  IsTrue(guard : TExpr) : bool
+  {
+    guard == null || match (Plain(guard)) { | TExpr.Literal(Literal.Bool(true)) => true | _ => false }
+  }
+
+  /// The operator a macro envelope stands for, from what was written (`&&', `||').
+  public Written(node : TExpr) : string
+  {
+    match (node)
+    {
+      | TExpr.DebugInfo(inner, _) => Written(inner)
+      | TExpr.MacroEnvelope(PExpr.Call(PExpr.Ref(name), [_, _]), _, _, _) => name.Id
+      | TExpr.MacroEnvelope(_, _, inner, _) when Tag(node) == null => Written(inner)
+      | _ => null
+    }
+  }
+
+  sealed class Reader
+  {
+    manager : ManagerClass;
+    method : MethodBuilder;
+    parameters : list[TParameter];
+    intType : FixedType;
+    longType : FixedType;
+    modes : SCG.Dictionary[string, string] = SCG.Dictionary();
+    arrays : list[TParameter];
+    /// Each local of the body, by the name it has in the record (unique: a later local of the same name gets `_2').
+    locals : SCG.Dictionary[LocalValue, string] = SCG.Dictionary();
+    taken : SCG.HashSet[string] = SCG.HashSet();
+    /// `old(e)': the local the Ensures macro gave e's entry value, and e typed.
+    snapshots : SCG.Dictionary[LocalValue, TExpr] = SCG.Dictionary();
+    mutable wide : bool;
+    mutable writes : list[string] = [];
+
+    public this(manager : ManagerClass, method : MethodBuilder)
+    {
+      this.manager = manager;
+      this.method = method;
+      parameters = method.GetParameters();
+      intType = manager.InternalType.Int32;
+      longType = manager.InternalType.Int64;
+      NList.Iter2(parameters, method.GetParameterOwnership(),
+        (parameter, policy) => modes[parameter.Name] = if (policy != null) policy.Mode else "");
+      arrays = parameters.Filter(IsArray);
+      foreach (parameter in parameters) _ = taken.Add(parameter.Name);
+      _ = taken.Add("value");
+    }
+
+    static Stringify(value : string) : string { System.Text.Json.JsonSerializer.Serialize.[string](value) }
+    static Number(n : long) : string { n.ToString(System.Globalization.CultureInfo.InvariantCulture) }
+    static Strings(items : list[string]) : string { string.Join(",", items.Map(Stringify).ToArray()) }
+
+    Mode(name : string) : string { if (modes.ContainsKey(name)) modes[name] else "" }
+
+    Numeric(ty : FixedType) : option[FixedType * long * long]
+    {
+      if (ty.Equals(intType)) Some((intType, System.Int32.MinValue : long, System.Int32.MaxValue : long))
+      else if (ty.Equals(longType)) Some((longType, System.Int64.MinValue, System.Int64.MaxValue))
+      else match (ty)
+      {
+        | FixedType.Class(info, []) => Nemerle.Compiler.typer.Typer.CheckedIntegerSubtype(manager, info)
+        | _ => None()
+      }
+    }
+
+    IsArray(parameter : TParameter) : bool
+    {
+      match (parameter.Type.Fix())
+      {
+        | FixedType.Array(element, 1) => element.Equals(intType) && ["shared", "exclusive"].Contains(Mode(parameter.Name))
+        | _ => false
+      }
+    }
+
+    static Unsupported(node : TExpr) : System.NotSupportedException
+    {
+      System.NotSupportedException($"unsupported proof expression at $(node.Location): $node")
+    }
+
+    /// The method parameter a typed node names, or null.
+    Parameter(node : TExpr) : TParameter
+    {
+      match (Plain(node))
+      {
+        | TExpr.LocalRef(local) when local.ValKind is LocalValue.Kind.FunParm =>
+          match (parameters.Find(p => p.Name == local.Name)) { | Some(p) => p | _ => null }
+        | _ => null
+      }
+    }
+
+    ArrayName(node : TExpr) : string
+    {
+      def parameter = Parameter(node);
+      if (parameter != null && arrays.Exists(p => p.Name == parameter.Name)) parameter.Name else null
+    }
+
+    /// `p.f' for a direct integer field of a class parameter that is lent (shared or exclusive).
+    FieldPath(node : TExpr) : string
+    {
+      match (Plain(node))
+      {
+        | TExpr.FieldMember(obj, field) =>
+          def parameter = Parameter(obj);
+          def type = if (parameter == null) null else parameter.Type.Fix().TypeInfo;
+          if (parameter != null && ["exclusive", "shared"].Contains(Mode(parameter.Name)) && type != null && !type.IsValueType
+              && !field.IsStatic && !field.IsVolatile && field.GetMemType().Equals(intType)
+              && field.DeclaringType.Equals(type))
+            parameter.Name + "." + field.Name
+          else throw Unsupported(node)
+        | _ => throw Unsupported(node)
+      }
+    }
+
+    /// A subtype parameter's (or, after the call, the result's) `.Value'.
+    SubtypeValue(node : TExpr, isPost : bool) : string
+    {
+      def named(obj : TExpr)
+      {
+        match (Plain(obj))
+        {
+          | TExpr.LocalRef(local) when isPost && local.Name == "value" && !(local.ValKind is LocalValue.Kind.FunParm) => "value"
+          | _ =>
+            def parameter = Parameter(obj);
+            if (parameter != null && !parameter.Type.Fix().Equals(intType) && !parameter.Type.Fix().Equals(longType)
+                && Numeric(parameter.Type.Fix()).IsSome) parameter.Name else null
+        }
+      }
+      match (Plain(node))
+      {
+        | TExpr.PropertyMember(obj, property) when property.Name == "Value" => named(obj)
+        | TExpr.Call(TExpr.MethodRef(obj, getter, _, _), [], _) when getter.Name == "get_Value" => named(obj)
+        | _ => null
+      }
+    }
+
+    /// The opcode of a built-in operator call (`+.s', `<.s', `=='), or null.
+    static Operator(func : TExpr) : string
+    {
+      match (Plain(func))
+      {
+        | TExpr.OpCode(name) => name
+        | TExpr.StaticRef(_, callee is IMethod, _) =>
+          match (callee.BuiltinKind) { | BuiltinMethodKind.OpCode(name, _) => name | _ => null }
+        | _ => null
+      }
+    }
+
+    static ArrayLength(node : TExpr) : TExpr
+    {
+      match (Plain(node))
+      {
+        | TExpr.PropertyMember(obj, property) when property.Name == "Length" => obj
+        | TExpr.Call(TExpr.MethodRef(obj, getter, _, _), [], _) when getter.Name == "get_Length" => obj
+        | _ => null
+      }
+    }
+
+    Encode(node : TExpr, isPost : bool) : string
+    {
+      def nested(parts : list[TExpr]) { string.Join(",", parts.Map(part => Encode(part, isPost)).ToArray()) }
+      def plain = Plain(node);
+      def written = Written(node);
+      def length = ArrayLength(plain);
+      def subtype = SubtypeValue(plain, isPost);
+      def prefix = Expansion(node, "NoMatchBefore");
+      def branch = Branch(plain);
+      match (plain)
+      {
+        | _ when subtype != null => Stringify(subtype)
+        | _ when length != null && ArrayName(length) != null => "[\"length\"," + Stringify(ArrayName(length)) + "]"
+        | _ when prefix != null => Prefix(prefix, isPost)
+        | _ when branch.IsSome =>
+          match (branch)
+          {
+            | Some((left, yes, no)) when written == "&&" || written == "||" =>
+              "[" + Stringify(written) + "," + nested([left, if (written == "&&") yes else no]) + "]"
+            | Some((condition, yes, no)) => "[\"if\"," + nested([condition, yes, no]) + "]"
+            | _ => throw Unsupported(node)
+          }
+        | TExpr.ArrayIndexer(obj, [index]) when ArrayName(obj) != null =>
+          "[\"index\"," + Stringify(ArrayName(obj)) + "," + Encode(index, isPost) + "]"
+        | TExpr.Literal(Literal.Integer(value, negative, _)) when
+            value <= (if (wide) (if (negative) 9223372036854775808UL else 9223372036854775807UL)
+                      else if (negative) 2147483648UL else 2147483647UL) =>
+          (if (negative) "-" else "") + value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        | TExpr.Literal(Literal.Bool(true)) => "true"
+        | TExpr.Literal(Literal.Bool(false)) => "false"
+        | TExpr.FieldMember => "[\"field\"," + Stringify(FieldPath(plain)) + "]"
+        | TExpr.LocalRef(local) when snapshots.ContainsKey(local) && isPost => Old(snapshots[local], node)
+        | TExpr.LocalRef(local) when isPost && local.Name == "value" && !(local.ValKind is LocalValue.Kind.FunParm) => Stringify("value")
+        | TExpr.LocalRef(local) when locals.ContainsKey(local) => Stringify(locals[local])
+        | TExpr.LocalRef when Parameter(plain) != null => Stringify(Parameter(plain).Name)
+        | TExpr.TypeConversion(inner, target, _, _) when target.Fix().Equals(inner.Type.Fix()) => Encode(inner, isPost)
+        | TExpr.Call(func, [a, b], _) when Operator(func) != null =>
+          def op = Operator(func).Split('.')[0];
+          unless (["+", "-", "<", "<=", ">", ">=", "==", "!="].Contains(op)) throw Unsupported(node);
+          def width(e : TExpr) { def ty = e.Type.Fix(); if (ty.Equals(longType)) 64 else if (ty.Equals(intType)) 32 else 0 }
+          when ((op == "+" || op == "-") && width(plain) != (if (wide) 64 else 32))
+            throw System.NotSupportedException($"the $op at $(node.Location) is not $(if (wide) 64 else 32)-bit arithmetic");
+          "[" + Stringify(op) + "," + nested([a.expr, b.expr]) + "]"
+        | TExpr.Call(func, args, _) when !isPost =>
+          match (Plain(func))
+          {
+            | TExpr.StaticRef(_, callee is IMethod, _) when callee.BuiltinKind is BuiltinMethodKind.NotBuiltin
+                && callee.IsStatic && callee.DeclaringType.Equals(method.DeclaringType)
+                && callee.GetParameters().Length == args.Length =>
+              "[\"call\"," + Stringify(callee.Name) + ",[" + nested(args.Map(a => a.expr)) + "]]"
+            | _ => throw Unsupported(node)
+          }
+        | _ => throw Unsupported(node)
+      }
+    }
+
+    /// `old(e)' for an entry value: a parameter (its own value), a subtype's value, an element or a field.
+    Old(operand : TExpr, node : TExpr) : string
+    {
+      def plain = Plain(operand);
+      def subtype = SubtypeValue(plain, false);
+      match (plain)
+      {
+        | _ when subtype != null => Stringify(subtype)
+        | TExpr.ArrayIndexer(obj, [index]) when ArrayName(obj) != null =>
+          "[\"old_index\"," + Stringify(ArrayName(obj)) + "," + Encode(index, false) + "]"
+        | TExpr.FieldMember => "[\"old_field\"," + Stringify(FieldPath(plain)) + "]"
+        | _ when Parameter(plain) != null => Stringify(Parameter(plain).Name)
+        | _ => throw Unsupported(node)
+      }
+    }
+
+    /// The typed expansion of the named macro written at `node', or null.
+    static Expansion(node : TExpr, name : string) : TExpr
+    {
+      match (node)
+      {
+        | TExpr.DebugInfo(inner, _) => Expansion(inner, name)
+        | TExpr.MacroEnvelope(_, the_macro, inner, _) when the_macro.GetName() == name => inner
+        | TExpr.MacroEnvelope(_, _, inner, _) when Tag(node) == null => Expansion(inner, name)
+        | _ => null
+      }
+    }
+
+    /// `NoMatchBefore(items, key, end)': its expansion's `def key = ...; def finish = ...' and the array it reads.
+    Prefix(expanded : TExpr, isPost : bool) : string
+    {
+      match (Plain(expanded))
+      {
+        | TExpr.DefValIn(_, key, rest) =>
+          match (Plain(rest))
+          {
+            | TExpr.DefValIn(_, finish, loop) =>
+              def items = SCG.List();
+              def find(n : TExpr) : void
+              {
+                match (Plain(n))
+                {
+                  | TExpr.ArrayIndexer(obj, [_]) when items.Count == 0 => items.Add(obj)
+                  | _ => foreach (child in Children(n)) when (child != null) find(child)
+                }
+              }
+              find(loop);
+              def name = if (items.Count == 1) ArrayName(items[0]) else null;
+              when (name == null) throw Unsupported(expanded);
+              "[\"prefix\"," + Stringify(name) + "," + Encode(key, isPost) + "," + Encode(finish, isPost) + "]"
+            | _ => throw Unsupported(expanded)
+          }
+        | _ => throw Unsupported(expanded)
+      }
+    }
+
+    /// The body's statements: blocks and declarations flattened, `()' dropped.
+    Flatten(node : TExpr) : list[TExpr]
+    {
+      match (Plain(node))
+      {
+        | TExpr.Sequence(first, second) => Flatten(first) + Flatten(second)
+        | TExpr.Literal(Literal.Void) => []
+        | TExpr.TypeConversion(inner, target, _, _) when target.Fix().Equals(FixedType.Void()) => Flatten(inner)
+        | TExpr.DefValIn(_, _, rest) as declaration => declaration :: Flatten(rest)
+        | plain => [plain]
+      }
+    }
+
+    Name(local : LocalValue) : string
+    {
+      unless (locals.ContainsKey(local))
+      {
+        mutable name = local.Name;
+        mutable n = 2;
+        while (taken.Contains(name)) { name = local.Name + "_" + n.ToString(); n += 1 }
+        _ = taken.Add(name);
+        locals[local] = name
+      }
+      locals[local]
+    }
+
+    Statement(node : TExpr, fieldMethod : bool, arrayMethod : bool) : string
+    {
+      def arm(code : TExpr) { "[" + string.Join(",", Flatten(code).Map(s => Statement(s, fieldMethod, arrayMethod)).ToArray()) + "]" }
+      def tag = Tag(node);
+      def marks(inner : TExpr, name : string) : TExpr
+      {
+        match (Marks(inner).Find(m => Tag(m) == name)) { | Some(m) => Inside(m) | _ => null }
+      }
+      match (Plain(node))
+      {
+        | _ when tag == "break" => "[\"break\"]"
+        | _ when tag == "continue" => "[\"continue\"]"
+        | _ when tag == "return" =>
+          match (marks(Inside(node), "value"))
+          {
+            | null => "[\"return\"]"
+            | returned when arrayMethod && !fieldMethod => "[\"return_value\"," + Encode(returned, false) + "]"
+            | _ => throw Unsupported(node)
+          }
+        | _ when tag == "loop" =>
+          def inside = Inside(node);
+          def guard = marks(inside, "guard");
+          def invariant = marks(inside, "invariant");
+          def body = marks(inside, "body");
+          def change = marks(inside, "change");
+          when (guard == null || invariant == null || body == null) throw Unsupported(node);
+          def loop = "[\"loop\"," + Encode(guard, false) + "," + Encode(invariant, false) + "," + arm(body)
+                     + (if (change != null) "," + arm(change) else "") + "]";
+          if (change == null) loop
+          else
+          {
+            // (a `for' loop's initializer: the declarations and statements before its loop)
+            def initializers = SCG.List();
+            def before(n : TExpr) : void
+            {
+              match (Plain(n))
+              {
+                | TExpr.DefValIn(local, value, rest) =>
+                  initializers.Add("[\"local_init\"," + Stringify(Name(local)) + "," + Encode(value, false) + "]");
+                  before(rest)
+                | TExpr.Sequence(first, rest) when Marks(first).IsEmpty =>
+                  foreach (s in Flatten(first)) initializers.Add(Statement(s, fieldMethod, arrayMethod));
+                  before(rest)
+                | _ => ()
+              }
+            }
+            before(inside);
+            "[\"steps\"," + string.Join(",", initializers.ToArray()) + (if (initializers.Count > 0) "," else "") + loop + "]"
+          }
+        | _ when tag != null => throw Unsupported(node)
+        | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && local.Type.Fix().Equals(intType) =>
+          "[\"local_init\"," + Stringify(Name(local)) + "," + Encode(value, false) + "]"
+        | TExpr.Assign(target, value) =>
+          match (Plain(target))
+          {
+            | TExpr.LocalRef(local) when (arrayMethod || fieldMethod) && locals.ContainsKey(local) =>
+              "[\"local_set\"," + Stringify(locals[local]) + "," + Encode(value, false) + "]"
+            | TExpr.ArrayIndexer(obj, [index]) when ArrayName(obj) != null && Mode(ArrayName(obj)) == "exclusive" =>
+              def name = ArrayName(obj);
+              unless (writes.Contains(name))
+                throw System.NotSupportedException("array assignment is outside the declared writes footprint: " + name);
+              "[\"array_store\"," + Stringify(name) + "," + Encode(index, false) + "," + Encode(value, false) + "]"
+            | TExpr.FieldMember(obj, _) as field when Parameter(obj) != null && Mode(Parameter(obj).Name) == "exclusive" =>
+              def path = FieldPath(field);
+              unless (writes.Contains(path))
+                throw System.NotSupportedException("assignment to " + path + " is outside the declared writes footprint");
+              "[\"store\"," + Stringify(path) + "," + Encode(value, false) + "]"
+            | _ => throw Unsupported(node)
+          }
+        | plain when Branch(plain).IsSome =>
+          match (Branch(plain))
+          {
+            | Some((guard, yes, no)) => "[\"branch\"," + Encode(guard, false) + "," + arm(yes) + "," + arm(no) + "]"
+            | _ => throw Unsupported(node)
+          }
+        | TExpr.Call(func, args, _) =>
+          match (Plain(func))
+          {
+            | TExpr.StaticRef(_, callee is IMethod, _) when callee.BuiltinKind is BuiltinMethodKind.NotBuiltin
+                && callee.IsStatic && callee.GetParameters().Length == args.Length =>
+              def owner = callee.DeclaringType;
+              def arguments = NList.Map2(args, callee.GetParameters(), fun (argument, formal)
+              {
+                if (Numeric(formal.Type.Fix()).IsSome) Encode(argument.expr, false)
+                else
+                {
+                  def actual = Parameter(argument.expr);
+                  if (actual != null && ["exclusive", "shared"].Contains(Mode(actual.Name))) Stringify(actual.Name)
+                  else throw Unsupported(argument.expr)
+                }
+              });
+              def assembly = if (owner is TypeBuilder) "null" else Stringify(owner.SystemType.Assembly.GetName().Name);
+              "[\"field_call\"," + Stringify(callee.Name) + ",[" + string.Join(",", arguments.ToArray()) + "],"
+                + Stringify(owner.FullName) + "," + assembly + "]"
+            | _ => throw Unsupported(node)
+          }
+        | _ => throw Unsupported(node)
+      }
+    }
+
+    Metadata(name : string) : list[string]
+    {
+      def found = SCG.List();
+      foreach (expression in method.GetModifiers().GetCustomAttributes())
+        match (expression)
+        {
+          | PExpr.Call(PExpr.Member(_, Splicable.Name(attribute)), [PExpr.Literal(Literal.String(text))]) when attribute.Id == name =>
+            found.Add(text)
+          | _ => ()
+        }
+      NList.FromArray(found.ToArray())
+    }
+
+    RangeJson(ty : FixedType) : string
+    {
+      match (Numeric(ty)) { | Some((_, lo, hi)) => "[" + Number(lo) + "," + Number(hi) + "]" | _ => "null" }
+    }
+
+    public Read(typed : TExpr) : string
+    {
+      // (the contract's parts, and the entry values that `old' reads)
+      def marks = SCG.List();
+      def visit(n : TExpr) : void
+      {
+        match (Plain(n))
+        {
+          | TExpr.DefValIn(local, value, _) when local.Name.StartsWith("_N_contract_old_") =>
+            snapshots[local] = Plain(value);
+          | _ => ()
+        }
+        if (Tag(n) != null) marks.Add(n)
+        else foreach (child in Children(n)) when (child != null) visit(child)
+      }
+      visit(typed);
+      def tagged(name : string) : list[TExpr]
+      {
+        def found = SCG.List();
+        foreach (m in marks) when (Tag(m) == name) found.Add(Inside(m));
+        NList.FromArray(found.ToArray())
+      }
+      def pres = tagged("requires");
+      def posts = tagged("ensures");
+      def bodies = tagged("body");
+      unless (posts.Length == 1 && bodies.Length == 1)
+        throw System.NotSupportedException("proof export requires one postcondition");
+
+      def fieldMethod = method.ReturnType.Equals(FixedType.Void());
+      def scalars = parameters.Filter(p => Numeric(p.Type.Fix()).IsSome);
+      def references = parameters.Filter(p => Numeric(p.Type.Fix()).IsNone);
+      def arrayMethod = arrays.Length == 1 && references.Length == 1;
+      def resultShape = Numeric(method.ReturnType.Fix());
+      def bits = match (resultShape) { | Some((ty, _, _)) when ty.Equals(longType) => 64 | _ => 32 };
+      wide = bits == 64;
+      def baseType = if (bits == 64) longType else intType;
+      unless (method.IsStatic && !parameters.Exists(p => p.Name == "value")
+              && scalars.ForAll(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(baseType) | _ => false })
+              && (if (fieldMethod)
+                    references.Exists(p => Mode(p.Name) == "exclusive")
+                    && references.ForAll(p => ["exclusive", "shared"].Contains(Mode(p.Name)))
+                  else resultShape.IsSome && (references.IsEmpty || arrayMethod && bits == 32)))
+        throw System.NotSupportedException("proof export requires a single integer width or a supported array or field method");
+      when (!fieldMethod && !method.ReturnType.Equals(baseType))
+        match (resultShape)
+        {
+          | Some((_, lo, hi)) when (bits == 64 && lo == System.Int64.MinValue && hi == System.Int64.MaxValue)
+                                || (bits == 32 && lo == System.Int32.MinValue && hi == System.Int32.MaxValue) =>
+            throw System.NotSupportedException("proof export cannot establish a predicate subtype result from range metadata");
+          | _ => ()
+        }
+      writes = Metadata("ContractWriteAttribute");
+      def effects = Metadata("EffectContractAttribute");
+      def body = bodies.Head;
+      def encodedBody =
+        if (fieldMethod || arrayMethod)
+        {
+          def steps = Flatten(body);
+          def encoded =
+            match (steps.Rev())
+            {
+              | tail :: rest when arrayMethod && !fieldMethod && !tail.Type.Fix().Equals(FixedType.Void()) && Tag(tail) == null =>
+                rest.Rev().Map(s => Statement(s, fieldMethod, arrayMethod)) + ["[\"return_value\"," + Encode(tail, false) + "]"]
+              | _ => steps.Map(s => Statement(s, fieldMethod, arrayMethod))
+            };
+          "[" + string.Join(",", (Stringify("steps") :: encoded).ToArray()) + "]"
+        }
+        else Encode(body, false);
+      def requires = string.Join(",", pres.Map(pre => Encode(pre, false)).ToArray());
+      def ensures = Encode(posts.Head, true);
+      "{\"name\":" + Stringify(method.Name) +
+        ",\"owner\":" + Stringify(method.DeclaringType.FullName) +
+        ",\"source\":" + Stringify(method.Location.ToString()) +
+        ",\"scalarBits\":" + bits.ToString() +
+        ",\"parameterRanges\":[" + string.Join(",", scalars.Map(p => RangeJson(p.Type.Fix())).ToArray()) + "]" +
+        ",\"resultRange\":" + RangeJson(method.ReturnType.Fix()) +
+        ",\"returnsValue\":" + (if (fieldMethod) "false" else "true") +
+        ",\"arrays\":[" + Strings(arrays.Map(p => p.Name)) + "]" +
+        ",\"references\":[" + Strings(references.Map(p => p.Name)) + "]" +
+        ",\"referenceModes\":[" + Strings(references.Map(p => Mode(p.Name))) + "]" +
+        ",\"argumentOrder\":[" + Strings(parameters.Map(p => p.Name)) + "]" +
+        ",\"writes\":[" + Strings(writes) + "]" +
+        ",\"effects\":[" + Strings(effects) + "]" +
+        ",\"parameters\":[" + string.Join(",", scalars.Map(p => Stringify(p.Name)).ToArray()) +
+        "],\"requires\":[" + requires +
+        "],\"result\":" + encodedBody + ",\"ensures\":" + ensures + "}"
+    }
+  }
+}

@@ -58,12 +58,33 @@ def check(name, ok, detail=''):
 # samples that prove, and how many obligations each has
 PROVED = [('scalar_proof', 3), ('call_proof', 6), ('field_proof', 3), ('counter_call_proof', 6),
           ('counter_sequence_proof', 18), ('counter_branch_proof', 8), ('counter_loop_proof', 11),
-          ('counter_exit_proof', 19), ('array_search_proof', 22), ('array_write_proof', 19), ('subtype_proof', 9)]
+          ('counter_exit_proof', 16), ('array_search_proof', 22), ('array_write_proof', 19), ('subtype_proof', 9)]
 for name, count in PROVED:
     code, out, directory = ncc(name, [samples / (name + '.n')])
     ok = code == 0 and f'all {count} obligations proved' in out
     words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
     ok = ok and 'Suppose the opposite' in words and 'NOT PROVED' not in words
+    rejected = lean(directory) if ok else None
+    check(f'{name}: {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
+          ok and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
+
+# read from the typed program: locals need no annotation, may sit in a branch and may share a name
+TYPED = [('typed_locals', '''rule WriteCounter { exclusive; }
+sealed class Counter { public mutable Count : int; }
+Bump(counter[WriteCounter] : Counter, limit : int, wide : int) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < limit, writes counter.Count,
+   ensures counter.Count == old(counter.Count) + 1]
+{
+  if (wide > 0) { mutable step = 2; step = step - 1; counter.Count = counter.Count + step; }
+  else { mutable step = 1; counter.Count = counter.Count + step; }
+}
+''', 7, 'step_2 = 1')]
+for name, text, count, bound in TYPED:
+    source = work / (name + '.n')
+    source.write_text(text, encoding='utf-8')
+    code, out, directory = ncc(name, [source])
+    words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+    ok = code == 0 and f'all {count} obligations proved' in out and bound in words
     rejected = lean(directory) if ok else None
     check(f'{name}: {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
           ok and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
