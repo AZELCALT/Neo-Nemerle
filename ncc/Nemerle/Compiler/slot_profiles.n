@@ -1,0 +1,188 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.ownership;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// What a method does with each value it is given of a type parameter's type, read from its body: it keeps it (stores
+/// it in a field, an element or a closure, returns it, binds another name to it, or gives it to something that may
+/// keep it), or only looks at it (compares it, asks its hash, gives it to something that only looks). The slot
+/// policies of a generic holder (`List[File : Reader]') use it: a value a method keeps goes into a slot, a value it
+/// looks at is lent for the call. A profile is one character per parameter: `k' keeps, `l' looks, `-' is not of a
+/// type parameter's type.
+internal sealed class SlotProfiles
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,SlotProfiles]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  public static For(manager : ManagerClass) : SlotProfiles { instances.GetValue(manager,value=>SlotProfiles(value)) }
+
+  manager : ManagerClass;
+  profiles : SCG.Dictionary[IMethod,string]=SCG.Dictionary();
+  computing : SCG.HashSet[IMethod]=SCG.HashSet();
+  /// A parameter whose uses look unless a source callee keeps it: the callee parameters it depends on.
+  depends : SCG.Dictionary[IMethod,array[list[IMethod*int]]]=SCG.Dictionary();
+  this(manager : ManagerClass) { this.manager=manager }
+
+  /// Outside methods that only look at a value given them of a slot's type (no body to read): by their names.
+  public static Queries : list[string] = ["Contains", "IndexOf", "LastIndexOf", "Remove", "BinarySearch", "ContainsKey", "ContainsValue", "TryGetValue"];
+
+  /// Whether a call of `method' only looks at its argument at `index'.
+  public LooksAt(method : IMethod, index : int, force : bool = true) : bool
+  {
+    def mode=Mode(method,index,force);
+    mode=='l' || mode==' ' && (Looks(method) || Queries.Contains(method.Name))
+  }
+
+  static Generic(type : Nemerle.Compiler.type_var.TypeVar) : bool
+  { match(type.Hint) { | Some(FixedType.StaticTypeVarRef) => true | _ => false } }
+
+  /// Methods that only look at what they are given (equality, hashing, ordering).
+  static Looks(method : IMethod) : bool
+  {
+    def owner=method.DeclaringType.FullName;
+    ["Equals","GetHashCode","ToString","CompareTo","GetType","Compare","ReferenceEquals"].Contains(method.Name)
+    && (owner=="System.Object" || owner.StartsWith("System.Collections.Generic.EqualityComparer") || owner.StartsWith("System.Collections.Generic.Comparer")
+        || owner.StartsWith("System.IEquatable") || owner.StartsWith("System.IComparable") || owner.StartsWith("System.Collections.Generic.IEqualityComparer")
+        || owner.StartsWith("System.Collections.Generic.IComparer") || method.Name!="Compare" && method.Name!="ReferenceEquals")
+  }
+
+  public Record(method : MethodBuilder, body : TExpr) : void
+  {
+    def parameters=method.GetParameters();
+    unless(parameters.Exists(parameter=>Generic(parameter.Type))) return;
+    def watched=SCG.Dictionary.[LocalValue,int]();
+    mutable index=0;
+    foreach(parameter in parameters)
+    {
+      when(Generic(parameter.Type) && parameter.Declaration!=null) watched[parameter.Declaration]=index;
+      index++;
+    }
+    def all=SCG.List.[TExpr]();
+    def allowed=SCG.HashSet.[TExpr](SCG.ReferenceEqualityComparer.Instance);
+    // (a use given to a source method whose profile is not known yet: it looks if that method's parameter looks)
+    def pending=SCG.Dictionary.[TExpr,IMethod*int](SCG.ReferenceEqualityComparer.Instance);
+    def watchedRef(value : TExpr) : TExpr
+    { match(Ownership.Strip(value)) { | TExpr.LocalRef(local) as reference when watched.ContainsKey(local) => reference | _ => null } }
+    ExprWalker().Walk(body,info=>
+      match(info.Node)
+      {
+        | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip();
+        | TExpr.LocalRef(local) as reference when watched.ContainsKey(local) => all.Add(reference);
+        | TExpr.Call(function,arguments,_) =>
+          match(Ownership.Strip(function))
+          {
+            | TExpr.OpCode => foreach(argument in arguments) { def r=watchedRef(argument.expr); when(r!=null) _=allowed.Add(r); }
+            | TExpr.MethodRef(receiver,callee,_,_) =>
+              def r=watchedRef(receiver);
+              when(r!=null && Looks(callee)) _=allowed.Add(r);
+              LookingArguments(callee,arguments,watchedRef,allowed,pending);
+            | TExpr.StaticRef(_,callee is IMethod,_) => LookingArguments(callee,arguments,watchedRef,allowed,pending);
+            | _ => ();
+          }
+        | TExpr.HasType(value,_) => def r=watchedRef(value); when(r!=null) _=allowed.Add(r);
+        | _ => ();
+      });
+    def modes=System.Array.CreateInstance(typeof(char),parameters.Length) :> array[char];
+    for(mutable i=0;i<modes.Length;i++) modes[i]='-';
+    foreach(pair in watched) modes[pair.Value]=if(pair.Key.InClosure) 'k' else 'l';
+    def waits=System.Array.CreateInstance(typeof(list[IMethod*int]),parameters.Length) :> array[list[IMethod*int]];
+    for(mutable i=0;i<waits.Length;i++) waits[i]=[];
+    foreach(reference in all)
+      match(reference)
+      {
+        | TExpr.LocalRef(local) when !allowed.Contains(reference) =>
+          def at=watched[local];
+          mutable wait;
+          if(modes[at]!='k' && pending.TryGetValue(reference,out wait)) waits[at]::=wait else modes[at]='k'
+        | _ => ()
+      }
+    for(mutable i=0;i<modes.Length;i++) when(modes[i]=='l' && !waits[i].IsEmpty) modes[i]='d';
+    lock(profiles) depends[method]=waits;
+    def result=System.String(modes);
+    lock(profiles) profiles[method]=result;
+    // (written into the assembly, so a library's callers read it)
+    match(manager.CoreEnv.LookupType(["Nemerle","Internal","SlotProfileAttribute"]))
+    {
+      | Some(attribute) when !(attribute is TypeBuilder) =>
+        manager.OnCommit(()=>
+        when(method.HasMethodBase)
+        {
+          def written=result.ToCharArray();
+          for(mutable i=0;i<written.Length;i++) written[i]=Resolve(method,i,written[i],false);
+          manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),
+            manager.AttributeCompiler.MakeEmittedAttribute(attribute.SystemType,System.String(written)));
+          when(manager.Incremental!=null && !string.IsNullOrEmpty(method.Location.File))
+            manager.Incremental.Record(method.Location.File).UserMacro=true;
+        })
+      | _ => ();
+    }
+  }
+
+  LookingArguments(callee : IMethod, arguments : list[Parm], watchedRef : TExpr->TExpr, allowed : SCG.HashSet[TExpr],
+                   pending : SCG.Dictionary[TExpr,IMethod*int]) : void
+  {
+    mutable at=0;
+    foreach(argument in arguments)
+    {
+      def r=watchedRef(argument.expr);
+      // (while recording, a source callee is not typed out of order: the answer waits for its profile)
+      when(r!=null)
+        if(callee is MethodBuilder) pending[r]=(callee,at)
+        else when(LooksAt(callee,at,false)) _=allowed.Add(r);
+      at++;
+    }
+  }
+
+  /// A parameter that depends on its callees: it looks when each of them looks (a cycle keeps).
+  Resolve(method : IMethod, index : int, mode : char, force : bool) : char
+  {
+    when(mode!='d') return mode;
+    when(lock(computing) !computing.Add(method)) return 'k';
+    try
+    {
+      mutable waits;
+      lock(profiles) _=depends.TryGetValue(method,out waits);
+      if(waits!=null && waits[index].ForAll((callee,at)=>LooksAt(callee,at,force))) 'l' else 'k'
+    }
+    finally { lock(computing) _=computing.Remove(method) }
+  }
+
+  /// How `method' uses its parameter at `index': `k', `l', or ` ' when nothing is known (outside code).
+  public Mode(method : IMethod, index : int, force : bool = true) : char
+  {
+    mutable result : string=null;
+    lock(profiles) when(profiles.TryGetValue(method,out result)) return if(index<result.Length) Resolve(method,index,result[index],force) else ' ';
+    match(method)
+    {
+      | _ is MethodBuilder when !force => 'k'
+      | source is MethodBuilder =>
+        // (a method that uses itself, directly or not, keeps what it is given until its profile is known)
+        when(lock(computing) !computing.Add(method)) return 'k';
+        try { Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).TypeNow(source) } finally { lock(computing) _=computing.Remove(method) }
+        lock(profiles) _=profiles.TryGetValue(method,out result);
+        if(result!=null && index<result.Length) Resolve(method,index,result[index],force) else 'k'
+      | _ =>
+        // (a compiled method: its profile, when its compiler wrote one)
+        match(manager.CoreEnv.LookupType(["Nemerle","Internal","SlotProfileAttribute"]))
+        {
+          | Some(marker) when !(marker is TypeBuilder) =>
+            def handle=try { method.GetMethodBase() } catch { | _ is System.Exception => null };
+            when(handle!=null)
+              foreach(attribute in handle.GetCustomAttributesData())
+                when(attribute.AttributeType==marker.SystemType && attribute.ConstructorArguments.Count==1)
+                  result=attribute.ConstructorArguments[0].Value :> string;
+          | _ => ();
+        }
+        lock(profiles) profiles[method]=result ?? "";
+        if(result!=null && index<result.Length) result[index] else ' '
+    }
+  }
+}

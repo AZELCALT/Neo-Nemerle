@@ -20,6 +20,10 @@ PRE = ('rule Owner { owned; } rule Reader { shared; } rule Writer { exclusive; }
        'class File { public mutable N : int; public this(n : int) { N = n } } '
        'Read(f[Reader] : File) : int { f.N } Bump(f[Writer] : File) : void { f.N++ } ')
 OWN = 'let f[Owner] : File = File(20); '
+BAG = ('class Bag[T] { items : System.Collections.Generic.List[T] = System.Collections.Generic.List(); mutable last : T; '
+       'public Put(x : T) : void { items.Add(x) } public Keep(x : T) : void { last = x } public Has(x : T) : bool { items.Contains(x) } '
+       'public Same(x : T) : bool { x.Equals(last) } public Probe(x : T) : bool { Has(x) || Same(x) } public Echo(x : T) : T { x } '
+       'public Later(x : T) : void -> T { () => x } public Loop(x : T, n : int) : bool { if (n == 0) x.Equals(null) else Loop(x, n - 1) } } ')
 # (name, source, what it prints with `|' between the lines, or `!' and a part of an error)
 CASES = [
     ('shared', PRE + 'Main() : void { ' + OWN + 'let g[Owner] : File = File(22); let a[Owner] : array[File : Reader] = array(2); a[0] = f; a[1] = g; System.Console.WriteLine(Read(a[0]) + Read(a[1])) }', '42'),
@@ -50,6 +54,15 @@ CASES = [
     ('list-foreach', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); foreach (x in l) System.Console.WriteLine(Read(x)) }', '20'),
     ('list-foreach-leak', PRE + 'class Keep { public static mutable Last : File; } Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); foreach (x in l) Keep.Last = x }', '!a borrow cannot escape'),
     ('list-nested', PRE + 'Main() : void { ' + OWN + 'let l[Owner] : System.Collections.Generic.List[array[File : Reader] : Owner] = System.Collections.Generic.List(); l.Add(array(1)); l[0][0] = f; System.Console.WriteLine(Read(l[0][0])) }', '20'),
+    # a source holder: what each method does with its argument is read from its body
+    ('profile-keeps', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); b.Put(f); System.Console.WriteLine(f.N) }', '!moved on at least one path'),
+    ('profile-keeps-field', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); b.Keep(f); System.Console.WriteLine(f.N) }', '!moved on at least one path'),
+    ('profile-keeps-result', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); _ = b.Echo(f); System.Console.WriteLine(f.N) }', '!moved on at least one path'),
+    ('profile-keeps-closure', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); _ = b.Later(f); System.Console.WriteLine(f.N) }', '!moved on at least one path'),
+    ('profile-looks', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); System.Console.WriteLine(b.Has(f)); System.Console.WriteLine(f.N) }', 'False|20'),
+    ('profile-looks-equals', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); System.Console.WriteLine(b.Same(f)); System.Console.WriteLine(f.N) }', 'False|20'),
+    ('profile-looks-through-callees', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); System.Console.WriteLine(b.Probe(f)); System.Console.WriteLine(f.N) }', 'False|20'),
+    ('profile-cycle-keeps', PRE + BAG + 'Main() : void { ' + OWN + 'let b[Owner] : Bag[File : Owner] = Bag(); System.Console.WriteLine(b.Loop(f, 3)); System.Console.WriteLine(f.N) }', '!moved on at least one path'),
     ('dictionary', PRE + 'Main() : void { ' + OWN + 'let d[Owner] : System.Collections.Generic.Dictionary[string, File : Reader] = System.Collections.Generic.Dictionary(); d["a"] = f; System.Console.WriteLine(Read(d["a"])) }', '20'),
     ('dictionary-write-held', PRE + 'Main() : void { ' + OWN + 'let d[Owner] : System.Collections.Generic.Dictionary[string, File : Reader] = System.Collections.Generic.Dictionary(); d["a"] = f; f.N = 1; _ = d }', '!a shared borrow is still active'),
     ('classic', 'Main() : void { def a : array[System.Collections.Generic.List[int]] = array(1); a[0] = System.Collections.Generic.List(); a[0].Add(42); System.Console.WriteLine(a[0][0]) }', '42'),

@@ -1260,9 +1260,15 @@ Any generic type's arguments take slot policies the same way:
 `List[File : Reader]` or `Dictionary[string, File : Owner]`. A generic method
 gets values of its type parameter only from its slots or its arguments. So a
 parameter of that type (`Add`, the indexer's setter) stores into the slot, and
-a result of that type (the indexer, `First`) reads one. Methods that only look
-at the value they are given, such as `Contains`, `IndexOf` and `Remove`, lend
-it for the call instead.
+a result of that type (the indexer, `First`) reads one, unless the method only
+looks at the value. The compiler reads that from the method's body. A method
+keeps a value when it stores it in a field, an element or a closure, returns
+it, or gives it to something that keeps it. A method that only compares or
+hashes the value, or gives it to methods that only look, lends it for the
+call. The profile is written into the compiled assembly, so a library's
+callers see it too. .NET's own collections have no such profile, so their
+query methods (`Contains`, `IndexOf`, `Remove` and the like) are known by
+name. A method that calls itself keeps what it is given.
 
 ## Types and inference
 
