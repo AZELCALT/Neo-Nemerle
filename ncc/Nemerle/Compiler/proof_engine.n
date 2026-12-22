@@ -371,6 +371,7 @@ sealed class Collector
   public Trace : SCG.List[string] = SCG.List();
   public Dependencies : SCG.HashSet[string] = SCG.HashSet();
   mutable mapped : int;
+  mutable folded : int;
   mutable nextResult : int;
   summaries : SCG.Dictionary[string, CallSummary] = SCG.Dictionary();
   paths : SCG.List[string];
@@ -689,12 +690,129 @@ sealed class Collector
         Trace.Add("fact   " + freshLength + " = " + length + " (law of Map: the same length)");
         Trace.Add("fact   " + law + " (law of Map: each element is the function of the matching one)");
         (current, Plus(Plus(facts, freshLength + " = " + length), law), Plus(Plus(names, fresh), freshLength))
+      // (the law of Fold: induction over the elements, with an invariant taken from the goal)
+      | "fold_init" => FoldLaw(step, current, facts, names)
       | "pure_call" =>
         foreach (argument in ProofEngine.Items(step[2])) _ = CheckedExpression(argument, current, facts, names, "argument_overflow");
         Trace.Add("fact   " + (step[1].GetString() ?? "") + " changes no field or element (ownership: it writes nothing it is given)");
         (current, facts, names)
       | _ => Call(step, current, facts, names)
     }
+  }
+
+  /// Whether the solver proves `goal' from `facts' (used to choose an invariant; the chosen one is proved again as
+  /// obligations of the report).
+  static Holds(facts : SCG.List[string], goal : string) : bool
+  {
+    try
+    {
+      def named = SCG.List();
+      for (mutable i = 0; i < facts.Count; i++) named.Add(("h" + i.ToString(), ProofText.Parse(facts[i])));
+      ProofSolver.Prove(Nemerle.Collections.NList.FromArray(named.ToArray()), ProofText.Parse(goal)).Proved
+    }
+    catch { | _ is System.Exception => false }
+  }
+
+  /// `def s = a.:Fold(init, (x, acc) => body)': the law of Fold is induction. The accumulator after the first k
+  /// elements is acc_k: acc_0 = init, acc_(k+1) = body(a[k], acc_k), and s = acc_n for the length n. A property P(k, acc)
+  /// that holds for (0, init) and goes from (k, acc) to (k + 1, body(a[k], acc)) for every k below n therefore holds for
+  /// (n, s). No invariant is written: the candidates come from the goal, each postcondition with the accumulator for
+  /// `value', as it is and with the first k elements for the whole array. Those that fail at the start or that one step
+  /// breaks are dropped, until the rest hold together; they become the obligations (start, step) and the facts after.
+  FoldLaw(step : JsonElement, current : Bindings, facts : SCG.List[string], names : SCG.List[string]) : Bindings * SCG.List[string] * SCG.List[string]
+  {
+    def name = step[1].GetString();
+    def value = step[2];
+    def source = value[1].GetString();
+    def lengthKey = Bindings.K("length", source);
+    def data = current[Bindings.K("array", source)];
+    def length = current[lengthKey];
+    def initial = CheckedExpression(value[2], current, facts, names, "fold_initial_overflow");
+    def element = value[3].GetString();
+    def accName = value[4].GetString();
+    folded++;
+    def suffix = folded.ToString();
+    def k = "k_fold" + suffix;
+    def acc = "acc_fold" + suffix;
+    def result = "fold_result" + suffix;
+    def stepBindings = current.With(element, "(" + data + " " + k + ")").With(accName, acc);
+    // the step, case by case: (conditions, next accumulator, its arithmetic)
+    def cases = SCG.List();
+    def split(node : JsonElement, guards : list[string]) : void
+    {
+      if (ProofEngine.Head(node) == "if")
+      {
+        def arithmetic = SCG.List();
+        def condition = ProofEngine.Encode(node[1], stepBindings, arithmetic, null, []);
+        cases.Add((guards, null, arithmetic));
+        split(node[2], condition :: guards);
+        split(node[3], ("¬ (" + condition + ")") :: guards);
+      }
+      else
+      {
+        def arithmetic = SCG.List();
+        cases.Add((guards, ProofEngine.Encode(node, stepBindings, arithmetic, null, []), arithmetic));
+      }
+    }
+    split(value[5], []);
+    def shown = SCG.List();
+    foreach ((guards, next, _) in cases)
+      when (next != null) shown.Add(if (guards.IsEmpty) next else next + " when " + string.Join(" ∧ ", guards.Rev().ToArray()));
+    Trace.Add("bind   " + name + " = " + source + " folded from " + initial + " with (" + element + ", " + accName + ") => "
+              + string.Join("; ", shown.ToArray()) + " (law of Fold: after the first k elements the value is " + acc + " at k = " + k + ")");
+    // the candidates: (shown, at) where at(count, accumulator) states it after `count' elements
+    def candidates = SCG.List();
+    foreach (clause in ProofEngine.Clauses(method["ensures"]))
+    {
+      def at(count : string, accumulator : string, prefix : bool) : string
+      {
+        def b = current.With("value", accumulator);
+        when (prefix) b.Set(lengthKey, count);
+        try { ProofEngine.Encode(clause, b, SCG.List(), null, []) } catch { | _ is System.Exception => null }
+      }
+      def whole = at(length, acc, false);
+      def first = at(k, acc, true);
+      when (whole != null && whole.Contains(acc)) candidates.Add(((c, a) => at(c, a, false)) : string * string -> string);
+      when (first != null && first.Contains(acc) && first != whole) candidates.Add((c, a) => at(c, a, true));
+    }
+    def stepNames = Plus(Plus(names, k), acc);
+    def stepFacts(kept : SCG.List[string * string -> string]) : SCG.List[string]
+    {
+      mutable r = Plus(Plus(Plus(facts, "0 ≤ " + k + " ∧ " + k + " < " + length), Fits(acc)), "0 ≤ " + k);
+      foreach (c in kept) r = Plus(r, c(k, acc));
+      r
+    }
+    def after = "(" + k + " + 1)";
+    mutable kept = SCG.List(candidates.FindAll(c => Holds(facts, c("0", initial))));
+    mutable changed = true;
+    while (changed)
+    {
+      def assumed = stepFacts(kept);
+      def survivors = kept.FindAll(c => cases.TrueForAll((guards, next, _) =>
+        next == null || Holds(guards.FoldLeft(assumed, (g, known) => Plus(known, g)), c(after, next))));
+      changed = survivors.Count != kept.Count;
+      kept = survivors;
+    }
+    def assumed = stepFacts(kept);
+    Trace.Add("fact   the invariant chosen from the goal: " + (if (kept.Count == 0) "none holds at the start and through every step"
+                                                              else string.Join(" ∧ ", kept.ConvertAll(c => c(k, acc)).ToArray())));
+    foreach (c in kept) AddCheck("fold_start", facts, c("0", initial), names);
+    foreach ((guards, next, arithmetic) in cases)
+    {
+      def known = guards.FoldLeft(assumed, (g, known) => Plus(known, g));
+      foreach (t in arithmetic) AddCheck("fold_overflow", known, Fits(t), stepNames);
+      when (next != null) foreach (c in kept) AddCheck("fold_step", known, c(after, next), stepNames);
+    }
+    mutable known = Plus(facts, Fits(result));
+    foreach (c in kept)
+    {
+      def fact = c(length, result);
+      when (known.Contains(fact)) continue;
+      known = Plus(known, fact);
+      Trace.Add("fact   " + fact + " (law of Fold: the invariant after all " + length + " elements)");
+    }
+    current.Set(name, result);
+    (current, known, Plus(names, result))
   }
 
   Call(step : JsonElement, current : Bindings, start : SCG.List[string], startNames : SCG.List[string]) : Bindings * SCG.List[string] * SCG.List[string]
@@ -825,7 +943,7 @@ sealed class Collector
         | "store" => def k = Bindings.K("field", s[1].GetString()); written[Bindings.Show(k)] = k
         | "array_store" => def k = Bindings.K("array", s[1].GetString()); written[Bindings.Show(k)] = k
         | "local_set" => def k = s[1].GetString(); written[k] = k
-        | "local_init" | "array_init" => throw ProofError("a loop-local declaration is outside this proof fragment")
+        | "local_init" | "array_init" | "fold_init" => throw ProofError("a loop-local declaration is outside this proof fragment")
         | "field_call" =>
           def summary = summaries[s.GetRawText()];
           foreach (field in summary.Writes)

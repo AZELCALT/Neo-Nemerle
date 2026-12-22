@@ -280,8 +280,36 @@ index ("suppose some_index1 breaks it") and shows it cannot. Lean checks
 the same obligations with `grind`.
 
 `Map`'s result is also a new object for the evidence of the calls.
-Declared `exclusive` and `shared` borrows cannot be passed to these
-library functions yet; parameters without a mode can.
+
+`def s = a.:Fold(init, (x, acc) => e)` is proved by induction. After
+the first k elements the accumulator is some acc: at the start it is
+`init`, and one more element turns it into `e`. So a property that holds
+at the start and that each step keeps holds at the end. You don't write
+the property. The proof takes it from the goal: each postcondition with
+the accumulator for `value`, once as written and once for the first k
+elements in place of the whole array (`value <= a.Length` becomes
+`acc <= k`). It drops the ones that fail at the start or that a step
+breaks, until the rest hold together. Those become the obligations: the
+start, and every step for any k below the length and any accumulator,
+branch by branch when `e` is an `if`. Then comes what they say about the
+result:
+
+```nemerle
+CountBig(a : array[int]) : int
+  [ensures value >= 0 && value <= a.Length]
+{
+  def n = a.:Fold(0, (x, acc) => if (x > 10) acc + 1 else acc);
+  n
+}
+```
+
+The invariant chosen is `acc >= 0 ∧ acc <= a.Length ∧ acc <= k`, and
+the last part is what keeps `acc + 1` from overflowing.
+
+Borrows declared `shared` or `exclusive` may be lent to `ForAll`,
+`Exists`, `Map`, `Fold`, `FoldI`, `Iter` and `IterI` over arrays of
+plain values. This is a law of the library: they read the array and
+keep none of it. A lambda that keeps the borrow is still refused.
 
 ## Carry a contract across a module boundary
 

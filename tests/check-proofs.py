@@ -175,6 +175,44 @@ Shifted(a : array[int], i : int) : int
 }
 ''', 4, 'law of Map: each element is the function of the matching one'),
           ('law_quantifiers', LAWS, 11, 'for every k_x from 0 below')]
+# the law of Fold: induction over the elements, the invariant taken from the goal (no invariant is written)
+FOLD = '''using Nemerle.Collections;
+
+Total(a : array[int]) : int
+  [requires a.:ForAll(x => x >= 0 && x <= 100), ensures value >= 0]
+{
+  a.:Fold(0, (x, acc) => if (acc > 1000000) acc else acc + x)
+}
+
+CountBig(a : array[int]) : int
+  [ensures value >= 0 && value <= a.Length]
+{
+  def n = a.:Fold(0, (x, acc) => if (x > 10) acc + 1 else acc);
+  n
+}
+'''
+TYPED += [('law_fold', FOLD, 17, 'the invariant chosen from the goal: (acc_fold1 >= 0) && (acc_fold1 <= array_length0) && (acc_fold1 <= k_fold1)'),
+          # declared borrows lent to the library's combinators (a law of the library: they read the array, keep none)
+          ('law_borrows', '''using Nemerle.Collections;
+
+rule Reader { shared; }
+rule Writer { exclusive; }
+rule Owner { owned; }
+
+Positive(a[Reader] : array[int]) : bool { a.:ForAll(x => x > 0) }
+Bumped(a[Reader] : array[int]) : array[int] { a.:Map(x => x + 1) }
+Sum(a[Writer] : array[int]) : int { a.:Fold(0, (x, acc) => acc + x) }
+
+Shifted(a[Reader] : array[int], i : int) : int
+  [requires 0 <= i && i < a.Length && a.:ForAll(x => x >= 0 && x < 100), ensures value >= 1 && value <= 100]
+{ def b = a.:Map(x => x + 1); b[i] }
+
+Main() : void
+{
+  let a[Owner] : array[int] = array[1, 2, 3];
+  System.Console.WriteLine($"$(Positive(a)) $(Bumped(a)[0]) $(Sum(a)) $(Shifted(a, 1))");
+}
+''', 4, 'law of Map')]
 for name, text, count, bound in TYPED:
     source = work / (name + '.n')
     source.write_text(text, encoding='utf-8')
@@ -399,6 +437,16 @@ failed = set(re.findall(r'(Contract\d+\.check_\w+) at \S+ is not proved', out))
 rejected = lean(directory) if code != 0 else None
 check('law_broken: fails Contract3.check_3_postcondition' + (', Lean agrees' if rejected is not None else ''),
       code != 0 and failed == {'Contract3.check_3_postcondition'} and (rejected is None or rejected == failed),
+      out[-2000:] + f'\nfailed: {failed}\nLean rejects: {rejected}')
+
+# a fold whose goal does not follow: the step cannot keep `value < a.Length'
+source = work / 'fold_broken.n'
+source.write_text(FOLD.replace('value <= a.Length', 'value < a.Length'), encoding='utf-8')
+code, out, directory = ncc('fold_broken', [source])
+failed = set(re.findall(r'(Contract\d+\.check_\w+) at \S+ is not proved', out))
+rejected = lean(directory) if code != 0 else None
+check('fold_broken: the postcondition fails' + (', Lean agrees' if rejected is not None else ''),
+      code != 0 and 'Contract2.check_6_postcondition' in failed and (rejected is None or rejected == failed),
       out[-2000:] + f'\nfailed: {failed}\nLean rejects: {rejected}')
 
 # contracts across files, and verified libraries pinned by digest
