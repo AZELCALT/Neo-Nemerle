@@ -1,0 +1,399 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+using System.Text.Json;
+using Nemerle.Compiler.proof_solver;
+using Nemerle.Compiler.proof_engine;
+
+/// The proof of a set of contracts: the run of each method, the solver's answer for each obligation, and the three
+/// reports (`proof.txt' in plain words, `proof.md', and `proof.lean' for an optional check with Lean).
+internal sealed class ProofRun
+{
+  public Methods : SCG.List[ProofRecord];
+  public Imported : SCG.List[ProofRecord];
+  public Plain : SCG.List[string] = SCG.List();
+  public Math : SCG.List[string] = SCG.List();
+  public Lean : SCG.List[string] = SCG.List();
+  public Failed : SCG.List[string] = SCG.List();
+  public mutable Total : int;
+
+  public this(methods : SCG.List[ProofRecord], imported : SCG.List[ProofRecord])
+  {
+    Methods = SCG.List(methods);
+    Methods.Sort(fun(a, b)
+    {
+      def bySource = string.CompareOrdinal(a.Text("source"), b.Text("source"));
+      if (bySource != 0) bySource else string.CompareOrdinal(a.Text("name"), b.Text("name"))
+    });
+    Imported = imported;
+  }
+
+  public static ArrayLemmas : string = <#
+def writeArray (data : Int → Int) (position value : Int) : Int → Int :=
+  fun i => if i = position then value else data i
+
+def NoMatchBefore (data : Int → Int) (key ending : Int) : Prop :=
+  ∀ i : Int, 0 ≤ i ∧ i < ending → data i ≠ key
+
+theorem prefix_mono {data : Int → Int} {key a b : Int}
+    (h : NoMatchBefore data key b) (bound : a ≤ b) : NoMatchBefore data key a := by
+  intro i hi
+  exact h i (by omega)
+
+theorem prefix_step {data : Int → Int} {key ending : Int}
+    (h : NoMatchBefore data key ending) (different : data ending ≠ key) :
+    NoMatchBefore data key (ending + 1) := by
+  intro i hi
+  by_cases earlier : i < ending
+  · exact h i (by omega)
+  · have equal : i = ending := by omega
+    simpa [equal] using different
+#>;
+
+  /// The tactic the Lean file gives each obligation.
+  static LeanProof(check : ProofCheck) : string
+  {
+    if (!check.Goal.StartsWith("(NoMatchBefore "))
+    {
+      if (check.Goal.Contains("writeArray") || check.Assumptions.Exists(fact => fact.Contains("writeArray")))
+        "by first | omega | (simp [writeArray, *] <;> omega)"
+      else "by omega"
+    }
+    else
+    {
+      def tactics = SCG.List(["    | (intro i hi; omega)"]);
+      for (mutable index = 0; index < check.Assumptions.Count; index++)
+        when (check.Assumptions[index].StartsWith("(NoMatchBefore "))
+        {
+          def name = "h" + index.ToString();
+          tactics.Add("    | exact prefix_mono " + name + " (by omega)");
+          tactics.Add("    | exact prefix_mono (prefix_step " + name + " (by omega)) (by omega)");
+        }
+      "by\n  first\n" + string.Join("\n", tactics)
+    }
+  }
+
+  /// The order Python's `graphlib.TopologicalSorter(graph).static_order()' gives (callees before callers).
+  static Order(graph : SCG.List[string * SCG.List[string]]) : SCG.List[string]
+  {
+    def order = SCG.List();
+    def waiting = SCG.Dictionary();
+    def successors = SCG.Dictionary();
+    def node(name : string) : void
+    { unless (waiting.ContainsKey(name)) { waiting[name] = 0; successors[name] = SCG.List(); order.Add(name) } }
+    foreach ((name, predecessors) in graph)
+    {
+      node(name);
+      foreach (p in predecessors) { node(p); successors[p].Add(name); waiting[name] = waiting[name] + 1 }
+    }
+    def result = SCG.List();
+    mutable ready = SCG.List();
+    foreach (name when waiting[name] == 0 in order) ready.Add(name);
+    while (ready.Count > 0)
+    {
+      def group = ready;
+      ready = SCG.List();
+      result.AddRange(group);
+      foreach (name in group)
+        foreach (next in successors[name])
+        {
+          waiting[next] = waiting[next] - 1;
+          when (waiting[next] == 0) ready.Add(next);
+        }
+    }
+    when (result.Count != order.Count) throw ProofError("the contracts call each other in a cycle");
+    result
+  }
+
+  public Run() : void
+  {
+    Lean.Add("import Lean"); Lean.Add("");
+    when (Methods.Exists(m => m.Strings("arrays").Count > 0)) Lean.Add(ArrayLemmas);
+    Math.Add("# Scalar contract proof obligations");
+    def byName = SCG.Dictionary();
+    def keys = SCG.List();
+    def everything = SCG.List(Methods); everything.AddRange(Imported);
+    foreach (method in everything)
+    {
+      def key = method.Key;
+      when (byName.ContainsKey(key)) throw ProofError("duplicate or overloaded contract " + ProofEngine.Dotted(key));
+      byName[key] = method;
+      keys.Add(key);
+    }
+    def collected = SCG.Dictionary();
+    def graph = SCG.List();
+    foreach (key in keys)
+      when (byName[key].VerifiedAssembly == null)
+      {
+        def collector = Collector(byName[key], byName);
+        collector.Run();
+        collected[key] = collector;
+      }
+    foreach (key when collected.ContainsKey(key) in keys)
+    {
+      def inside = SCG.List();
+      foreach (d when collected.ContainsKey(d) in collected[key].Dependencies) inside.Add(d);
+      graph.Add((key, ProofEngine.Sorted(inside)));
+    }
+    def order = Order(graph);
+    for (mutable index = 1; index <= order.Count; index++)
+    {
+      def key = order[index - 1];
+      def method = byName[key];
+      def collector = collected[key];
+      def trace = collector.Trace;
+      def ns = "Contract" + index.ToString();
+      def member = ProofEngine.Dotted(key);
+      Plain.Add(ProofEngine.AsciiMath(trace[0]));
+      Plain.Add("Lean namespace: " + ns);
+      Math.AddRange(["", "## " + method.Text("name"), "", "Source: " + method.Text("source")]);
+      Lean.Add("namespace " + ns);
+      when (collector.Dependencies.Count > 0)
+      {
+        def references = string.Join(", ", ProofEngine.Sorted(collector.Dependencies).ConvertAll(ProofEngine.Dotted));
+        Plain.Add("Callee contracts: " + references);
+        Math.AddRange(["", "Callee contracts: " + references]);
+      }
+      Math.AddRange(["", "### Steps", ""]);
+      for (mutable number = 1; number < trace.Count; number++)
+      {
+        def step = member + "/S" + number.ToString();
+        def line = trace[number];
+        Plain.Add("[" + step + "] " + ProofEngine.AsciiMath(line));
+        Math.Add("- **" + step + "** " + line);
+        foreach (part in line.Split('\n')) Lean.Add("-- [" + step + "] " + part);
+      }
+      Math.AddRange(["", "### Obligations"]);
+      foreach (check in collector.Checks)
+      {
+        Total++;
+        def reference = ns + "." + check.Name;
+        def step = member + "/S" + check.Step.ToString();
+        Plain.Add("  " + reference + " at " + step);
+        def quantified = System.Text.StringBuilder();
+        foreach (p in check.Parameters) _ = quantified.Append("∀ " + p + " : " + (if (p.StartsWith("array_data")) "ℤ → ℤ" else "ℤ") + ", ");
+        def hypotheses = string.Join(" ∧ ", check.Assumptions.ConvertAll(fact => "(" + fact + ")"));
+        def statement = if (check.Assumptions.Count > 0) "(" + hypotheses + ") → (" + check.Goal + ")" else check.Goal;
+        Math.AddRange(["", "**" + reference + "** at **" + step + "**", "", "`" + quantified.ToString() + statement + "`"]);
+        Lean.Add("-- " + reference + " at " + step);
+        Lean.Add("theorem " + check.Name);
+        foreach (p in check.Parameters) Lean.Add("    (" + p + " : " + (if (p.StartsWith("array_data")) "Int → Int" else "Int") + ")");
+        for (mutable i = 0; i < check.Assumptions.Count; i++)
+        {
+          def hypothesis = "h" + i.ToString();
+          Plain.Add("    " + reference + "/" + hypothesis + "   " + ProofEngine.AsciiMath(check.Assumptions[i]));
+          Math.Add("\n- `" + reference + "/" + hypothesis + "` `" + check.Assumptions[i] + "`");
+          Lean.Add("    (" + hypothesis + " : " + check.Assumptions[i] + ")");
+        }
+        Lean.Add("    : " + check.Goal + " := " + LeanProof(check));
+        Lean.Add("");
+        Solve(check);
+        def verdict = if (check.Outcome.Proved) "proved:" else "NOT PROVED:";
+        Plain.Add("    " + verdict);
+        foreach (line in check.Outcome.Steps) Plain.Add("    | " + line);
+        Math.AddRange(["", (if (check.Outcome.Proved) "Proved" else "**Not proved**") + " (" + reference + "):", ""]);
+        foreach (line in check.Outcome.Steps) Math.Add("    " + line);
+        unless (check.Outcome.Proved) Failed.Add(reference + " at " + step);
+      }
+      Plain.Add("");
+      Lean.Add("end " + ns); Lean.Add("");
+    }
+    Plain.Add(if (Failed.Count == 0) "The compiler proved all " + Total.ToString() + " obligations."
+              else "The compiler did not prove " + Failed.Count.ToString() + " of " + Total.ToString() + " obligations: "
+                   + string.Join(", ", Failed) + ".");
+  }
+
+  /// The solver's answer for one obligation, with its hypotheses named h0, h1, ... as the report lists them.
+  static Solve(check : ProofCheck) : void
+  {
+    check.Outcome =
+      try
+      {
+        def facts = SCG.List();
+        for (mutable i = 0; i < check.Assumptions.Count; i++) facts.Add(("h" + i.ToString(), ProofText.Parse(check.Assumptions[i])));
+        ProofSolver.Prove(Nemerle.Collections.NList.FromArray(facts.ToArray()), ProofText.Parse(check.Goal))
+      }
+      catch
+      {
+        | error is System.FormatException => ProofOutcome(false, SCG.List(["The solver could not read this obligation: " + error.Message]))
+      }
+  }
+
+  public Write(directory : string) : void
+  {
+    _ = System.IO.Directory.CreateDirectory(directory);
+    foreach ((name, lines) in [("proof.txt", Plain), ("proof.md", Math), ("proof.lean", Lean)])
+      System.IO.File.WriteAllText(System.IO.Path.Combine(directory, name), string.Join("\n", lines) + "\n", System.Text.UTF8Encoding(false));
+  }
+}
+
+/// `ncc -prove': the contract macros leave one record per method in the manager's `Nemerle.ProofRecords' list while
+/// typing; after the ownership and effect checks pass, the records are proved and the reports written. A verified
+/// library (`-prove-library') carries its methods' summaries as the resource `Nemerle.VerifiedContracts.v1'.
+internal module ProofDriver
+{
+  public ResourceName : string = "Nemerle.VerifiedContracts.v1";
+  /// (a run of one compile: the pins of the libraries it used, and whether it embeds a summary)
+  runs : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, SCG.Dictionary[string, string]] = System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  public Prepare(manager : ManagerClass) : void
+  {
+    when (manager.Options.ProofOutput != null) manager.UserData["Nemerle.ProofRecords"] = SCG.List.[string]();
+    when (manager.Options.ProofLibrary && manager.Options.ProofOutput == null) Message.Error("-prove-library needs -prove:DIR");
+  }
+
+  public Run(manager : ManagerClass) : void
+  {
+    def options = manager.Options;
+    when (options.ProofOutput == null || Message.SeenError) return;
+    try
+    {
+      def sink = manager.UserData["Nemerle.ProofRecords"] :> SCG.List[string];
+      def records = SCG.List();
+      lock (sink) foreach (text in sink) records.Add(ProofRecord(JsonDocument.Parse(text).RootElement));
+      when (records.Count == 0) throw ProofError("no postconditions were exported: -prove proves methods with `ensures' contracts");
+      def (imported, pins) = Libraries(options.VerifiedLibraries.Reverse());
+      def run = ProofRun(records, imported);
+      run.Run();
+      def directory = System.IO.Path.GetFullPath(options.ProofOutput);
+      run.Write(directory);
+      def report = System.IO.Path.Combine(directory, "proof.txt");
+      foreach (failed in run.Failed) Message.Error("contract proof: " + failed + " is not proved (see " + report + ")");
+      when (run.Failed.Count == 0)
+      {
+        Message.Hint("contract proof: all " + run.Total.ToString() + " obligations proved (see " + report + ")");
+        when (options.ProofLibrary)
+        {
+          def manifest = System.IO.Path.Combine(directory, "verified.proof");
+          System.IO.File.WriteAllBytes(manifest, Manifest(run.Methods, pins));
+          options.EmbeddedResources = (manifest + "," + ResourceName) :: options.EmbeddedResources;
+          runs.AddOrUpdate(manager, pins);
+        }
+      }
+    }
+    catch
+    {
+      | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
+      | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
+    }
+  }
+
+  /// The pin of a verified library: its SHA-256, printed once it is saved.
+  public AfterSave(manager : ManagerClass) : void
+  {
+    mutable pins;
+    when (manager.Options.ProofLibrary && runs.TryGetValue(manager, out pins) && !Message.SeenError)
+    {
+      def output = System.IO.Path.GetFullPath(manager.Options.OutputFileName);
+      System.Console.WriteLine("Verified library pin " + output + "=" + Digest(System.IO.File.ReadAllBytes(output)));
+    }
+  }
+
+  Digest(bytes : array[byte]) : string { System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant() }
+
+  /// The summaries callers may use: the state contracts (methods that return nothing and have steps), each with the
+  /// array updates a caller can replay.
+  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string]) : array[byte]
+  {
+    def stream = System.IO.MemoryStream();
+    def writer = Utf8JsonWriter(stream);
+    writer.WriteStartObject();
+    writer.WriteNumber("version", 3);
+    writer.WriteStartObject("dependencies");
+    foreach (pair in pins) writer.WriteString(pair.Key, pair.Value);
+    writer.WriteEndObject();
+    writer.WriteStartArray("methods");
+    mutable count = 0;
+    foreach (method when ProofEngine.Head(method["result"]) == "steps" && !method.ReturnsValue in methods)
+    {
+      count++;
+      writer.WriteStartObject();
+      foreach (property in method.Data.EnumerateObject())
+        unless (property.Name == "result" || property.Name == "arrayReplay") property.WriteTo(writer);
+      writer.WriteStartArray("result"); writer.WriteStringValue("steps"); writer.WriteEndArray();
+      match (ProofEngine.ArrayReplay(method))
+      {
+        | Some(body) =>
+          writer.WriteStartArray("arrayReplay");
+          foreach (step in ProofEngine.From(body, 1)) step.WriteTo(writer);
+          writer.WriteEndArray();
+        | None => writer.WriteNull("arrayReplay")
+      }
+      writer.WriteEndObject();
+    }
+    writer.WriteEndArray();
+    writer.WriteEndObject();
+    writer.Flush();
+    when (count == 0) throw ProofError("this run has no reusable field-contract summaries");
+    stream.ToArray()
+  }
+
+  /// The summaries of the verified libraries, each checked against its pin, and the pins by assembly name.
+  Libraries(specs : list[string]) : SCG.List[ProofRecord] * SCG.Dictionary[string, string]
+  {
+    def summaries = SCG.List();
+    def pins = SCG.Dictionary();
+    def requirements = SCG.List();
+    foreach (spec in specs)
+    {
+      def at = spec.LastIndexOf('=');
+      def expected = if (at < 0) "" else spec.Substring(at + 1).ToLowerInvariant();
+      when (at < 0 || expected.Length != 64) throw ProofError("a verified library requires DLL=SHA256 from its trusted producer");
+      def path = spec.Substring(0, at);
+      def bytes = System.IO.File.ReadAllBytes(path);
+      when (Digest(bytes) != expected) throw ProofError("verified library digest mismatch: " + path);
+      def (assembly, payload) = ReadResource(bytes, path);
+      when (pins.ContainsKey(assembly)) throw ProofError("duplicate verified assembly identity: " + assembly);
+      pins[assembly] = expected;
+      def root = JsonDocument.Parse(payload).RootElement;
+      mutable version;
+      unless (root.TryGetProperty("version", out version) && version.ValueKind == JsonValueKind.Number && version.GetInt32() == 3)
+        throw ProofError("unsupported proof summary version: " + assembly);
+      requirements.Add((assembly, root.GetProperty("dependencies")));
+      foreach (summary in root.GetProperty("methods").EnumerateArray())
+      {
+        def record = ProofRecord(summary);
+        record.VerifiedAssembly = assembly;
+        mutable replay;
+        record.ArrayReplay = if (summary.TryGetProperty("arrayReplay", out replay) && replay.ValueKind == JsonValueKind.Array) Some(replay) else None();
+        summaries.Add(record);
+      }
+    }
+    foreach ((assembly, dependencies) in requirements)
+      foreach (dependency in dependencies.EnumerateObject())
+      {
+        mutable pin;
+        unless (pins.TryGetValue(dependency.Name, out pin) && pin == dependency.Value.GetString())
+          throw ProofError("verified library " + assembly + " requires " + dependency.Name + "=" + dependency.Value.GetString());
+      }
+    (summaries, pins)
+  }
+
+  /// The assembly's name and its summary resource.
+  ReadResource(bytes : array[byte], path : string) : string * array[byte]
+  {
+    using (reader = System.Reflection.PortableExecutable.PEReader(System.IO.MemoryStream(bytes)))
+    {
+      def metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(reader);
+      def name = metadata.GetString(metadata.GetAssemblyDefinition().Name);
+      mutable result = null;
+      foreach (handle in metadata.ManifestResources)
+      {
+        def resource = metadata.GetManifestResource(handle);
+        when (result == null && metadata.GetString(resource.Name) == ResourceName && resource.Implementation.IsNil)
+        {
+          def directory = match (reader.PEHeaders.CorHeader) { | null => throw ProofError("this is not a .NET assembly: " + path) | header => header.ResourcesDirectory };
+          def block = reader.GetSectionData(directory.RelativeVirtualAddress);
+          def offset = resource.Offset :> int;
+          mutable blob = block.GetReader(offset, block.Length - offset);
+          def length = blob.ReadInt32();
+          result = blob.ReadBytes(length);
+        }
+      }
+      when (result == null) throw ProofError("this assembly has no verified contract resource: " + path);
+      (name, result)
+    }
+  }
+}

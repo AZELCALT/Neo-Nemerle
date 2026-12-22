@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Contract proofs with `ncc -prove:DIR'. Each sample proves with the compiler's own solver; a broken variant fails
+exactly the obligation it breaks, with a counterexample; verified libraries carry summaries across assemblies, pinned
+by digest. With --lean, Lean checks the same proof.lean files independently and must agree."""
+
+import argparse
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+
+p = argparse.ArgumentParser()
+p.add_argument('--toolchain', type=pathlib.Path, required=True)
+p.add_argument('--lean', help='a Lean 4 executable: cross-check every proof.lean (optional)')
+a = p.parse_args()
+tc = a.toolchain.resolve()
+repo = pathlib.Path(__file__).resolve().parents[1]
+samples = repo / 'samples'
+work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-proofs-'))
+print('Proof checks:', work, flush=True)
+failures = []
+
+
+def ncc(name, sources, *extra):
+    out = work / name
+    r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), *map(str, sources), '-target:library', '-out:' + str(out) + '.dll',
+                        '-launcher-', '-target-references:' + str(tc / 'references'), '-no-color', '-prove:' + str(out), *extra],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return r.returncode, r.stdout, out
+
+
+def lean(directory):
+    """The obligations Lean rejects in directory/proof.lean (by namespace.theorem), or None without --lean."""
+    if not a.lean:
+        return None
+    path = directory / 'proof.lean'
+    r = subprocess.run([a.lean, str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = path.read_text(encoding='utf-8').split('\n')
+    rejected = set()
+    for m in re.finditer(r':(\d+):\d+: error', r.stdout):
+        for i in range(int(m.group(1)) - 1, -1, -1):
+            if lines[i].startswith('theorem '):
+                ns = next(l.split()[1] for l in reversed(lines[:i]) if l.startswith('namespace '))
+                rejected.add(ns + '.' + lines[i].split()[1])
+                break
+    if r.returncode != 0 and not rejected:
+        rejected.add('(lean failed: ' + r.stdout.strip()[-300:] + ')')
+    return rejected
+
+
+def check(name, ok, detail=''):
+    print(('PASS: ' if ok else 'FAIL: ') + name + ('' if ok else '\n' + detail), flush=True)
+    if not ok:
+        failures.append(name)
+
+
+# samples that prove, and how many obligations each has
+PROVED = [('scalar_proof', 3), ('call_proof', 6), ('field_proof', 3), ('counter_call_proof', 6),
+          ('counter_sequence_proof', 18), ('counter_branch_proof', 8), ('counter_loop_proof', 11),
+          ('counter_exit_proof', 19), ('array_search_proof', 22), ('array_write_proof', 19), ('subtype_proof', 9)]
+for name, count in PROVED:
+    code, out, directory = ncc(name, [samples / (name + '.n')])
+    ok = code == 0 and f'all {count} obligations proved' in out
+    words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+    ok = ok and 'Suppose the opposite' in words and 'NOT PROVED' not in words
+    rejected = lean(directory) if ok else None
+    check(f'{name}: {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
+          ok and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
+
+# broken variants: (name, sample, change, the obligations that fail, a part of the counterexample)
+BROKEN = [
+    ('scalar_guard', 'scalar_proof', ('if (x < 100) x + 1 else x', 'if (x <= 100) x + 1 else x'),
+     {'Contract1.check_2_postcondition'}, 'x0 = 100'),
+    ('call_guard', 'call_proof', ('if (x < 100) Tick(x) else x', 'if (x <= 100) Tick(x) else x'),
+     {'Contract2.check_1_call_precondition'}, 'x0 = 100'),
+    ('call_body', 'call_proof', ('  {\n    x + 1\n  }', '  {\n    x\n  }'), {'Contract1.check_2_postcondition'}, 'x0 = '),
+    ('array_alias', 'array_write_proof', ('&& index != other,', ','), {'Contract2.check_6_postcondition'}, 'x0 = 0, x1 = 0'),
+    ('array_bound', 'array_write_proof', ('index < values.Length && 0', 'index <= values.Length && 0'),
+     {'Contract2.check_1_array_write_bounds', 'Contract2.check_2_array_bounds'}, 'array_length0 = '),
+]
+for name, sample, (old, new), expected, example in BROKEN:
+    text = (samples / (sample + '.n')).read_text(encoding='utf-8')
+    source = work / (name + '.n')
+    source.write_text(text.replace(old, new, 1), encoding='utf-8')
+    code, out, directory = ncc(name, [source])
+    failed = set(re.findall(r'(Contract\d+\.check_\w+) at \S+ is not proved', out))
+    words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+    ok = text != source.read_text(encoding='utf-8') and code != 0 and failed == expected and example in words
+    rejected = lean(directory) if ok else None
+    check(f'{name}: fails {", ".join(sorted(expected))} with a counterexample' + (', Lean agrees' if rejected is not None else ''),
+          ok and (rejected is None or rejected == expected),
+          out[-2000:] + (f'\nfailed: {failed}' if failed != expected else '') + (f'\nLean rejects: {rejected}' if rejected else ''))
+
+# contracts across files, and verified libraries pinned by digest
+modules = samples / 'proof_modules'
+code, out, directory = ncc('modules', [modules / 'proof_tick.n', modules / 'proof_bump.n'])
+check('two files: a call proved from its callee\'s contract', code == 0 and 'all 8 obligations proved' in out, out[-2000:])
+
+
+def library(name, source):
+    code, out, directory = ncc(name, [source], '-prove-library')
+    pin = re.search(r'Verified library pin (\S.*\.dll=[0-9a-f]{64})', out)
+    check(f'{name}: proved and pinned', code == 0 and pin is not None, out[-2000:])
+    return pin.group(1) if pin else ''
+
+
+tick = library('proof_tick', modules / 'proof_tick.n')
+code, out, directory = ncc('proof_bump', [modules / 'proof_bump.n'], '-verified-library:' + tick)
+words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+check('a caller uses the pinned summary', code == 0 and 'using the verified summary from pinned DLL' in words, out[-2000:])
+wrong = tick.rsplit('=', 1)[0] + '=' + '0' * 64
+code, out, directory = ncc('proof_bump_wrong', [modules / 'proof_bump.n'], '-verified-library:' + wrong)
+check('a wrong pin is refused', code != 0 and 'verified library digest mismatch' in out, out[-2000:])
+arrays = library('proof_array', modules / 'proof_array.n')
+code, out, directory = ncc('proof_array_caller', [modules / 'proof_array_caller.n'], '-verified-library:' + arrays)
+words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+check('a caller replays a library\'s array updates', code == 0 and 'by verified callee update' in words, out[-2000:])
+
+if failures:
+    raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))
+shutil.rmtree(work, ignore_errors=True)
+print('All proof checks passed.')

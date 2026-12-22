@@ -146,9 +146,10 @@ footprint check still needs to follow aliases and transitive calls. Checked
 subtypes support integer ranges and invariants, Boolean and string
 invariants, and enum membership constraints.
 
-The [proof driver](../samples/counter_proof.md) generates Lean obligations
-for supported scalar routines, direct integer fields, and one-dimensional
-integer arrays. It checks overflow, bounds, integer subtype narrowing, and
+`ncc -prove` ([examples](../samples/counter_proof.md)) proves the
+obligations itself and explains each proof in words, for supported scalar
+routines, direct integer fields, and one-dimensional integer arrays; the
+Lean file it also writes is an optional independent check. It checks overflow, bounds, integer subtype narrowing, and
 loop invariant entry and preservation in the supported fragment. It uses
 parameter ownership and declared write footprints to preserve facts across
 calls. Pinned DLLs can supply certified field and array summaries with

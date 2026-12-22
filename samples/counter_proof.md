@@ -86,20 +86,25 @@ code generation are outside that model.
 ## Generate and prove a trace from Nemerle
 
 The scalar compiler export reads the method signature, preconditions, body,
-and postcondition when the assertion macro expands. The proof driver runs
-the compiler and renders those records as a plain trace, mathematical
-obligations, and a Lean file.
+and postcondition when the assertion macro expands. With `-prove:DIR` the
+compiler proves those records after its ownership and effect checks pass,
+and writes a plain trace, mathematical obligations, and a Lean file to DIR.
 
 ```sh
-python3 build/dev.py macros --base out/bootstrap/toolchain --output out/contract-proof
-python3 tools/contracts/prove.py --toolchain out/contract-proof/toolchain \
-  --out out/scalar-proof samples/scalar_proof.n
+ncc -target:library -prove:out/scalar-proof samples/scalar_proof.n
 ```
 
-Open `out/scalar-proof/proof.txt` first. The same check IDs appear in
-`proof.md` and `proof.lean`. The driver runs Lean and returns failure if a
-check cannot be proved. Change the sample's guard from `x < 100` to
-`x <= 100` to see the failing postcondition.
+Open `out/scalar-proof/proof.txt` first. Under each obligation the
+compiler writes its proof in words: it assumes the opposite of the goal and
+combines the facts, naming each one it uses, until it reaches something
+false. An obligation it cannot prove is a compile error, and the report
+then shows values for which every fact holds and the goal does not. Change
+the sample's guard from `x < 100` to `x <= 100` to see the failing
+postcondition, with `x0 = 100` as the counterexample.
+
+The same check IDs appear in `proof.md` and `proof.lean`. Lean is not
+needed; to check the compiler's proofs with it independently, run
+`lean out/scalar-proof/proof.lean` with Lean 4.
 
 The automatic fragment covers static \`int\` methods with one postcondition,
 tail expressions, branches, and integer addition and subtraction. It keeps
@@ -107,7 +112,7 @@ runtime checks in the compiled program.
 
 ## Prove a call from its contract
 
-Run the same driver with \`samples/call_proof.n\`. Lean checks \`Tick\` first.
+Prove \`samples/call_proof.n\` the same way. The compiler proves \`Tick\` first.
 The \`Bump\` trace then shows a check for \`Tick\`'s precondition, followed by
 a fact from \`Tick\`'s postcondition for its returned value. Changing
 \`Bump\`'s guard to \`x <= 100\` breaks the precondition check. Changing
@@ -120,7 +125,7 @@ same proof run.
 
 ## Generate the counter proof
 
-Run the proof driver with `samples/field_proof.n`. The exporter accepts
+Prove `samples/field_proof.n`. The exporter accepts
 assignments to direct, nonvolatile `int` fields through an
 exclusive parameter. It resolves the receiver's policy and the field in
 the compiler and checks that the assignment target occurs in `writes`.
@@ -134,7 +139,7 @@ checker still checks the method's effect formula during compilation.
 
 ## Prove a stateful call
 
-Run the proof driver with \`samples/counter_call_proof.n\`. Lean checks
+Prove \`samples/counter_call_proof.n\`. The compiler proves
 \`Tick\`'s postcondition for its direct field update. The caller proof checks
 \`Tick\`'s precondition, maps the callee's write to the caller's field,
 and checks that it is also in the caller's \`writes\`. The call's checked
@@ -147,14 +152,14 @@ predicates are still collected from the restricted contract macro model.
 
 ## Follow a sequence
 
-Run the proof driver with \`samples/counter_sequence_proof.n\`. \`Tick\` updates
+Prove \`samples/counter_sequence_proof.n\`. \`Tick\` updates
 two fields, \`Twice\` calls it twice, and \`Bump\` calls \`Twice\` before updating
 one field again. Each call checks its precondition against the current
 values, and \`old(...)\` in a callee's postcondition refers to that call's
 entry. The caller's own entry values remain available until its final
 postcondition.
 
-The driver verifies each dependency in the same run and rejects cycles.
+The compiler proves each dependency in the same run and rejects cycles.
 The field verifier also supports \`if\`/\`else\` and \`when\`. Try
 \`samples/counter_branch_proof.n\`. That example calls \`Tick\` in one arm and
 again after the join. The joined call is checked separately against the
@@ -163,7 +168,7 @@ values from each arm. Both exit checks retain the same entry value for
 
 ## Prove a loop invariant
 
-Run the driver on \`samples/counter_loop_proof.n\`. It checks that an
+Prove \`samples/counter_loop_proof.n\`. It checks that an
 invariant holds before the first guard test and after one arbitrary
 iteration. At the loop head it gives each possibly written field a fresh
 value and assumes the invariant. The exit proof combines that invariant
@@ -184,16 +189,16 @@ does not run on that path.
 
 ## Prove an array search
 
-Run the proof driver with \`samples/array_search_proof.n\`. The search starts
+Prove \`samples/array_search_proof.n\`. The search starts
 a local index at zero and returns the first matching index, or the array
 length if the key is absent. Both loop invariants and normal-return
 contracts can use \`Nemerle.Assertions.NoMatchBefore(values, key, index)\`
 to describe the searched prefix. The runtime macro scans that prefix.
-The Lean model represents the same property as a quantified statement.
+The Lean file represents the same property as a quantified statement.
 
 The proof checks each indexed read against the array length, including
 the result access in the postcondition when a match was found. To extend
-the prefix, Lean joins the prefix already known to contain no match with
+the prefix, the proof joins the prefix already known to contain no match with
 the current index, whose mismatch is known on the path back to the loop.
 
 This fragment supports one shared, one-dimensional \`array[int]\`, top-level
@@ -203,8 +208,8 @@ reference and keeps array contents fixed throughout the proof. General quantifie
 
 ## Prove an array update
 
-Run the driver on \`samples/array_write_proof.n\`. An exclusive array loan and
-\`writes values\` authorize writes to \`values\`. The driver checks the bounds
+Prove \`samples/array_write_proof.n\`. An exclusive array loan and
+\`writes values\` authorize writes to \`values\`. The proof checks the bounds
 of each write and read, and a write replaces only the selected element in
 the symbolic array. \`old(values[i])\` reads the entry array. The examples
 prove a replacement and a swap, and both prove that a disjoint index keeps
@@ -213,7 +218,7 @@ its entry value.
 ## Carry a contract across a module boundary
 
 Pass both \`samples/proof_modules/proof_tick.n\` and
-\`samples/proof_modules/proof_bump.n\` to the driver in the same invocation.
+\`samples/proof_modules/proof_bump.n\` to the compiler in the same invocation.
 The exported call records the declaring type and member. Normal typing
 checks that the call binds to that method. The proof checks the callee's
 precondition and the callee's body before accepting the call summary for
@@ -223,9 +228,8 @@ that run. A callee with no exported proof contract cannot supply facts.
 
 A plain `ncc` build records method and parameter requirements and method
 guarantees in CLR metadata. Runtime checks and direct write-footprint
-checking are part of ordinary compilation. For an inspection-only report,
-run the proof driver with `--report-only`. It compiles the source, emits
-the three reports, and marks the Lean obligations pending.
+checking are part of ordinary compilation. `-prove:DIR` adds the proof and
+its three reports.
 
 Each trace step has a reference such as `Demo.Counter.Tick/S3`. The
 plain-text and mathematical reports show that reference next to the
@@ -236,17 +240,21 @@ generated trace and may change when the method changes.
 
 ## Reuse a proof from a DLL
 
-Use `--emit-library out/verified-proof-library/proof_tick.dll` when proving
-`samples/proof_modules/proof_tick.n`. Lean must accept the proof before
-the driver embeds the method summaries as a CLR resource and prints
-a SHA-256 pin for the complete DLL.
+Add `-prove-library` when proving `samples/proof_modules/proof_tick.n`.
+Once every obligation is proved, the compiler embeds the method summaries
+in the output as a CLR resource and prints a SHA-256 pin for the complete
+DLL:
+
+```sh
+ncc -target:library -out:proof_tick.dll -prove:out/tick -prove-library samples/proof_modules/proof_tick.n
+```
 
 For the next run, pass only `samples/proof_modules/proof_bump.n` and supply
-`--verified-library DLL=SHA256` using the pin from the trusted producer.
-The driver checks the DLL bytes and any required dependency pins. It
-then validates the typed callee against the identified assembly and uses
-the summary. The caller still owes the callee's precondition. Generating
-or reading a proof resource requires a .NET SDK.
+`-verified-library:DLL=SHA256` using the pin from the trusted producer.
+The compiler checks the DLL bytes and any required dependency pins, and
+references the DLL. It then validates the typed callee against the
+identified assembly and uses the summary. The caller still owes the
+callee's precondition.
 
 `ResetPairAndKeepMarker` demonstrates a call with two exclusive receivers.
 The prover uses the parameter ownership modes and the callee's declared
@@ -272,7 +280,7 @@ General typed control-flow export and nested object origins remain open.
 
 ## Prove a checked subtype boundary
 
-Run the proof driver with \`samples/subtype_proof.n\`. It reads parameter
+Prove \`samples/subtype_proof.n\`. It reads parameter
 ranges from resolved compiler types and introduces their bounds as entry
 facts. It emits a separate obligation when a result narrows back to a
 range subtype. Integer arithmetic obligations use the base width of the

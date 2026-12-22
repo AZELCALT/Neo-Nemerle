@@ -330,10 +330,14 @@ from known preconditions.
 
 ### Proof reports and library summaries
 
-`tools/contracts/prove.py` compiles the source and generates plain-text,
-mathematical, and Lean reports with shared step references. Use
-`--report-only` to inspect pending obligations. After Lean accepts the
-obligations, `--emit-library` embeds reusable summaries for supported
-methods. A caller can use a pinned DLL summary to check its own obligations
-without compiling the callee's source again. See `samples/counter_proof.md`
-for commands and examples.
+`ncc -prove:DIR` proves the contracts after the ownership and effect
+checks and writes plain-text, mathematical, and Lean reports with shared
+step references. The plain-text report gives each obligation's proof in
+words, or values that break it; an obligation that is not proved is a
+compile error. Lean is optional: `lean DIR/proof.lean` checks the same
+obligations independently. With every obligation proved,
+`-prove-library` embeds reusable summaries for supported methods and
+prints the DLL's pin. A caller passes `-verified-library:DLL=SHA256` to use
+a pinned DLL summary for its own obligations without compiling the
+callee's source again. See `samples/counter_proof.md` for commands and
+examples.

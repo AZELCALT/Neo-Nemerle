@@ -1,0 +1,847 @@
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+using BigInteger = System.Numerics.BigInteger;
+
+/// A whole number the prover reasons about: numbers, names, sums and differences, and an element read from an array.
+internal variant ProofTerm
+{
+  | Number { value : BigInteger }
+  | Name { name : string }
+  | Plus { left : ProofTerm; right : ProofTerm }
+  | Minus { left : ProofTerm; right : ProofTerm }
+  | Read { items : ProofArray; index : ProofTerm }
+
+  public static Of(value : long) : ProofTerm { ProofTerm.Number(BigInteger(value)) }
+
+  public override ToString() : string
+  {
+    match (this)
+    {
+      | Number(value) => value.ToString()
+      | Name(name) => name
+      | Plus(left, right) => "(" + left.ToString() + " + " + right.ToString() + ")"
+      | Minus(left, right) => "(" + left.ToString() + " - " + right.ToString() + ")"
+      | Read(items, index) => items.ToString() + "[" + index.ToString() + "]"
+    }
+  }
+}
+
+/// An array's contents: the contents a name stands for, or the same contents with one element replaced.
+internal variant ProofArray
+{
+  | Base { name : string }
+  | Write { items : ProofArray; position : ProofTerm; value : ProofTerm }
+
+  public override ToString() : string
+  {
+    match (this)
+    {
+      | Base(name) => name
+      | Write(items, position, value) => "(" + items.ToString() + " with [" + position.ToString() + "] = " + value.ToString() + ")"
+    }
+  }
+}
+
+/// A statement about whole numbers.
+internal variant ProofFact
+{
+  | Truth { value : bool }
+  /// `op' is one of < <= > >= == !=
+  | Compare { op : string; left : ProofTerm; right : ProofTerm }
+  | And { left : ProofFact; right : ProofFact }
+  | Or { left : ProofFact; right : ProofFact }
+  | Not { inner : ProofFact }
+  /// No element of `items' before `ending' (from 0) equals `key'.
+  | NoMatchBefore { items : ProofArray; key : ProofTerm; ending : ProofTerm }
+
+  public override ToString() : string
+  {
+    match (this)
+    {
+      | Truth(value) => if (value) "true" else "false"
+      | Compare(op, left, right) => Strip(left.ToString()) + " " + op + " " + Strip(right.ToString())
+      | And(left, right) => "(" + left.ToString() + ") and (" + right.ToString() + ")"
+      | Or(left, right) => "(" + left.ToString() + ") or (" + right.ToString() + ")"
+      | Not(inner) => "not (" + inner.ToString() + ")"
+      | NoMatchBefore(items, key, ending) =>
+        "no element of " + items.ToString() + " before index " + Strip(ending.ToString()) + " equals " + Strip(key.ToString())
+    }
+  }
+
+  static Strip(text : string) : string
+  {
+    if (text.Length > 1 && text[0] == '(' && text[text.Length - 1] == ')')
+    {
+      // (only when the outer pair encloses everything)
+      mutable depth = 0;
+      mutable whole = true;
+      for (mutable i = 0; i < text.Length - 1; i++)
+      {
+        when (text[i] == '(') depth++;
+        when (text[i] == ')') depth--;
+        when (depth == 0) whole = false;
+      }
+      if (whole) text.Substring(1, text.Length - 2) else text
+    }
+    else text
+  }
+}
+
+/// What the solver found for one goal, in plain words.
+internal sealed class ProofOutcome
+{
+  public Proved : bool;
+  public Steps : SCG.List[string];
+  public this(proved : bool, steps : SCG.List[string]) { Proved = proved; Steps = steps }
+}
+
+/// `sum of coefficient * name <= bound', with where it came from.
+sealed class Bound
+{
+  public Coefficients : SCG.SortedDictionary[string, BigInteger];
+  public Limit : BigInteger;
+  public Why : string;
+  public Parents : list[Bound];
+
+  public this(coefficients : SCG.SortedDictionary[string, BigInteger], limit : BigInteger, why : string, parents : list[Bound])
+  { Coefficients = coefficients; Limit = limit; Why = why; Parents = parents }
+
+  public Empty : bool { get { Coefficients.Count == 0 } }
+
+  public override ToString() : string
+  {
+    def text = System.Text.StringBuilder();
+    foreach (pair in Coefficients)
+    {
+      def c = pair.Value;
+      def magnitude = BigInteger.Abs(c);
+      def factor = if (magnitude.IsOne) "" else magnitude.ToString() + "*";
+      if (text.Length == 0) _ = text.Append(if (c.Sign < 0) "-" else "").Append(factor).Append(pair.Key)
+      else _ = text.Append(if (c.Sign < 0) " - " else " + ").Append(factor).Append(pair.Key);
+    }
+    (if (text.Length == 0) "0" else text.ToString()) + " <= " + Limit.ToString()
+  }
+}
+
+/// Proves a goal from facts by assuming the opposite and reaching something false. Whole-number comparisons are
+/// combined two at a time to remove one name after another (Fourier–Motzkin elimination, rounding each bound down to
+/// a whole number); `or' and array reads after a write are split into cases. Every step it relies on is kept in words.
+/// It may fail to find a proof that exists; it never reports a proof that does not exist.
+internal module ProofSolver
+{
+  public Limit : int = 4000;
+
+  public Prove(facts : list[string * ProofFact], goal : ProofFact) : ProofOutcome
+  {
+    def steps = SCG.List();
+    steps.Add("Suppose the opposite: " + ProofFact.Not(goal).ToString() + ".");
+    def state = Search();
+    def hypotheses = facts.Map((label, fact) => (label, fact)) + [("the opposite of the goal", ProofFact.Not(goal))];
+    def proved = state.Refute(hypotheses, [], [], [], [], steps, "");
+    unless (proved)
+    {
+      steps.Add("No contradiction was found, so this is not proved.");
+      def values = state.Example();
+      when (values != null)
+      {
+        def shown = SCG.List();
+        def names = SCG.List(values.Keys);
+        names.Sort(fun(a, b) { def c = a.Contains("[").CompareTo(b.Contains("[")); if (c != 0) c else string.CompareOrdinal(a, b) });
+        foreach (name when !name.StartsWith("some_index") in names) shown.Add(name + " = " + values[name].ToString());
+        def factsHold = facts.ForAll((_, fact) => state.Holds(fact, values) is Some(true));
+        when (factsHold && state.Holds(goal, values) is Some(false) && shown.Count > 0)
+          steps.Add("For example, " + string.Join(", ", shown) + ": every fact holds there and the goal does not.");
+      }
+    }
+    ProofOutcome(proved, steps)
+  }
+
+  /// One search: fresh names and the universal facts already used.
+  sealed class Search
+  {
+    mutable fresh : int;
+    /// The last case that stayed open: its bounds, and the names in the order they were removed with the bounds
+    /// that held each.
+    public mutable Open : SCG.List[string * SCG.List[Bound]];
+
+    /// Values for the names of the open case, chosen backwards through the removals: each name gets the smallest
+    /// whole value its bounds allow (or the largest, or 0). Null when the bounds leave no whole value.
+    public Example() : SCG.Dictionary[string, System.Numerics.BigInteger]
+    {
+      when (Open == null) return null;
+      def layers = Open;
+      def values = SCG.Dictionary();
+      mutable ok = true;
+      for (mutable k = layers.Count - 1; k >= 0 && ok; k--)
+      {
+        def (name, bounds) = layers[k];
+        mutable lo : option[BigInteger] = None();
+        mutable hi : option[BigInteger] = None();
+        foreach (b in bounds)
+        {
+          mutable c;
+          when (b.Coefficients.TryGetValue(name, out c))
+          {
+            mutable rest = b.Limit;
+            foreach (pair in b.Coefficients)
+              when (pair.Key != name)
+              {
+                mutable v;
+                _ = values.TryGetValue(pair.Key, out v);
+                rest -= pair.Value * v;
+              }
+            if (c.Sign > 0)
+            {
+              def top = Floor(rest, c);
+              hi = match (hi) { | Some(h) when h <= top => Some(h) | _ => Some(top) };
+            }
+            else
+            {
+              def bottom = -Floor(rest, -c);
+              lo = match (lo) { | Some(l) when l >= bottom => Some(l) | _ => Some(bottom) };
+            }
+          }
+        }
+        // (the allowed value nearest to 0)
+        def chosen = match ((lo, hi))
+        {
+          | (Some(l), _) when l.Sign > 0 => l
+          | (_, Some(h)) when h.Sign < 0 => h
+          | _ => BigInteger.Zero
+        };
+        match (lo) { | Some(l) when chosen < l => ok = false | _ => () }
+        match (hi) { | Some(h) when chosen > h => ok = false | _ => () }
+        values[name] = chosen;
+      }
+      if (ok) values else null
+    }
+
+    static Floor(a : BigInteger, b : BigInteger) : BigInteger
+    {
+      // (b > 0)
+      def q = BigInteger.Divide(a, b);
+      if (a.Sign < 0 && !(q * b).Equals(a)) q - BigInteger.One else q
+    }
+
+    /// The value of a term under the example, or None when it reads something the example does not give.
+    public Value(term : ProofTerm, values : SCG.Dictionary[string, BigInteger]) : option[BigInteger]
+    {
+      match (term)
+      {
+        | Number(v) => Some(v)
+        | Name(name) => mutable v; if (values.TryGetValue(name, out v)) Some(v) else Some(BigInteger.Zero)
+        | Plus(a, b) => match ((Value(a, values), Value(b, values))) { | (Some(x), Some(y)) => Some(x + y) | _ => None() }
+        | Minus(a, b) => match ((Value(a, values), Value(b, values))) { | (Some(x), Some(y)) => Some(x - y) | _ => None() }
+        | Read(ProofArray.Base(_) as items, index) =>
+          match (Value(index, values))
+          {
+            | Some(_) =>
+              mutable v;
+              if (values.TryGetValue(items.ToString() + "[" + Canonical(index) + "]", out v)) Some(v) else None()
+            | None => None()
+          }
+        | Read(ProofArray.Write(inner, position, value), index) =>
+          match ((Value(index, values), Value(position, values)))
+          {
+            | (Some(i), Some(p)) => if (i == p) Value(value, values) else Value(ProofTerm.Read(inner, index), values)
+            | _ => None()
+          }
+      }
+    }
+
+    /// Whether a fact holds under the example (None when it cannot be told, as for `no element ... equals').
+    public Holds(fact : ProofFact, values : SCG.Dictionary[string, BigInteger]) : option[bool]
+    {
+      match (fact)
+      {
+        | Truth(v) => Some(v)
+        | Compare(op, a, b) =>
+          match ((Value(a, values), Value(b, values)))
+          {
+            | (Some(x), Some(y)) =>
+              Some(match (op) { | "<" => x < y | "<=" => x <= y | ">" => x > y | ">=" => x >= y | "==" => x == y | _ => x != y })
+            | _ => None()
+          }
+        | And(a, b) => match ((Holds(a, values), Holds(b, values))) { | (Some(x), Some(y)) => Some(x && y) | (Some(false), _) | (_, Some(false)) => Some(false) | _ => None() }
+        | Or(a, b) => match ((Holds(a, values), Holds(b, values))) { | (Some(x), Some(y)) => Some(x || y) | (Some(true), _) | (_, Some(true)) => Some(true) | _ => None() }
+        | Not(a) => match (Holds(a, values)) { | Some(x) => Some(!x) | None => None() }
+        | NoMatchBefore => None()
+      }
+    }
+    /// (work done; past `Budget' steps the search gives up, which reports the goal as not proved)
+    mutable work : int;
+    public static Budget : int = 20000;
+
+    /// Takes the facts apart; an `or' waits in `choices' until the facts without it give no contradiction, the way a
+    /// proof by hand looks for the simple argument before it splits into cases.
+    public Refute(pending : list[string * ProofFact], atoms : list[Bound], universals : list[string * ProofFact],
+                  choices : list[string * ProofFact], done : list[string], steps : SCG.List[string], indent : string) : bool
+    {
+      work++;
+      when (work > Budget) return false;
+      match (pending)
+      {
+        | [] =>
+          if (Eliminate(atoms, steps, indent)) true
+          else match (Instances(atoms, universals, done))
+          {
+            | [] =>
+              match (Settle(choices, atoms, universals, done, steps, indent))
+              {
+                | Some((label, side, others)) => Refute([(label, side)], atoms, universals, others, done, steps, indent)
+                | None =>
+              match (choices)
+              {
+                | [] => false
+                | (label, ProofFact.Or(left, right)) :: others =>
+                  steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + ".");
+                  steps.Add(indent + "Case 1: " + left.ToString() + ".");
+                  def first = Refute([(label, left)], atoms, universals, others, done, steps, indent + "  ");
+                  first && { steps.Add(indent + "Case 2: " + right.ToString() + ".");
+                             Refute([(label, right)], atoms, universals, others, done, steps, indent + "  ") }
+                | _ :: others => Refute([], atoms, universals, others, done, steps, indent)
+              }
+              }
+            | more => Refute(more, atoms, universals, choices, more.Map((label, _) => label) + done, steps, indent)
+          }
+        | (label, fact) :: rest =>
+          def go(next) { Refute(next, atoms, universals, choices, done, steps, indent) }
+          match (fact)
+          {
+            | Truth(true) => go(rest)
+            | Truth(false) => steps.Add(indent + "From " + label + ": false, which is impossible."); true
+            | And(left, right) => go((label, left) :: (label, right) :: rest)
+            | Or => Refute(rest, atoms, universals, choices + [(label, fact)], done, steps, indent)
+            | Not(inner) => go((label, Negate(inner)) :: rest)
+            | NoMatchBefore as all => Refute(rest, atoms, (label, all) :: universals, choices, done, steps, indent)
+            | Compare(op, left, right) =>
+              match (SplitWrite(op, left, right))
+              {
+                | Some(split) => go((label, split) :: rest)
+                | None =>
+                  match (op)
+                  {
+                    | "!=" => go((label, ProofFact.Or(ProofFact.Compare("<", left, right), ProofFact.Compare(">", left, right))) :: rest)
+                    | "==" => go((label, ProofFact.Compare("<=", left, right)) :: (label, ProofFact.Compare(">=", left, right)) :: rest)
+                    | _ => Refute(rest, Linear(op, left, right, label) :: atoms, universals, choices, done, steps, indent)
+                  }
+              }
+          }
+      }
+    }
+
+    /// An `either' whose one side cannot hold with the facts so far: the other side is then a fact, and no cases are
+    /// needed (`i < 0 cannot hold (with guard), so i >= 0').
+    Settle(choices : list[string * ProofFact], atoms : list[Bound], universals : list[string * ProofFact], done : list[string],
+           steps : SCG.List[string], indent : string) : option[string * ProofFact * list[string * ProofFact]]
+    {
+      def impossible(side : ProofFact) : SCG.List[string]
+      {
+        def trial = SCG.List();
+        if (Refute([("it", side)], atoms, universals, [], done, trial, "")) trial else null
+      }
+      def reasons(trial : SCG.List[string]) : string
+      {
+        def labels = SCG.List();
+        foreach (line in trial)
+        {
+          def at = line.LastIndexOf(", from ");
+          when (at >= 0 && line.EndsWith("."))
+          {
+            def label = line.Substring(at + 7, line.Length - at - 8);
+            unless (label == "it" || labels.Contains(label)) labels.Add(label);
+          }
+        }
+        if (labels.Count == 0) "" else " (with " + string.Join("; ", labels) + ")"
+      }
+      def look(rest : list[string * ProofFact], before : list[string * ProofFact]) : option[string * ProofFact * list[string * ProofFact]]
+      {
+        match (rest)
+        {
+          | [] => None()
+          | ((label, ProofFact.Or(left, right)) as choice) :: after =>
+            def others = before.Rev() + after;
+            def first = impossible(left);
+            if (first != null)
+            {
+              steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + "; the first cannot hold"
+                        + reasons(first) + ", so " + right.ToString() + ".");
+              Some((label, right, others))
+            }
+            else
+            {
+              def second = impossible(right);
+              if (second != null)
+              {
+                steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + "; the second cannot hold"
+                          + reasons(second) + ", so " + left.ToString() + ".");
+                Some((label, left, others))
+              }
+              else look(after, choice :: before)
+            }
+          | choice :: after => look(after, choice :: before)
+        }
+      }
+      look(choices, [])
+    }
+
+    /// The opposite of a fact, pushed inside.
+    Negate(fact : ProofFact) : ProofFact
+    {
+      match (fact)
+      {
+        | Truth(value) => ProofFact.Truth(!value)
+        | Compare(op, left, right) =>
+          def flipped = match (op) { | "<" => ">=" | "<=" => ">" | ">" => "<=" | ">=" => "<" | "==" => "!=" | _ => "==" };
+          ProofFact.Compare(flipped, left, right)
+        | And(left, right) => ProofFact.Or(ProofFact.Not(left), ProofFact.Not(right))
+        | Or(left, right) => ProofFact.And(ProofFact.Not(left), ProofFact.Not(right))
+        | Not(inner) => inner
+        | NoMatchBefore(items, key, ending) =>
+          // (some element before `ending' equals `key': give it a name)
+          fresh++;
+          def at = ProofTerm.Name("some_index" + fresh.ToString());
+          ProofFact.And(ProofFact.And(ProofFact.Compare(">=", at, ProofTerm.Of(0)), ProofFact.Compare("<", at, ending)),
+                        ProofFact.Compare("==", ProofTerm.Read(items, at), key))
+      }
+    }
+
+    /// A comparison that reads an array after a write, as two cases: the read is at the written index, or elsewhere.
+    SplitWrite(op : string, left : ProofTerm, right : ProofTerm) : option[ProofFact]
+    {
+      match (FindWrite(left) ?? FindWrite(right))
+      {
+        | null => None()
+        | (ProofTerm.Read(ProofArray.Write(inner, position, value), index)) as read =>
+          def same = ProofFact.Compare(op, Replace(left, read, value), Replace(right, read, value));
+          def other = ProofTerm.Read(inner, index);
+          def different = ProofFact.Compare(op, Replace(left, read, other), Replace(right, read, other));
+          Some(ProofFact.Or(ProofFact.And(ProofFact.Compare("==", index, position), same),
+                            ProofFact.And(ProofFact.Compare("!=", index, position), different)))
+        | _ => None()
+      }
+    }
+
+    static FindWrite(term : ProofTerm) : ProofTerm
+    {
+      match (term)
+      {
+        | Read(ProofArray.Write(_, _, _), index) => FindWrite(index) ?? term
+        | Read(_, index) => FindWrite(index)
+        | Plus(left, right) | Minus(left, right) => FindWrite(left) ?? FindWrite(right)
+        | _ => null
+      }
+    }
+
+    static Replace(term : ProofTerm, target : ProofTerm, by : ProofTerm) : ProofTerm
+    {
+      if (ReferenceEquals(term, target)) by
+      else match (term)
+      {
+        | Plus(left, right) => ProofTerm.Plus(Replace(left, target, by), Replace(right, target, by))
+        | Minus(left, right) => ProofTerm.Minus(Replace(left, target, by), Replace(right, target, by))
+        | Read(items, index) => ProofTerm.Read(items, Replace(index, target, by))
+        | _ => term
+      }
+    }
+
+    /// Facts that hold for the array reads in play: each `no element ... equals' fact at each read of its array
+    /// (`if 0 <= t < ending then items[t] != key'), and two reads of one array at the same index are the same element.
+    Instances(atoms : list[Bound], universals : list[string * ProofFact], done : list[string]) : list[string * ProofFact]
+    {
+      def result = SCG.List();
+      def add(why : string, fact : ProofFact) : void
+      { unless (done.Contains(why) || result.Exists((other, _) => other == why)) result.Add((why, fact)) }
+      def names = SCG.SortedSet(System.StringComparer.Ordinal);
+      foreach (atom in atoms) foreach (name when reads.ContainsKey(name) in atom.Coefficients.Keys) _ = names.Add(name);
+      foreach ((label, fact) in universals)
+        match (fact)
+        {
+          | ProofFact.NoMatchBefore(items, key, ending) =>
+            def prefix = items.ToString() + "[";
+            foreach (name when name.StartsWith(prefix) in names)
+            {
+              def (_, index) = reads[name];
+              def outside = ProofFact.Or(ProofFact.Compare("<", index, ProofTerm.Of(0)), ProofFact.Compare(">=", index, ending));
+              add(label + " at index " + Pretty(index), ProofFact.Or(outside, ProofFact.Compare("!=", ProofTerm.Read(items, index), key)));
+            }
+          | _ => ()
+        }
+      def all = SCG.List(names);
+      for (mutable a = 0; a < all.Count; a++)
+        for (mutable b = a + 1; b < all.Count; b++)
+        {
+          def (first, i) = reads[all[a]];
+          def (second, j) = reads[all[b]];
+          when (first.ToString() == second.ToString())
+            add("reading " + first.ToString() + " at " + Pretty(i) + " and at " + Pretty(j) + " (the same index gives the same element)",
+                ProofFact.Or(ProofFact.Compare("!=", i, j), ProofFact.Compare("==", ProofTerm.Read(first, i), ProofTerm.Read(second, j))));
+        }
+      Nemerle.Collections.NList.FromArray(result.ToArray())
+    }
+
+    reads : SCG.Dictionary[string, ProofArray * ProofTerm] = SCG.Dictionary();
+
+    /// `left op right' as `sum <= bound' (whole numbers: `a < b' is `a - b <= -1').
+    Linear(op : string, left : ProofTerm, right : ProofTerm, label : string) : Bound
+    {
+      def sum = SCG.SortedDictionary(System.StringComparer.Ordinal);
+      mutable constant = BigInteger.Zero;
+      def add(term : ProofTerm, sign : BigInteger) : void
+      {
+        match (term)
+        {
+          | Number(value) => constant += sign * value
+          | Name(name) => put(name, sign)
+          | Plus(a, b) => add(a, sign); add(b, sign)
+          | Minus(a, b) => add(a, sign); add(b, -sign)
+          | Read(items, index) =>
+            def name = items.ToString() + "[" + Canonical(index) + "]";
+            reads[name] = (items, index);
+            put(name, sign)
+        }
+      }
+      and put(name : string, amount : BigInteger) : void
+      {
+        mutable known;
+        _ = sum.TryGetValue(name, out known);
+        def total = known + amount;
+        if (total.IsZero) _ = sum.Remove(name) else sum[name] = total;
+      }
+      // left - right compared with 0
+      def (lower, upper) = match (op) { | "<=" | "<" => (left, right) | _ => (right, left) };
+      add(lower, BigInteger.One);
+      add(upper, BigInteger.MinusOne);
+      def limit = -constant - (if (op == "<" || op == ">") BigInteger.One else BigInteger.Zero);
+      Tighten(Bound(sum, limit, label, []))
+    }
+
+    /// An index in a fixed form, so `a[i + 1]' and `a[1 + i]' are one read.
+    Canonical(index : ProofTerm) : string { Pretty(index) }
+
+    /// A sum written plainly: `i + 1', `2*i - j', `0'.
+    Pretty(index : ProofTerm) : string
+    {
+      def bound = Linear("<=", index, ProofTerm.Of(0), "");
+      def text = System.Text.StringBuilder();
+      def term(sign : int, magnitude : string) : void
+      {
+        if (text.Length == 0) _ = text.Append(if (sign < 0) "-" else "").Append(magnitude)
+        else _ = text.Append(if (sign < 0) " - " else " + ").Append(magnitude);
+      }
+      foreach (pair in bound.Coefficients)
+        term(pair.Value.Sign, (if (BigInteger.Abs(pair.Value).IsOne) "" else BigInteger.Abs(pair.Value).ToString() + "*") + pair.Key);
+      // (Linear moved the constant to the other side)
+      def constant = -bound.Limit;
+      unless (constant.IsZero && text.Length > 0) term(constant.Sign, BigInteger.Abs(constant).ToString());
+      text.ToString()
+    }
+
+    /// Divides by the common factor and rounds the bound down (sound for whole numbers).
+    static Tighten(bound : Bound) : Bound
+    {
+      mutable g = BigInteger.Zero;
+      foreach (pair in bound.Coefficients) g = BigInteger.GreatestCommonDivisor(g, pair.Value);
+      if (g <= BigInteger.One) bound
+      else
+      {
+        def divided = SCG.SortedDictionary(System.StringComparer.Ordinal);
+        foreach (pair in bound.Coefficients) divided[pair.Key] = pair.Value / g;
+        def floor = if (bound.Limit.Sign >= 0) bound.Limit / g else -((-bound.Limit + g - BigInteger.One) / g);
+        Bound(divided, floor, bound.Why, bound.Parents)
+      }
+    }
+
+    /// Removes names one by one; a bound with no names left and a negative limit (0 <= negative) is the contradiction.
+    Eliminate(atoms : list[Bound], steps : SCG.List[string], indent : string) : bool
+    {
+      mutable current = SCG.List(atoms);
+      mutable found : Bound = null;
+      mutable givenUp = false;
+      def check(bounds : SCG.List[Bound]) : Bound
+      {
+        mutable result = null;
+        foreach (b when b.Empty && b.Limit.Sign < 0 && result == null in bounds) result = b;
+        result
+      }
+      found = check(current);
+      def layers = SCG.List();
+      mutable complete = false;
+      while (found == null && !givenUp)
+      {
+        // the name with the fewest pairs to combine
+        def names = SCG.SortedSet(System.StringComparer.Ordinal);
+        foreach (b in current) foreach (name in b.Coefficients.Keys) _ = names.Add(name);
+        if (names.Count == 0) { givenUp = true; complete = true }
+        else
+        {
+          mutable best : string = null;
+          mutable bestCost = long.MaxValue;
+          foreach (name in names)
+          {
+            mutable up = 0L; mutable down = 0L;
+            foreach (b in current)
+            {
+              mutable c;
+              when (b.Coefficients.TryGetValue(name, out c)) { if (c.Sign > 0) up += 1 else down += 1 }
+            }
+            def cost = up * down - up - down;
+            when (cost < bestCost) { bestCost = cost; best = name }
+          }
+          layers.Add((best, SCG.List(current)));
+          def next = SCG.List();
+          def ups = SCG.List(); def downs = SCG.List();
+          foreach (b in current)
+          {
+            mutable c;
+            if (!b.Coefficients.TryGetValue(best, out c)) next.Add(b)
+            else if (c.Sign > 0) ups.Add(b) else downs.Add(b);
+          }
+          foreach (u in ups)
+            foreach (d in downs)
+            {
+              def cu = u.Coefficients[best]; def cd = -d.Coefficients[best];
+              def sum = SCG.SortedDictionary(System.StringComparer.Ordinal);
+              def put(name : string, amount : BigInteger) : void
+              {
+                mutable known;
+                _ = sum.TryGetValue(name, out known);
+                def total = known + amount;
+                if (total.IsZero) _ = sum.Remove(name) else sum[name] = total;
+              }
+              foreach (pair in u.Coefficients) put(pair.Key, pair.Value * cd);
+              foreach (pair in d.Coefficients) put(pair.Key, pair.Value * cu);
+              def why = if (cu.IsOne && cd.IsOne) "adding them to remove " + best
+                        else "adding " + cd.ToString() + " times the first and " + cu.ToString() + " times the second to remove " + best;
+              next.Add(Tighten(Bound(sum, u.Limit * cd + d.Limit * cu, why, [u, d])));
+            }
+          // (a bound already implied by another with the same names is dropped)
+          def kept = SCG.Dictionary();
+          foreach (b in next)
+          {
+            def key = b.ToString().Split(" <= ")[0];
+            mutable other;
+            when (!kept.TryGetValue(key, out other) || b.Limit < other.Limit) kept[key] = b;
+          }
+          current = SCG.List(kept.Values);
+          if (current.Count > Limit) givenUp = true else found = check(current);
+        }
+      }
+      when (found != null) Explain(found, steps, indent);
+      when (found == null && complete) Open = layers;
+      found != null
+    }
+
+    /// The chain of bounds that gives the contradiction, from the facts to the false one.
+    static Explain(last : Bound, steps : SCG.List[string], indent : string) : void
+    {
+      mutable count = 0;
+      def numbers = SCG.Dictionary.[Bound, int](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+      def number(bound : Bound) : string { numbers[bound].ToString() }
+      def visit(bound : Bound) : void
+      {
+        unless (numbers.ContainsKey(bound))
+        {
+          foreach (parent in bound.Parents) visit(parent);
+          count++;
+          numbers[bound] = count;
+          match (bound.Parents)
+          {
+            | [] => steps.Add(indent + "(" + count.ToString() + ") " + bound.ToString() + ", from " + bound.Why + ".")
+            | [a, b] =>
+              steps.Add(indent + "(" + count.ToString() + ") " + bound.ToString() + ", " + bound.Why
+                        + " in (" + number(a) + ") and (" + number(b) + ").")
+            | _ => ()
+          }
+        }
+      }
+      visit(last);
+      steps.Add(indent + "So 0 <= " + last.Limit.ToString() + ", which is false: the opposite cannot hold.");
+    }
+  }
+}
+
+/// Reads a fact in the form the proof reports write it (and Lean reads): `(x0 + 1)', `a ≤ b ∧ b < c', `¬ (p)',
+/// `(array_data0 i)' for an element, `(writeArray d p v)' for replaced contents, `(NoMatchBefore d k e)'. A name
+/// that starts with `array_data' stands for an array's contents.
+internal module ProofText
+{
+  public Parse(text : string) : ProofFact
+  {
+    def reader = Reader(text);
+    def fact = reader.Disjunction();
+    reader.End();
+    fact
+  }
+
+  sealed class Reader
+  {
+    tokens : SCG.List[string] = SCG.List();
+    mutable at : int;
+
+    public this(text : string)
+    {
+      mutable i = 0;
+      while (i < text.Length)
+      {
+        def c = text[i];
+        if (char.IsWhiteSpace(c)) i += 1
+        else if (char.IsLetter(c) || c == '_')
+        {
+          def start = i;
+          while (i < text.Length && (char.IsLetterOrDigit(text[i]) || text[i] == '_')) i++;
+          tokens.Add(text.Substring(start, i - start));
+        }
+        else if (char.IsDigit(c))
+        {
+          def start = i;
+          while (i < text.Length && char.IsDigit(text[i])) i++;
+          tokens.Add(text.Substring(start, i - start));
+        }
+        else
+        {
+          def two = if (i + 1 < text.Length) text.Substring(i, 2) else "";
+          if (two == "<=" || two == ">=" || two == "!=" || two == "==" || two == "&&" || two == "||")
+          { tokens.Add(two); i += 2 }
+          else { tokens.Add(c.ToString()); i++ }
+        }
+      }
+    }
+
+    Peek : string { get { if (at < tokens.Count) tokens[at] else "" } }
+    Take() : string { def t = Peek; at++; t }
+    Expect(token : string) : void { unless (Take() == token) throw System.FormatException("expected " + token + " in a proof fact") }
+    public End() : void { unless (at == tokens.Count) throw System.FormatException("unexpected " + Peek + " in a proof fact") }
+
+    public Disjunction() : ProofFact
+    {
+      mutable left = Conjunction();
+      while (Peek == "∨" || Peek == "||") { _ = Take(); left = ProofFact.Or(left, Conjunction()) }
+      left
+    }
+
+    Conjunction() : ProofFact
+    {
+      mutable left = Negation();
+      while (Peek == "∧" || Peek == "&&") { _ = Take(); left = ProofFact.And(left, Negation()) }
+      left
+    }
+
+    Negation() : ProofFact
+    {
+      if (Peek == "¬" || Peek == "not") { _ = Take(); ProofFact.Not(Negation()) }
+      else if (Peek == "True") { _ = Take(); ProofFact.Truth(true) }
+      else if (Peek == "False") { _ = Take(); ProofFact.Truth(false) }
+      else if (Peek == "(" && at + 1 < tokens.Count && tokens[at + 1] == "NoMatchBefore")
+      {
+        _ = Take(); _ = Take();
+        def items = Contents();
+        def key = Atom();
+        def ending = Atom();
+        Expect(")");
+        ProofFact.NoMatchBefore(items, key, ending)
+      }
+      else if (Peek == "(" && IsFactGroup(at))
+      {
+        _ = Take();
+        def inner = Disjunction();
+        Expect(")");
+        inner
+      }
+      else
+      {
+        def left = Sum();
+        def op = Take();
+        def normal = match (op) { | "≤" => "<=" | "≥" => ">=" | "=" | "==" => "==" | "≠" => "!=" | other => other };
+        unless (["<", "<=", ">", ">=", "==", "!="].Contains(normal)) throw System.FormatException("expected a comparison in a proof fact, not " + op);
+        ProofFact.Compare(normal, left, Sum())
+      }
+    }
+
+    /// `(' that opens a fact (it holds a comparison or a connective at its own depth) rather than a number.
+    IsFactGroup(start : int) : bool
+    {
+      when (start + 1 < tokens.Count && tokens[start + 1] == "(" && IsFactGroup(start + 1)) return true;
+      mutable depth = 0;
+      mutable i = start;
+      mutable result = false;
+      mutable finished = false;
+      while (!finished && i < tokens.Count)
+      {
+        def t = tokens[i];
+        when (t == "(") depth++;
+        when (t == ")") { depth--; when (depth == 0) finished = true }
+        when (depth == 1 && ["≤", "≥", "<", ">", "=", "≠", "<=", ">=", "==", "!=", "∧", "∨", "¬", "&&", "||"].Contains(t))
+        { result = true; finished = true }
+        when (depth == 1 && i == start + 1 && t == "NoMatchBefore") { result = true; finished = true }
+        i++;
+      }
+      result
+    }
+
+    Sum() : ProofTerm
+    {
+      mutable left = Atom();
+      while (Peek == "+" || Peek == "-")
+        left = if (Take() == "+") ProofTerm.Plus(left, Atom()) else ProofTerm.Minus(left, Atom());
+      left
+    }
+
+    Atom() : ProofTerm
+    {
+      def t = Take();
+      if (t == "-" && Peek.Length > 0 && char.IsDigit(Peek[0])) ProofTerm.Number(-BigInteger.Parse(Take()))
+      else if (t == "-") ProofTerm.Minus(ProofTerm.Of(0), Atom())
+      else if (t.Length > 0 && char.IsDigit(t[0])) ProofTerm.Number(BigInteger.Parse(t))
+      else if (t == "(")
+      {
+        // a number in parentheses, or an element read `(contents index)'
+        if (Peek == "writeArray" || Peek == "(" && IsContents() || Peek.StartsWith("array_data"))
+        {
+          def items = Contents();
+          def index = Atom();
+          Expect(")");
+          ProofTerm.Read(items, index)
+        }
+        else
+        {
+          def inner = Sum();
+          Expect(")");
+          inner
+        }
+      }
+      else if (t.Length > 0 && (char.IsLetter(t[0]) || t[0] == '_')) ProofTerm.Name(t)
+      else throw System.FormatException("unexpected " + t + " in a proof term")
+    }
+
+    IsContents() : bool { at + 1 < tokens.Count && tokens[at + 1] == "writeArray" }
+
+    /// Array contents: a name, or `(writeArray contents position value)'.
+    Contents() : ProofArray
+    {
+      if (Peek == "(" && IsContents())
+      {
+        _ = Take(); _ = Take();
+        def inner = Contents();
+        def position = Atom();
+        def value = Atom();
+        Expect(")");
+        ProofArray.Write(inner, position, value)
+      }
+      else if (Peek == "writeArray")
+      {
+        _ = Take();
+        def inner = Contents();
+        def position = Atom();
+        def value = Atom();
+        ProofArray.Write(inner, position, value)
+      }
+      else
+      {
+        def name = Take();
+        unless (name.StartsWith("array_data")) throw System.FormatException("expected array contents, not " + name);
+        ProofArray.Base(name)
+      }
+    }
+  }
+}
