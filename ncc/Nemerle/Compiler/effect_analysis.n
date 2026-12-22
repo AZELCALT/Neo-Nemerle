@@ -199,6 +199,7 @@ internal sealed class EffectAnalysis
   mutable dropRequires : bool;
   mutable guardedCalls : bool;
   guarded : SCG.Dictionary[IMethod,EffectSet] = SCG.Dictionary();
+  escapedEffects : SCG.HashSet[string] = SCG.HashSet();
   guarding : SCG.HashSet[IMethod] = SCG.HashSet();
   private this(manager : ManagerClass)
   { this.manager=manager; foreach(name in names) universe.Add(name); }
@@ -2630,8 +2631,32 @@ internal sealed class EffectAnalysis
     {
       // An opaque CLR call may invoke callable arguments. Their effects do not
       // disappear at that boundary merely because the host API has no scheme.
-      def result=Evaluate(EffectTerm.Atom("IO"));
-      foreach(argument in arguments) result.Include(Evaluate(argument));
+      // (a law of the library: its array combinators only call the functions they are given)
+      def result=if(Nemerle.Compiler.library_laws.LibraryLaws.CallsOnly(method)) EffectSet() else Evaluate(EffectTerm.Atom("IO"));
+      def compiled = !(method.DeclaringType is Nemerle.Compiler.type_builder.TypeBuilder);
+      def formal=method.GetParameters();
+      mutable at=0;
+      foreach(argument in arguments)
+      {
+        def effect=Evaluate(argument);
+        // (only a function the compiled code is given to call: the parameter has a function or delegate type)
+        def parameter=if(at<formal.Length) formal.Nth(at) else null;
+        at++;
+        // (and a function made here: a lambda, a local function or a method; a parameter passed on is its callers' to check)
+        def called=parameter!=null && (IsCallable(parameter.Type) || parameter.Type.TypeInfo!=null && parameter.Type.TypeInfo.IsDelegate)
+          && (argument is EffectTerm.Local || argument is EffectTerm.Invoke);
+        // A function given to compiled code is called by it as a plain function: an algebraic effect performed there
+        // runs on its own and cannot reach a handler outside (the compiled frame cannot be suspended or resumed).
+        foreach(name in effect.Names)
+          when(compiled && called && operationTypes.ContainsKey(name))
+          {
+            def place=if(callSite==Location.Default) method.Location else callSite;
+            when(lock(escapedEffects) escapedEffects.Add(name+"@"+place.ToString()))
+              Message.Error(place,"the " + name + " effect is performed in a function given to " + method.DeclaringType.FullName + "."
+                + method.Name + ", compiled code that calls it as a plain function: a handler outside cannot be reached from there, so handle the effect inside the function");
+          }
+        result.Include(effect);
+      }
       mutable index=0;
       foreach(parameter in method.GetParameters())
       {
@@ -2642,7 +2667,21 @@ internal sealed class EffectAnalysis
     }
   }
 
+  /// (the place of the innermost located term being evaluated: the call a callee's effect is counted for)
+  mutable callSite : Location;
+
   Evaluate(term : EffectTerm) : EffectSet
+  {
+    if(term.HasLocation)
+    {
+      def outer=callSite;
+      callSite=term.At;
+      try EvaluateHere(term) finally callSite=outer
+    }
+    else EvaluateHere(term)
+  }
+
+  EvaluateHere(term : EffectTerm) : EffectSet
   {
     def result=match(term)
     {

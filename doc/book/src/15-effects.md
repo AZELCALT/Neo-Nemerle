@@ -764,6 +764,15 @@ A raw CLR by-reference parameter, a stack-only value, and a struct receiver's
 ordinary wrapper that resolves the effects before returning. Resumable
 construction remains unfinished. Ordinary constructors can call such wrappers.
 
+A function given to compiled code, such as `List.ForEach` or `Array.Sort`, is
+called by that code as a plain function. The compiled frame cannot be suspended
+or resumed, so an operation performed inside the function cannot reach a
+handler outside the call. The compiler reports it at the call, and the handler
+then belongs inside the function. The array combinators of `Nemerle.Collections`
+(`ForAll`, `Exists`, `Map`, `Fold`, `FoldI`, `Iter`, `IterI`) are compiled code
+too. Their effects are exactly those of the function they are given: with a
+pure function, the call is pure, not `IO`.
+
 See [the facilities status](14-language-facilities.md) for the current validation
 record. These boundaries do not require annotations on every ordinary function:
 inference remains the default.

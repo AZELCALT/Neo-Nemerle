@@ -48,6 +48,12 @@ cases = [
     ('region-io', r'Answer():int \ {} {region {def scratch=array[42];System.Console.WriteLine(scratch[0]);scratch[0]}}', None, 'declared effect'),
     ('source-handler-once', r'effect Ask {def ask():int;} Answer():int \ {} {handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(41)}} System.Console.WriteLine(Answer());', '42', None),
     ('source-handler-multishot', r'effect Ask {def ask():int;} Answer():int \ {} {handle {perform Ask.ask()+1} with {Ask.ask(resume)=>resume(1)+resume(2)}} System.Console.WriteLine(Answer());', '5', None),
+    # (a law of the library: its array combinators have exactly the effects of the functions they are given)
+    ('combinator-pure', r'using Nemerle.Collections; Answer(a:array[int]):int \ {} {if (a.:ForAll(x => x > 0)) a.:Fold(0, (x, acc) => acc + x) else 0} System.Console.WriteLine(Answer(array[20, 22]));', '42', None),
+    ('combinator-io', r'using Nemerle.Collections; Answer(a:array[int]):bool \ {} {a.:ForAll(x => {System.Console.WriteLine(x); x > 0})}', None, 'does not match inferred {IO}'),
+    # (a function given to compiled code is called as a plain function: its algebraic effects cannot reach a handler outside)
+    ('combinator-handler-outside', r'using Nemerle.Collections; effect Ask {def ask():int;} Answer():int {handle {array[1, 2].:Fold(0, (x, acc) => acc + x * perform Ask.ask())} with {Ask.ask(resume)=>resume(14)}} System.Console.WriteLine(Answer());', None, 'performed in a function given to Nemerle.Collections.NCollectionsExtensions.Fold'),
+    ('combinator-handler-inside', r'using Nemerle.Collections; effect Ask {def ask():int;} Answer():int \ {} {array[1, 2].:Fold(0, (x, acc) => acc + x * handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(14)})} System.Console.WriteLine(Answer());', '42', None),
     ('source-handler-arguments', r'effect Read {def value(seed:int):int;} Answer():int \ {} {handle {perform Read.value(40)+1} with {Read.value(seed,resume)=>resume(seed+1)}} System.Console.WriteLine(Answer());', '42', None),
     ('source-handler-call-chain', r'effect Ask {def ask():int;} Read():int {perform Ask.ask()} Next():int {Read()+1} Answer():int \ {} {handle {Next()} with {Ask.ask(resume)=>resume(41)}} System.Console.WriteLine(Answer());', '42', None),
     ('source-handler-nested', r'effect Ask {def ask():int;} Answer():int \ {} {handle {handle {perform Ask.ask()} with {Ask.ask(resume)=>resume(perform Ask.ask())}} with {Ask.ask(resume)=>resume(42)}} System.Console.WriteLine(Answer());', '42', None),
