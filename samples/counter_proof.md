@@ -228,6 +228,16 @@ checks that the call binds to that method. The proof checks the callee's
 precondition and the callee's body before accepting the call summary for
 that run. A callee with no exported proof contract cannot supply facts.
 
+## Calls that change nothing
+
+A statement may call a method without a contract when the ownership
+checker knows that the method changes neither its object nor anything it
+is given, through its own assignments or any method it calls: a helper
+that only reads a shared borrow and prints, or `System.Console.WriteLine`.
+Every field and element keeps its value across the call, and the trace
+says why. The call's integer arguments are still checked for overflow and
+bounds. A callee that writes needs a contract of its own.
+
 ## Contracts in ordinary builds
 
 A plain `ncc` build records method and parameter requirements and method

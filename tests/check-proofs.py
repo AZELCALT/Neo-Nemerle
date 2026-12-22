@@ -78,7 +78,33 @@ Bump(counter[WriteCounter] : Counter, limit : int, wide : int) : void \\ {IO, St
   if (wide > 0) { mutable step = 2; step = step - 1; counter.Count = counter.Count + step; }
   else { mutable step = 1; counter.Count = counter.Count + step; }
 }
-''', 7, 'step_2 = 1')]
+''', 7, 'step_2 = 1'),
+         # (the ownership checker's fact that a method writes nothing it is given: calls to it keep every field)
+         ('ownership_feed', '''rule WriteCounter { exclusive; }
+rule ReadCounter { shared; }
+
+sealed class Counter
+{
+  public mutable Count : int;
+}
+
+Report(counter[ReadCounter] : Counter, note : int) : void \\ {IO, State}
+{
+  System.Console.WriteLine(counter.Count);
+  System.Console.WriteLine(note);
+}
+
+Bump(counter[WriteCounter] : Counter, spare[ReadCounter] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < limit,
+   writes counter.Count,
+   ensures counter.Count == old(counter.Count) + 1 && spare.Count == old(spare.Count)]
+{
+  Report(spare, spare.Count);
+  System.Console.WriteLine(counter.Count);
+  counter.Count = counter.Count + 1;
+  Report(counter, limit - counter.Count);
+}
+''', 4, 'Report changes no field or element (ownership: it writes nothing it is given)')]
 for name, text, count, bound in TYPED:
     source = work / (name + '.n')
     source.write_text(text, encoding='utf-8')
@@ -88,6 +114,32 @@ for name, text, count, bound in TYPED:
     rejected = lean(directory) if ok else None
     check(f'{name}: {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
           ok and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
+
+# a callee that writes and has no contract is not taken as unchanging
+source = work / 'writer_feed.n'
+source.write_text('''rule WriteCounter { exclusive; }
+
+sealed class Counter
+{
+  public mutable Count : int;
+}
+
+Clear(counter[WriteCounter] : Counter) : void \\ State
+{
+  counter.Count = 0;
+}
+
+Bump(counter[WriteCounter] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < limit,
+   writes counter.Count,
+   ensures counter.Count == old(counter.Count) + 1]
+{
+  counter.Count = counter.Count + 1;
+  Clear(counter);
+}
+''', encoding='utf-8')
+code, out, directory = ncc('writer_feed', [source])
+check('a writing callee without a contract is refused', code != 0 and 'Clear needs an exported state contract' in out, out[-2000:])
 
 # broken variants: (name, sample, change, the obligations that fail, a part of the counterexample)
 BROKEN = [
