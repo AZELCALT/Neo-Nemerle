@@ -1036,13 +1036,18 @@ internal sealed class OwnershipChecker
     when (policies.ContainsKey(local)) Message.Hint(policies[local].Location, "ownership policy is declared here");
   }
 
+  /// Index keys the enclosing conditions prove different (`when (i != j)', `requires i < j').
+  mutable distinctIndices : list[string*string]=[];
+  KnownDistinct(a : string, b : string) : bool
+  { distinctIndices.Exists((x,y)=>x==a && y==b || x==b && y==a) }
+
   OverlappingLoan(loans : SCG.HashSet[LocalValue], path : list[string]) : bool
   {
     foreach(loan in loans)
     {
       mutable state : OwnershipState=null;
       when(path==null || !facts.TryGetValue(loan,out state) || state.SourcePath==null
-        || Nemerle.Compiler.ownership_places.OwnershipPlace.Overlap(path,state.SourcePath)) return true;
+        || Nemerle.Compiler.ownership_places.OwnershipPlace.Overlap(path,state.SourcePath,KnownDistinct)) return true;
     }
     false
   }
@@ -1157,8 +1162,15 @@ internal sealed class OwnershipChecker
         Error(local, location, if ((state.Availability & 4) != 0) "not initialized on every path" else "moved on at least one path");
       when(whole && state.Policy.Mode=="owned" && state.MovedPaths.Count>0)
         Error(local,location,"the value is partially moved; access a remaining field or restore the moved fields");
-      when (OverlappingLoan(state.Writers,path)) Error(local, location, "an exclusive borrow is still active");
-      when (write && OverlappingLoan(state.Readers,path)) Error(local, location, "a shared borrow is still active");
+      def indexed=path!=null && path.Exists(part=>part.StartsWith("["));
+      def splitHint()
+      {
+        when(indexed)
+          Message.Hint(location,"two elements of one array are borrowed together only when their indices are known to differ: "
+            + "constants, `i' and `i + 1', or a condition on the way (`when (i != j)', `requires i < j') over immutable indices");
+      }
+      when (OverlappingLoan(state.Writers,path)) { Error(local, location, "an exclusive borrow is still active"); splitHint() }
+      when (write && OverlappingLoan(state.Readers,path)) { Error(local, location, "a shared borrow is still active"); splitHint() }
       when (write && state.Policy.Mode == "shared") Error(local, location, "a shared borrow is read-only");
       when (write && state.Policy.Mode == "immutable") Error(local, location, "an immutable binding is read-only");
     }
@@ -2045,8 +2057,15 @@ internal sealed class OwnershipChecker
           Visit(condition);
           def before = CopyFacts();
           def entered = reachable;
+          // (what the condition proves about index keys holds in its branch, and after it when the other one leaves)
+          def known = distinctIndices;
+          def holds = Nemerle.Compiler.ownership_places.OwnershipPlace.DistinctFacts(condition, true);
+          def fails = Nemerle.Compiler.ownership_places.OwnershipPlace.DistinctFacts(condition, false);
+          distinctIndices = holds + known;
           Visit(yes); def after = CopyFacts(); def yesReturns = reachable;
+          distinctIndices = fails + known;
           facts = before; reachable = entered; Visit(no); def noReturns = reachable;
+          distinctIndices = if (yesReturns && !noReturns) holds + known else if (noReturns && !yesReturns) fails + known else known;
           if (yesReturns && noReturns) Join(after, CopyFacts());
           else when (yesReturns) facts = after;
           reachable = yesReturns || noReturns;
@@ -2220,7 +2239,8 @@ internal sealed class OwnershipChecker
               {
                 def exclusive=callPolicy.Mode=="exclusive";
                 RuleAllows(source,argument.expr.Location,"lend");
-                Access(source,argument.expr.Location,exclusive);
+                // (an element or a field: only loans of an overlapping place conflict)
+                Access(source,argument.expr.Location,exclusive,path=if(argumentPlace!=null && !argumentPlace.Path.IsEmpty) argumentPlace.Path else null);
                 when(exclusive && state.Policy.Mode=="shared")
                   Error(source,argument.expr.Location,"an exclusive borrow cannot be made from a shared borrow");
                 when(exclusive && !state.Unique)
@@ -2395,10 +2415,25 @@ internal sealed class OwnershipChecker
           mutable before = CopyFacts();
           def entered = reachable;
           mutable merged : SCG.Dictionary[LocalValue, OwnershipState] = null;
+          // (`if'/`when' on a condition: what it proves about index keys holds in the branch it selects)
+          def known = distinctIndices;
+          def holds = Nemerle.Compiler.ownership_places.OwnershipPlace.DistinctFacts(subject, true);
+          def fails = Nemerle.Compiler.ownership_places.OwnershipPlace.DistinctFacts(subject, false);
+          mutable reached = [];
           foreach (branch in cases)
           {
             facts = CloneFacts(before);
             reachable = entered;
+            def selected = match (branch.patterns)
+            {
+              | [(Pattern.Literal(Literal.Bool(true)), TExpr.Literal(Literal.Bool(true)), [])] => holds
+              | [(Pattern.Literal(Literal.Bool(false)), TExpr.Literal(Literal.Bool(true)), [])] => fails
+              | [(Pattern.Wildcard, TExpr.Literal(Literal.Bool(true)), [])] =>
+                if (cases.Exists(other => other.patterns is [(Pattern.Literal(Literal.Bool(true)), _, _)])) fails
+                else if (cases.Exists(other => other.patterns is [(Pattern.Literal(Literal.Bool(false)), _, _)])) holds else []
+              | _ => []
+            };
+            distinctIndices = selected + known;
             foreach ((_, guard, bindings) in branch.patterns)
             {
               foreach ((_, initializer) in bindings) { Visit(initializer); Escape(initializer, false); }
@@ -2409,6 +2444,7 @@ internal sealed class OwnershipChecker
             def guarded = CopyFacts();
             Visit(branch.body);
             foreach(local in named) EndBinding(local);
+            when (reachable) reached ::= selected;
             when (reachable)
               if (merged == null) merged = CopyFacts();
               else { Join(merged, CopyFacts()); merged = CopyFacts(); }
@@ -2418,6 +2454,8 @@ internal sealed class OwnershipChecker
           }
           facts = if (merged == null) before else merged;
           reachable = merged != null;
+          // (when one branch alone goes on, what selected it holds after the match)
+          distinctIndices = match (reached) { | [only] => only + known | _ => known };
           node
         | TExpr.Try(protectedBody, handlers) =>
           def before = CopyFacts();

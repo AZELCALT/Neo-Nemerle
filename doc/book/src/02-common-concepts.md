@@ -1256,6 +1256,13 @@ its slot: it becomes a borrow of the array for its scope. An array holding
 borrows can't be returned or stored past their scope, and it needs an
 ownership-qualified binding of its own.
 
+Two elements of one array can be borrowed at the same time, even
+exclusively, when their indices are known to differ. That holds for two
+constants (`a[0]` and `a[1]`), for `a[i]` and `a[i + 1]`, and under a
+condition on the way, such as `when (i != j)`, the `else` of `if (i == j)`, a
+`when (i == j) throw ...` before the call, or `requires i < j`. The indices must
+be immutable. Otherwise the two borrows overlap, and the error says so.
+
 Any generic type's arguments take slot policies the same way:
 `List[File : Reader]` or `Dictionary[string, File : Owner]`. A generic method
 gets values of its type parameter only from its slots or its arguments. So a

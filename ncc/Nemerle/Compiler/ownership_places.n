@@ -17,7 +17,7 @@ internal sealed class OwnershipPlace
   public Field : IField;
   public this(root : LocalValue, receiver : TExpr, path : list[string], value : TExpr, field : IField=null)
   {Root=root;Receiver=receiver;Path=path;Value=value;Field=field;}
-  public Key : string {get {string.Join("/",Path.ToArray());}}
+  public Key : string {get {string.Join("/",Path.Map(part=>if(part.StartsWith("[@")) "[*]" else part).ToArray());}}
 
   public static From(expression : TExpr, receiver : LocalValue=null) : OwnershipPlace
   {
@@ -37,22 +37,107 @@ internal sealed class OwnershipPlace
         def parent=From(obj,receiver);
         if(parent==null) null else
         {
-          def suffix=indices.Map(index=>
-            match(Ownership.Strip(index))
-            { | TExpr.Literal(value) => "["+value.ToString()+"]" | _ => "[*]" });
+          def suffix=indices.Map(IndexKey);
           OwnershipPlace(parent.Root,obj,parent.Path+suffix,expression)
         }
       | _ => null
     }
   }
 
-  public static Overlap(left : list[string], right : list[string]) : bool
+  public static Overlap(left : list[string], right : list[string], distinct : string*string->bool=null) : bool
   {
     match(left,right)
     {
       | ([],_) | (_,[]) => true
       | (a::restA,b::restB) =>
-        (a==b || a=="[*]" && b.StartsWith("[") || b=="[*]" && a.StartsWith("[")) && Overlap(restA,restB)
+        def index=a.StartsWith("[") && b.StartsWith("[");
+        (a==b || index && !Distinct(a,b) && (distinct==null || !distinct(a,b))) && Overlap(restA,restB,distinct)
+    }
+  }
+
+  /// The key of an array index: `[3]' a constant, `[@id]' an immutable local, `[@id+k]' one plus a constant, `[*]'
+  /// anything else (it may be any index).
+  public static IndexKey(index : TExpr) : string
+  {
+    def local(value : TExpr) : LocalValue
+    { match(Ownership.Strip(value)) { | TExpr.LocalRef(v) when !v.IsMutable => v | _ => null } }
+    def constant(value : TExpr) : option[long]
+    { match(Ownership.Strip(value)) { | TExpr.Literal(Literal.Integer as integer) => integer.AsLong | _ => None() } }
+    match(Ownership.Strip(index))
+    {
+      | TExpr.Literal(value) => "["+value.ToString()+"]"
+      | TExpr.Call(function,[left,right],_) when local(left.expr)!=null && constant(right.expr).IsSome
+          && (Operator(function)=="+" || Operator(function)=="-") =>
+        def k=constant(right.expr).Value;
+        def offset=if(Operator(function)=="+") k else -k;
+        "[@"+local(left.expr).Id.ToString()+(if(offset==0) "" else if(offset>0) "+"+offset.ToString() else offset.ToString())+"]"
+      | _ when local(index)!=null => "[@"+local(index).Id.ToString()+"]"
+      | _ => "[*]"
+    }
+  }
+
+  /// A built-in operator's name without its signedness suffix (`<' for `<.s'), or null.
+  public static Operator(function : TExpr) : string
+  {
+    def name=match(Ownership.Strip(function))
+    {
+      | TExpr.OpCode(name) => name
+      | TExpr.StaticRef(_,callee is IMethod,_) => match(callee.BuiltinKind) { | BuiltinMethodKind.OpCode(name,_) => name | _ => null }
+      | _ => null
+    };
+    if(name==null) null else { def dot=name.IndexOf('.'); if(dot>0) name.Substring(0,dot) else name }
+  }
+
+  /// Whether two index keys are different indices whatever the values: two constants, or one local with two offsets.
+  public static Distinct(a : string, b : string) : bool
+  {
+    def split(key : string) : string*long
+    {
+      def body=key.Substring(1,key.Length-2);
+      if(!body.StartsWith("@")) (null,0L)
+      else
+      {
+        def at=body.IndexOfAny(array['+','-'],1);
+        if(at<0) (body,0L) else (body.Substring(0,at),long.Parse(body.Substring(at)))
+      }
+    }
+    when(a=="[*]" || b=="[*]" || a==b) return false;
+    def (baseA,offsetA)=split(a);
+    def (baseB,offsetB)=split(b);
+    if(baseA==null && baseB==null) true else baseA!=null && baseA==baseB && offsetA!=offsetB
+  }
+
+  /// The index keys a condition proves different when it holds (`positive') or fails: `i != j', `i < j',
+  /// `!(i == j)', and conjunctions of them.
+  public static DistinctFacts(condition : TExpr, positive : bool) : list[string*string]
+  {
+    match(Ownership.Strip(condition))
+    {
+      | TExpr.If(left,right,TExpr.Literal(Literal.Bool(false)),_,_) when positive => DistinctFacts(left,true)+DistinctFacts(right,true)
+      | TExpr.If(left,TExpr.Literal(Literal.Bool(true)),right,_,_) when !positive => DistinctFacts(left,false)+DistinctFacts(right,false)
+      // (`a && b' and `a || b' typed as a match on `a')
+      | TExpr.Match(left,cases) =>
+        def body(pattern : Pattern -> bool) : TExpr
+        {
+          match(cases.Find(branch=>match(branch.patterns) { | [(p,TExpr.Literal(Literal.Bool(true)),[])] => pattern(p) | _ => false }))
+          { | Some(branch) => Ownership.Strip(branch.body) | _ => null }
+        }
+        def yes=body(p=>p is Pattern.Literal(Literal.Bool(true)));
+        def no=body(p=>p is Pattern.Wildcard || p is Pattern.Literal(Literal.Bool(false)));
+        match((yes,no))
+        {
+          | (right,TExpr.Literal(Literal.Bool(false))) when positive && right!=null => DistinctFacts(left,true)+DistinctFacts(right,true)
+          | (TExpr.Literal(Literal.Bool(true)),right) when !positive && right!=null => DistinctFacts(left,false)+DistinctFacts(right,false)
+          | _ => []
+        }
+      | TExpr.Call(function,[value],_) when Operator(function)=="!" || Operator(function)=="bool!" => DistinctFacts(value.expr,!positive)
+      | TExpr.Call(function,[left,right],_) =>
+        def op=Operator(function);
+        def proves=if(positive) ["!=","<",">"].Contains(op) else ["==","<=",">="].Contains(op);
+        def a=IndexKey(left.expr);
+        def b=IndexKey(right.expr);
+        if(proves && a!="[*]" && b!="[*]") [(a,b)] else []
+      | _ => []
     }
   }
 
