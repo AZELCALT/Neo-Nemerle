@@ -53,6 +53,9 @@ CASES = [
     ('interface-borrow','interface I { Go(x[Reader]:array[int]):int \\ One+State; } class A : I { public Go(x[Reader]:array[int]):int \\ One+State { def n=perform One.one(); x[0]+n } } def i:I=A(); W(handle {i.Go(array[40])} with {One.one(resume[Owner])=>resume(2)});','42'),
     ('override-owned','abstract class B { public abstract Go():int \\ One+IO; } class A : B { public override Go():int \\ One+IO { '+F+'def n=perform One.one(); file.Read(n) } } def i:B=A(); W(handle {i.Go()} with {One.one(resume[Owner])=>resume(1)});','a read|a closed|1'),
     ('override','abstract class B { public abstract Go():int; } class A : B { public override Go():int { '+F+'def n=perform One.one(); file.Read(n) } } def i:B=A(); W(handle {i.Go()} with {One.one(resume)=>resume(1)+resume(2)});','!cannot know'),
+    # (a function value bound once to a lambda: its calls are followed to the handlers around them)
+    ('bound-lambda-plain','G():int { handle { '+F+'def f=()=>perform One.one(); def n=f(); file.Read(n) } with {One.one(resume)=>resume(1)+resume(2)} } W(G());','!plain `resume'),
+    ('bound-lambda-owned','G():int { handle { '+F+'def f=()=>perform One.one(); def n=f(); file.Read(n) } with {One.one(resume[Owner])=>resume(1)} } W(G());','a read|a closed|1'),
     ('value-lambda','Run(f:void->int):int { handle { f() } with { One.one(resume)=>resume(1)+resume(2) } } W(Run(()=>{ '+F+'def n=perform One.one(); file.Read(n) }));','!function value'),
     ('value-method','Run(f:void->int):int { handle { f() } with { One.one(resume)=>resume(1)+resume(2) } } W(Run(Work));','!cannot know'),
     ('value-local','Run(f:void->int):int { handle { f() } with { One.one(resume)=>resume(1)+resume(2) } } C():int { def g():int { '+F+'def n=perform One.one(); file.Read(n) } Run(g) } W(C());','!function value'),

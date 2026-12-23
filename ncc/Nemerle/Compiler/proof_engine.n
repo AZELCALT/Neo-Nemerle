@@ -185,15 +185,40 @@ internal module ProofEngine
             }
             if (head == "forall") "(Every " + length + " (fun " + index + " => " + body + "))"
             else "(¬ (Every " + length + " (fun " + index + " => ¬ (" + body + "))))"
+          // (an `if' that is a fact, as in a combinator's function: either branch under its condition)
+          | "if" when IsFact(node[2]) && IsFact(node[3]) =>
+            def condition = Encode(node[1], bindings, arithmetic, accesses, guards);
+            def yes = Encode(node[2], bindings, arithmetic, accesses, guards + [condition]);
+            def no = Encode(node[3], bindings, arithmetic, accesses, guards + ["¬ (" + condition + ")"]);
+            "((" + condition + " ∧ " + yes + ") ∨ (¬ (" + condition + ") ∧ " + no + "))"
           | "call" | "if" => throw ProofError(head + " requires a tail position in this proof fragment")
           | op =>
             def left = Encode(node[1], bindings, arithmetic, accesses, guards);
             def rightGuards = if (op == "&&") guards + [left] else if (op == "||") guards + ["¬ (" + left + ")"] else guards;
             def right = Encode(node[2], bindings, arithmetic, accesses, rightGuards);
             def term = "(" + left + " " + LeanOp(op) + " " + right + ")";
-            when (op == "+" || op == "-") arithmetic.Add(term);
+            // (arithmetic is checked only where it is evaluated: the right side of `&&' only when the left holds)
+            when (op == "+" || op == "-" || op == "*")
+              arithmetic.Add(if (guards.IsEmpty) term else "@when " + string.Join(" ∧ ", guards.Map(g => "(" + g + ")").ToArray()) + " @then " + term);
             term
         }
+    }
+  }
+
+  /// Whether an encoded expression is a fact (a comparison, a connective, a quantifier) rather than a number.
+  internal IsFact(node : JsonElement) : bool
+  {
+    match (node.ValueKind)
+    {
+      | JsonValueKind.True | JsonValueKind.False => true
+      | JsonValueKind.Array when node.GetArrayLength() > 0 && node[0].ValueKind == JsonValueKind.String =>
+        match (Head(node))
+        {
+          | "<" | "<=" | ">" | ">=" | "==" | "!=" | "&&" | "||" | "!" | "forall" | "exists" | "prefix" => true
+          | "if" => IsFact(node[2]) && IsFact(node[3])
+          | _ => false
+        }
+      | _ => false
     }
   }
 
@@ -418,7 +443,13 @@ sealed class Collector
     if (term.StartsWith("@every "))
     {
       def parts = term.Split(array[' '], 4);
-      "(Every " + parts[1] + " (fun " + parts[2] + " => " + Inside(parts[3], lower, upper) + "))"
+      "(Every " + parts[1] + " (fun " + parts[2] + " => " + Fits(parts[3]) + "))"
+    }
+    // (arithmetic evaluated only under a condition: it must fit when the condition holds)
+    else if (term.StartsWith("@when "))
+    {
+      def at = term.IndexOf(" @then ");
+      "(¬ (" + term.Substring(6, at - 6) + ") ∨ (" + Fits(term.Substring(at + 7)) + "))"
     }
     else Inside(term, lower, upper)
   }
@@ -531,8 +562,17 @@ sealed class Collector
     foreach (precondition in method["requires"].EnumerateArray())
     {
       def arithmetic = SCG.List();
-      def condition = ProofEngine.Encode(precondition, bindings, arithmetic, null, []);
-      when (arithmetic.Count > 0) throw ProofError("arithmetic inside a requires clause is outside this proof fragment");
+      def accesses = SCG.List();
+      def condition = ProofEngine.Encode(precondition, bindings, arithmetic, accesses, []);
+      // (the clause is checked at entry: had its arithmetic overflowed or a read been outside its array, the check
+      // would have thrown before the body, so in the body they did not)
+      foreach (term in arithmetic) { def fits = Fits(term); assumptions.Add(fits); Trace.Add("fact   " + fits + " (the requires clause was evaluated)") }
+      foreach ((guards, bound) in accesses)
+      {
+        def inside = if (guards.IsEmpty) bound else "(¬ (" + string.Join(" ∧ ", guards.Map(g => "(" + g + ")").ToArray()) + ") ∨ (" + bound + "))";
+        assumptions.Add(inside);
+        Trace.Add("fact   " + inside + " (the requires clause was evaluated)");
+      }
       assumptions.Add(condition);
       Trace.Add("fact   " + condition + " (requires clause)");
     }
@@ -595,9 +635,8 @@ sealed class Collector
           }
         foreach (precondition in callee["requires"].EnumerateArray())
         {
-          def preArithmetic = SCG.List();
-          def condition = ProofEngine.Encode(precondition, actualBindings, preArithmetic, null, []);
-          when (preArithmetic.Count > 0) throw ProofError("arithmetic inside a requires clause is outside this proof fragment");
+          // (the caller shows the clause can be evaluated, its arithmetic and reads, and that it holds)
+          def condition = CheckedExpression(precondition, actualBindings, known, names, "call_precondition_overflow");
           AddCheck("call_precondition", known, condition, names);
           known = Plus(known, condition);
         }

@@ -88,7 +88,7 @@ internal sealed class EffectSet
       else
       {
         mutable excluded=EffectFormula.Pure() : EffectFormula;
-        foreach(name in ["IO","State","State(r)","State(r2)","State(r3)","State(r4)","Throw"])
+        foreach(name in (["IO","State"]+Nemerle.Compiler.effect_regions.EffectRegions.RegionAtoms+["Throw"]))
           unless(Names.Contains(name)) excluded=EffectFormula.Union(excluded,EffectFormula.Named(name));
         EffectFormula.Complement(excluded)
       }
@@ -191,7 +191,7 @@ internal sealed class EffectAnalysis
   mutable cacheMembers : SCG.Dictionary[string, IMember];
   universe : EffectUniverse = EffectUniverse();
   operationTypes : SCG.Dictionary[string,TypeInfo]=SCG.Dictionary();
-  mutable names : list[string] = ["IO", "State", "State(r)", "State(r2)", "State(r3)", "State(r4)", "Throw"];
+  mutable names : list[string] = ["IO", "State"] + Nemerle.Compiler.effect_regions.EffectRegions.RegionAtoms + ["Throw"];
   // (`ncc -prove': a fully proved method's effects when its precondition holds, which a proved caller counts)
   // (the declared effects may be the ones counted as before, or the ones the proof leaves: without the checks left
   // out of the code, and with each call to a fully proved method counted as when its precondition holds)
@@ -354,7 +354,7 @@ internal sealed class EffectAnalysis
           {
             def bindings=analysis.ContractRows(method);
             mutable plain=EffectFormula.Pure() : EffectFormula;
-            foreach(name in ["IO","State","State(r)","State(r2)","State(r3)","State(r4)","Throw"]) plain=EffectFormula.Union(plain,EffectFormula.Named(name));
+            foreach(name in (["IO","State"]+Nemerle.Compiler.effect_regions.EffectRegions.RegionAtoms+["Throw"])) plain=EffectFormula.Union(plain,EffectFormula.Named(name));
             !bindings.IsEmpty || !analysis.universe.Subset(EffectFormulaParser.Parse(annotation),plain)
           }
           catch { | error is System.Exception => when(error is ManagerClass.ParallelConflict) throw error; true }
@@ -615,9 +615,15 @@ internal sealed class EffectAnalysis
         def bound=EffectTypes.Bound(ExpressionType(expression));
         if(bound!=null) EffectTerm.Constant(Value(TypeBound(bound)))
         else if(IsCallable(ExpressionType(expression))) EffectTerm.Unknown() else EffectTerm.Empty()
-      | TExpr.MethodRef(receiver,method,_,_) =>
+      | TExpr.MethodRef(receiver,method,_,notVirtual) =>
         if((method.Name=="Invoke" || method.Name=="Apply") && IsCallable(receiver.Type)) DescribeCallable(receiver)
-        else EffectTerm.Invoke(method)
+        else
+        {
+          def term=EffectTerm.Invoke(method);
+          // (`base.M()': the call runs that body, whatever overrides it)
+          when(notVirtual) _=exactCalls.Add(term);
+          term
+        }
       | TExpr.DefFunctionsIn(functions,rest) => foreach(function in functions) RegisterLocal(function); DescribeCallable(rest)
       | TExpr.DefValIn(local,value,rest) =>
         when(!local.IsMutable && IsCallable(local.Type)) callableAliases[local]=DescribeCallable(value);
@@ -2361,7 +2367,7 @@ internal sealed class EffectAnalysis
   {
     match(function)
     {
-      | EffectTerm.Invoke(method) => MethodEffect(method,arguments)
+      | EffectTerm.Invoke(method) => MethodEffect(method,arguments,exactCalls.Contains(function))
       | EffectTerm.Returned(factory,boundArguments) => ReturnedEffect(factory,boundArguments,arguments)
       | EffectTerm.Local(header) =>
         mutable value;
@@ -2556,8 +2562,12 @@ internal sealed class EffectAnalysis
     EffectSubstitution.Replace(formula,substitutions)
   }
 
+  /// A call that may run another body than the method's own: an overridable method of a class that is not sealed.
   OpenDispatch(method : IMethod) : bool
-  { method.Attributes %&& NemerleModifiers.Virtual && !method.IsFinal }
+  { method.Attributes %&& NemerleModifiers.Virtual && !method.IsFinal && !(method.DeclaringType!=null && method.DeclaringType.IsSealed) }
+
+  /// Calls written as `base.M()': they run that body (reference identity of their terms).
+  exactCalls : SCG.HashSet[object]=SCG.HashSet(SCG.ReferenceEqualityComparer.Instance);
 
   /// A body's effects with every call to a fully proved method counted as when its precondition holds (and, with
   /// `own', without the body's own precondition checks).
@@ -2602,7 +2612,7 @@ internal sealed class EffectAnalysis
     if(effect==null || effect.Other) null else Render(effect)
   }
 
-  MethodEffect(method : IMethod, arguments : list[EffectTerm]) : EffectSet
+  MethodEffect(method : IMethod, arguments : list[EffectTerm], exact : bool = false) : EffectSet
   {
     when(guardedCalls)
     {
@@ -2610,7 +2620,7 @@ internal sealed class EffectAnalysis
       when(known!=null) return known;
     }
     def annotation=Contract(method);
-    def virtualCall=OpenDispatch(method);
+    def virtualCall=OpenDispatch(method) && !exact;
     mutable source;
     if(!virtualCall && methods.TryGetValue(method.Header,out source)) Specialize(source.Inferred,Rows(method.Header),arguments)
     else if(annotation!=null)
@@ -2724,7 +2734,7 @@ internal sealed class EffectAnalysis
       | EffectTerm.Callback(symbol) =>
         def result=FromFormula(EffectFormula.Parameter(symbol)); result.Symbolic=EffectFormula.Parameter(symbol); result
       | EffectTerm.Apply(function,arguments) => EvaluateCallable(function,arguments)
-      | EffectTerm.Invoke(method) => MethodEffect(method,[])
+      | EffectTerm.Invoke(method) => MethodEffect(method,[],exactCalls.Contains(term))
     };
     when(result.Symbolic!=null)
     {
@@ -3032,7 +3042,7 @@ internal sealed class EffectAnalysis
         // implementations. Its current body cannot justify a pure dispatch ABI.
         def effects=if(annotation!=null)
           Value(EffectFormulaParser.Parse(annotation,Rows(summary.Method.Header).Map(row=>row[1])))
-          else if(summary.Method.Attributes %&& NemerleModifiers.Virtual && !summary.Method.IsFinal)
+          else if(OpenDispatch(summary.Method))
           Evaluate(EffectTerm.Unknown()) else summary.Inferred;
         EmitInferred(summary.Method,effects);
       }

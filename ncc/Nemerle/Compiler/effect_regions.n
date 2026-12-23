@@ -211,7 +211,9 @@ internal module EffectRegions
 
   /// The effect of a helper's region at `index' in its signature: `State(r)', `State(r2)', ...
   public RegionAtom(index : int) : string { if(index==0) "State(r)" else "State(r"+(index+1).ToString()+")" }
-  public RegionAtoms : list[string] = ["State(r)","State(r2)","State(r3)","State(r4)"];
+  /// How many regions a helper may have: each is an effect name of its own in every effect universe.
+  public MaxRegions : int = 32;
+  public RegionAtoms : list[string] = $[0 .. MaxRegions - 1].Map(RegionAtom);
 
   /// A formula as its helper writes it: `State(q)' for the effect of its region `q'.
   public RegionText(method : IMethod, text : string) : string
@@ -571,11 +573,72 @@ internal module EffectRegions
             ownCalls[call]=entry.Key;
           | _ => ();
         }
+    // arrays of the region whose element objects are the region's: every element put in is a fresh object whose
+    // constructor keeps to it, and every element read is the receiver of a checked method or of a field access, so no
+    // element object is seen outside the region
+    def ownArrays : SCG.HashSet[LocalValue]=SCG.HashSet();
+    {
+      def fresh(value : TExpr) : bool
+      {
+        match(Ownership.Strip(value))
+        {
+          | TExpr.Call(TExpr.StaticRef(_,constructor is IMethod,_),_,_) => constructor.IsConstructor && proofs.Proven(constructor)
+          | _ => false
+        }
+      }
+      def classElements(local : LocalValue) : bool
+      {
+        match(local.Type.Hint)
+        { | Some(FixedType.Array(element,1)) => match(element.Hint) { | Some(FixedType.Class(info,_)) => !info.IsValueType && !info.IsInterface | _ => false } | _ => false }
+      }
+      foreach(entry in arrays)
+        when(roots[entry.Key]==entry.Key && classElements(entry.Key))
+          match(Ownership.Strip(match(Allocation(entry.Value)) { | TExpr.DebugInfo(made,_) => made | _ => entry.Value }))
+          {
+            | TExpr.Array(values,_) when values.ForAll(fresh) => _=ownArrays.Add(entry.Key)
+            | TExpr.Array([],_) => _=ownArrays.Add(entry.Key)
+            | _ => ()
+          }
+      def allowed=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+      // (the constructions put in, by their array: their state is the region's too)
+      def made=SCG.List.[TExpr*LocalValue]();
+      foreach(entry in arrays)
+        when(ownArrays.Contains(entry.Key))
+          match(Ownership.Strip(match(Allocation(entry.Value)) { | TExpr.DebugInfo(fresh,_) => fresh | _ => entry.Value }))
+          { | TExpr.Array(values,_) => foreach(value in values) made.Add((Ownership.Strip(value),entry.Key)) | _ => () }
+      def element(value : TExpr) : TExpr
+      { match(Ownership.Strip(value)) { | TExpr.ArrayIndexer(container,[_]) as indexer when root(container)!=null && ownArrays.Contains(root(container)) => indexer | _ => null } }
+      // (the array an element is of)
+      def holder(indexer : TExpr) : LocalValue { match(indexer) { | TExpr.ArrayIndexer(container,_) => root(container) | _ => null } }
+      ExprWalker().Walk(body,info=>
+      {
+        match(info.Node)
+        {
+          | _ is PExpr => info.Skip();
+          | TExpr.Call(TExpr.MethodRef(receiver,method,_,_),_,_) when element(receiver)!=null =>
+            if(proofs.Proven(method)) _=allowed.Add(element(receiver)) else _=ownArrays.Remove(holder(element(receiver)))
+          | TExpr.FieldMember(receiver,_) when element(receiver)!=null => _=allowed.Add(element(receiver))
+          | TExpr.Assign(target,value) when element(target)!=null =>
+            if(fresh(value)) { _=allowed.Add(element(target)); made.Add((Ownership.Strip(value),holder(element(target)))) }
+            else _=ownArrays.Remove(holder(element(target)))
+          | TExpr.ArrayIndexer as indexer when element(indexer)!=null && !allowed.Contains(indexer) =>
+            _=ownArrays.Remove(holder(element(indexer)))
+          | _ => ()
+        }
+      });
+      foreach((call,array_) in made) when(ownArrays.Contains(array_)) ownCalls[call]=array_;
+    }
     def ownLocal(value : TExpr) : LocalValue
     {
       mutable found;
       match(Ownership.Strip(value))
-      { | TExpr.LocalRef(local) when roots.TryGetValue(local,out found) && ownRoots.Contains(found) => found | _ => null }
+      {
+        | TExpr.LocalRef(local) when roots.TryGetValue(local,out found) && ownRoots.Contains(found) => found
+        // (an element object of an array whose elements are the region's)
+        | TExpr.ArrayIndexer(container,[_]) when root(container)!=null && ownArrays.Contains(root(container)) =>
+          root(container)
+        | _ => null
+      }
     }
     // the own object a field is of (through its struct fields), or null
     def ownField(node : TExpr) : LocalValue
@@ -612,7 +675,16 @@ internal module EffectRegions
     def ownReceiver(info : ExprWalkInfo, receiver : TExpr, method : IMethod) : LocalValue
     {
       def direct=ownLocal(receiver);
-      if(direct!=null) direct
+      if(direct!=null)
+      {
+        match(Ownership.Strip(receiver))
+        {
+          | TExpr.ArrayIndexer(container,indices) as indexer =>
+            accesses[indexer]=direct; kept(info,container); foreach(index in indices) info.Walk(index);
+          | _ => ()
+        }
+        direct
+      }
       else if(ownField(receiver)!=null) { accesses[Ownership.Strip(receiver)]=ownField(receiver); ownField(receiver) }
       else match(Ownership.Strip(receiver))
       {
@@ -766,7 +838,7 @@ internal sealed class RegionProofs
 
   manager : ManagerClass;
   // the body's own proof, and the methods of its object it calls
-  bodies : SCG.Dictionary[IMethod,bool*list[IMethod]*list[IMethod]]=SCG.Dictionary();
+  bodies : SCG.Dictionary[IMethod,bool*list[IMethod*bool]*list[IMethod]]=SCG.Dictionary();
   // (methods being proved now: assumed to hold)
   busy : SCG.HashSet[IMethod]=SCG.HashSet();
   this(manager : ManagerClass) { this.manager=manager; }
@@ -774,22 +846,23 @@ internal sealed class RegionProofs
   public static ValueType(type : Nemerle.Compiler.type_var.TypeVar) : bool
   { type!=null && match(type.Hint) { | Some(FixedType.Class(info,_)) => info.IsValueType | _ => false } }
 
-  public static Candidate(method : IMethod) : bool
+  /// A method whose body is what a call runs: not overridable, or (`exact') called as `base.M()'.
+  public static Candidate(method : IMethod, exact : bool = false) : bool
   {
     method!=null && !method.IsStatic && !method.IsAbstract && method.DeclaringType!=null && !method.DeclaringType.IsInterface
       && !(method.Attributes %&& NemerleModifiers.Extern)
-      && (method.IsConstructor || !(method.Attributes %&& NemerleModifiers.Virtual) || method.IsFinal || method.DeclaringType.IsSealed
+      && (exact || method.IsConstructor || !(method.Attributes %&& NemerleModifiers.Virtual) || method.IsFinal || method.DeclaringType.IsSealed
           || method.DeclaringType.IsValueType)
   }
 
   public Record(method : MethodBuilder, body : TExpr) : void
   {
-    when(!Candidate(method)) return;
+    when(!Candidate(method,true)) return;
     def proof=if(method.HasAsyncBody || method.Header.yield_type!=null) (false,[],[]) else Prove(method,body);
     manager.OnCommit(()=>lock(bodies) bodies[method]=proof);
   }
 
-  Prove(method : MethodBuilder, body : TExpr) : bool*list[IMethod]*list[IMethod]
+  Prove(method : MethodBuilder, body : TExpr) : bool*list[IMethod*bool]*list[IMethod]
   {
     mutable own=true;
     mutable calls=[];
@@ -814,12 +887,15 @@ internal sealed class RegionProofs
         | _ is PExpr => info.Skip();
         | function is TFunHeader when function.usage==FunctionUsage.UsedAsFirstClass => fail(info);
         | TExpr.FieldMember(receiver,_) when self(receiver) => info.Skip();
-        | TExpr.Call(TExpr.MethodRef(receiver,callee,_,_),arguments,_) when self(receiver) =>
+        | TExpr.Call(TExpr.MethodRef(receiver,callee,_,notVirtual),arguments,_) when self(receiver) =>
+          // (its own checked methods, and `base.M()': the base class's body, which runs whatever overrides it)
           if(callee.DeclaringType.Equals(owner) && Candidate(callee))
-          { calls ::= callee; info.Skip(); foreach(argument in arguments) info.Walk(argument.expr); }
+          { calls ::= (callee,false); info.Skip(); foreach(argument in arguments) info.Walk(argument.expr); }
+          else if(notVirtual && owner.IsDerivedFrom(callee.DeclaringType) && Candidate(callee,true))
+          { calls ::= (callee,true); info.Skip(); foreach(argument in arguments) info.Walk(argument.expr); }
           else fail(info);
         | TExpr.Call(TExpr.Base(constructor),arguments,_) =>
-          unless(constructor.DeclaringType.FullName=="System.Object") calls ::= constructor;
+          unless(constructor.DeclaringType.FullName=="System.Object") calls ::= (constructor,false);
           info.Skip(); foreach(argument in arguments) info.Walk(argument.expr);
         | TExpr.Call(function,_,_) =>
           match(Ownership.Strip(function))
@@ -839,9 +915,9 @@ internal sealed class RegionProofs
   }
 
   /// Whether a constructor or method keeps to its object (see above).
-  public Proven(method : IMethod) : bool
+  public Proven(method : IMethod, exact : bool = false) : bool
   {
-    when(!Candidate(method)) return false;
+    when(!Candidate(method,exact)) return false;
     lock(bodies) when(busy.Contains(method)) return true;
     match(method)
     {
@@ -858,7 +934,7 @@ internal sealed class RegionProofs
         else
         {
           lock(bodies) _=busy.Add(method);
-          try calls.ForAll(Proven) finally lock(bodies) _=busy.Remove(method);
+          try calls.ForAll((callee,exactly)=>Proven(callee,exactly)) finally lock(bodies) _=busy.Remove(method);
         }
       | _ =>
         match(manager.CoreEnv.LookupType(["Nemerle","Internal","RegionOwnAttribute"]))

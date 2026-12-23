@@ -175,6 +175,66 @@ Shifted(a : array[int], i : int) : int
 }
 ''', 4, 'law of Map: each element is the function of the matching one'),
           ('law_quantifiers', LAWS, 11, 'for every k_x from 0 below')]
+# the fragment: products (a constant factor, or two factors with known ranges), arithmetic and array reads in
+# `requires' (assumed in the body, shown at each call), a boolean `if' in a combinator's function, and arithmetic on
+# the right of `&&'/`||' checked only where it is evaluated
+FRAGMENT = '''using Nemerle.Collections;
+rule Reader { shared; }
+
+Twice(x : int) : int
+  [requires 0 <= x && x <= 1000, ensures value == x * 2]
+{ x * 2 }
+
+Area(w : int, h : int) : int
+  [requires 0 <= w && w <= 1000 && 0 <= h && h <= 1000, ensures value >= 0 && value <= 1000000]
+{ w * h }
+
+Half(x : int, y : int) : int
+  [requires 0 <= x && x + y <= 100 && y >= 0, ensures value >= 0]
+{ x }
+
+Use(y : int) : int
+  [requires 0 <= y && y <= 10, ensures value >= 0]
+{ Half(y, y * 2) }
+
+Guarded(x : int, y : int) : int
+  [requires 0 <= x && x <= 100, ensures value >= 0]
+{ if (x > 50 || y < 2147483000 && x + y > 0) 1 else 0 }
+
+First(a[Reader] : array[int], n : int) : int
+  [requires 0 <= n && n + 1 <= a.Length && a[0] > 0, ensures value > 0]
+{ a[0] }
+
+Small(a[Reader] : array[int]) : int
+  [requires a.Length == 2 && a.:ForAll(x => if (x < 0) false else x < 100), ensures value >= 0 && value < 100]
+{ a[1] }
+
+Main() : void { System.Console.WriteLine(Twice(2) + Area(2, 3) + Use(3) + Guarded(1, 2) + First(array[5, 1], 1) + Small(array[1, 2])) }
+'''
+TYPED += [('fragment', FRAGMENT, 18, 'the product of')]
+# (name, source, the obligations that fail)
+FRAGMENT_BROKEN = [
+    ('product_unbounded', '''Area(w : int, h : int) : int
+  [requires 0 <= w && 0 <= h, ensures value >= 0]
+{ w * h }
+Main() : void { System.Console.WriteLine(Area(20, 30)) }
+''', {'Contract1.check_1_body_overflow'}),
+    ('lambda_if_broken', '''using Nemerle.Collections;
+rule Reader { shared; }
+Small(a[Reader] : array[int]) : int
+  [requires a.Length == 2 && a.:ForAll(x => if (x < 0) true else x < 100), ensures value >= 0]
+{ a[1] }
+Main() : void { System.Console.WriteLine(Small(array[3, 4])) }
+''', {'Contract1.check_2_postcondition'}),
+    ('requires_call_broken', '''Half(x : int, y : int) : int
+  [requires 0 <= x && x + y <= 100 && y >= 0, ensures value >= 0]
+{ x }
+UseBad(y : int) : int
+  [requires 0 <= y, ensures value >= 0]
+{ Half(y, y) }
+Main() : void { System.Console.WriteLine(UseBad(3)) }
+''', {'Contract2.check_1_call_precondition_overflow', 'Contract2.check_2_call_precondition'}),
+]
 # the law of Fold: induction over the elements, the invariant taken from the goal (no invariant is written)
 FOLD = '''using Nemerle.Collections;
 
@@ -428,6 +488,16 @@ for name, sample, (old, new), expected, example in BROKEN:
     check(f'{name}: fails {", ".join(sorted(expected))} with a counterexample' + (', Lean agrees' if rejected is not None else ''),
           ok and (rejected is None or rejected == expected),
           out[-2000:] + (f'\nfailed: {failed}' if failed != expected else '') + (f'\nLean rejects: {rejected}' if rejected else ''))
+
+for name, text, expected in FRAGMENT_BROKEN:
+    source = work / (name + '.n')
+    source.write_text(text, encoding='utf-8')
+    code, out, directory = ncc(name, [source])
+    failed = set(re.findall(r'(Contract\d+\.check_\w+) at \S+ is not proved', out))
+    rejected = lean(directory) if code != 0 else None
+    check(f'{name}: fails {", ".join(sorted(expected))}' + (', Lean agrees' if rejected is not None else ''),
+          code != 0 and failed == expected and (rejected is None or rejected == expected),
+          out[-2000:] + f'\nfailed: {failed}\nLean rejects: {rejected}')
 
 # a quantified postcondition that one element breaks
 source = work / 'law_broken.n'
