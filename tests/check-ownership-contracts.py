@@ -83,7 +83,7 @@ cases = [
     ('borrowed-result-exclusive', '[Nemerle.Internal.BorrowedResult(0)] static Borrow(xs[Writer]:array[int]):array[int] {xs}',
      owner + '{let view[Writer]:array[int]=Borrow(xs); view[0]=43;} System.Console.WriteLine(xs[0]);', '43', None),
     ('borrowed-result-blocks-owner', '[Nemerle.Internal.BorrowedResult(0)] static Borrow(xs[Writer]:array[int]):array[int] {xs}',
-     owner + 'let view[Writer]:array[int]=Borrow(xs); _=xs[0];', None, 'exclusive borrow is still active'),
+     owner + 'let view[Writer]:array[int]=Borrow(xs); _=xs[0]; view[0]=1;', None, 'exclusive borrow is still active'),
     ('borrowed-result-readonly', '[Nemerle.Internal.BorrowedResult(0)] static Borrow(xs[Reader]:array[int]):array[int] {xs}',
      owner + 'let view[Reader]:array[int]=Borrow(xs); view[0]=43;', None, 'read-only'),
     ('borrowed-result-replace-fresh', '[Nemerle.Internal.BorrowedResult(0)] static Borrow(xs[Writer]:array[int]):array[int] {xs}',

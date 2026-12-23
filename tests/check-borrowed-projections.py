@@ -118,7 +118,7 @@ cases = [
     ('private-shared-field-owner-overlap', private_shared +
      'let box[Owner]:PrivateBox=PrivateBox();'
      'let view[Reader]:array[int]=PrivateBox.Read(box);'
-     'let writer[Writer]:PrivateBox=box;', None, 'borrow'),
+     'let writer[Writer]:PrivateBox=box;_=view[0];', None, 'borrow'),
     ('private-exclusive-field-result', private_exclusive +
      'let box[Owner]:PrivateBox=PrivateBox();'
      '{let view[Writer]:array[int]=PrivateBox.Write(box);view[0]=42;}'
@@ -240,7 +240,7 @@ cases = [
      'System.Console.WriteLine(view[0]+box.Right[0]);}', '42', None),
     ('field-result-owner-overlap', exclusive +
      'let box[Owner]:Box=Box();let view[Writer]:array[int]=WriteLeft(box);'
-     '_=box.Left[0];', None, 'exclusive borrow'),
+     '_=box.Left[0];view[0]=1;', None, 'exclusive borrow'),
     ('field-result-readonly', shared +
      'let box[Owner]:Box=Box();let view[Reader]:array[int]=ReadLeft(box);view[0]=42;',
      None, 'read-only'),
@@ -336,7 +336,7 @@ if not args.case or 'dll-private-shared-field' in args.case:
         for action, expected, error in [
             ('System.Console.WriteLine(view[0]+2);', '42', None),
             ('view[0]=42;', None, 'read-only'),
-            ('let writer[Writer]:PrivateBox=box;', None, 'borrow'),
+            ('let writer[Writer]:PrivateBox=box;_=view[0];', None, 'borrow'),
             ('_=box.Data;', None, "no member named `Data'"),
         ]:
             consumer.write_text('using privateview;' + rules +

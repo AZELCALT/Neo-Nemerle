@@ -1702,6 +1702,61 @@ internal sealed class OwnershipChecker
     }
   }
 
+  /// A borrow ends at its last use (Rust's non-lexical lifetimes): before the statement after the last one that names
+  /// it, its loans on what it borrows are given back, when nothing borrows from it then and no closure holds it.
+  releaseBefore : SCG.Dictionary[object,list[LocalValue]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
+  releasing : SCG.HashSet[object]=SCG.HashSet(SCG.ReferenceEqualityComparer.Instance);
+
+  /// The statements of a scope in the order they run: a sequence's parts, a binding's value and then its scope's.
+  static Spine(expression : TExpr) : list[TExpr]
+  {
+    match (expression)
+    {
+      | TExpr.Sequence(first, last) => first :: Spine(last)
+      | TExpr.DefValIn(_, value, rest) => value :: Spine(rest)
+      | TExpr.DebugInfo(inner, _) when inner is TExpr.Sequence || inner is TExpr.DefValIn => Spine(inner)
+      | _ => [expression]
+    }
+  }
+
+  static Names(expression : TExpr, local : LocalValue) : bool
+  {
+    mutable found = false;
+    _ = expression.Walk(node => match (node) { | TExpr.LocalRef(other) when other.Equals(local) => found = true; node | _ => if (found) node else null });
+    found
+  }
+
+  /// Registers where a borrow bound over `rest' ends.
+  PlanRelease(local : LocalValue, rest : TExpr) : void
+  {
+    mutable state;
+    unless (facts.TryGetValue(local, out state) && state.Source != null && state.Policy != null
+            && (state.Policy.Mode == "shared" || state.Policy.Mode == "exclusive") && !local.InClosure) return;
+    def items = Spine(rest).ToArray();
+    mutable last = -1;
+    for (mutable i = 0; i < items.Length; i++) when (Names(items[i], local)) last = i;
+    def next = last + 1;
+    when (next < items.Length)
+    {
+      mutable waiting;
+      unless (releaseBefore.TryGetValue(items[next], out waiting)) waiting = [];
+      releaseBefore[items[next]] = local :: waiting;
+    }
+  }
+
+  ReleaseBorrow(local : LocalValue) : void
+  {
+    mutable state;
+    when (facts.TryGetValue(local, out state) && state.Readers.Count == 0 && state.Writers.Count == 0 && !slotHolders.Contains(local))
+    {
+      mutable owner;
+      when (state.Source != null && facts.TryGetValue(state.Source, out owner))
+      { _ = owner.Readers.Remove(local); _ = owner.Writers.Remove(local); }
+      foreach(origin in state.Origins)
+        when(facts.TryGetValue(origin,out owner)) { _=owner.Readers.Remove(local); _=owner.Writers.Remove(local); }
+    }
+  }
+
   EndBinding(local : LocalValue) : void
   {
     _=pendingResultLoans.Remove(local);
@@ -1773,6 +1828,15 @@ internal sealed class OwnershipChecker
     _ = expression.Walk(node =>
     {
       when (node.IsResumeDispatch || node.IsSuspensionExit) return node;
+      mutable ending;
+      when (releaseBefore.TryGetValue(node, out ending) && releasing.Add(node))
+      {
+        when (reachable) foreach (local in ending) ReleaseBorrow(local);
+        // (the same walk as this one: only the expression itself may be an accepted owned result)
+        try Visit(node, acceptOwnedResult && System.Object.ReferenceEquals(node, expression), ownAggregate, sharedAggregate)
+        finally _ = releasing.Remove(node);
+        return node;
+      }
       when(reachable) ReleaseResultLoans(node);
       when(acceptedResults.Contains(node) || borrowedResultLeaves.Contains(node))
       {
@@ -1870,6 +1934,7 @@ internal sealed class OwnershipChecker
             if (policy != null) Initialize(local, value, policy);
             else if (SlotPolicy(value) != null && !Ownership.Scalar(value) && !Ownership.ImmutableType(value.Type)) SlotBinding(local, value);
             else Escape(value, false);
+            PlanRelease(local, rest);
           }
           else when (policy != null)
           {
