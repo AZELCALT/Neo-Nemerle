@@ -102,6 +102,29 @@ async Run() : Task
 }}
 Run().Wait()
 '''}, '9\nafter'),
+    # (an awaiter that runs its continuation at once, on the thread that hands it over, as a completed source may:
+    # the body must already be at its next state, or the part since the last resume runs again)
+    ('flow-async-inline-continuation', {'main.n': f'''
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
+public struct Now : ICriticalNotifyCompletion
+{{
+  public GetAwaiter() : Now {{ this }}
+  public IsCompleted : bool {{ get {{ false }} }}
+  public GetResult() : void {{ }}
+  public OnCompleted(k : Action) : void {{ k() }}
+  public UnsafeOnCompleted(k : Action) : void {{ k() }}
+}}
+async Twice(n : int) : Task[int] {{ await Now(); n * 2 }}
+async Items() : IAsyncEnumerable[int] {{ await Now(); yield 1; await Now(); yield 2 }}
+mutable calls = 0;
+await Now(); calls++; await Now(); calls++;
+mutable sum = await Twice(5);
+await foreach (n in Items()) sum += n;
+{W}(calls.ToString() + " " + sum.ToString())
+'''}, '2 13'),
     ('flow-top-level-function-checks', {'main.n': f'''
 mutable state = 1;
 Describe() : string {{ match (state) {{ | n is int => "n=" + n.ToString() | s is string => "s=" + s }} }}
