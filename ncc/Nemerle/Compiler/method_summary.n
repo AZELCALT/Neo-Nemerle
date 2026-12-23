@@ -1,0 +1,234 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// One summary per method, for the libraries' callers: every fact the compiler derived about it, written as one
+/// `Nemerle.Internal.SummaryAttribute', a line per fact (`kind<TAB>text'):
+///   borrow      what it borrows and keeps of what it is given, its alias summary, a holder's borrows (borrow_holders)
+///   inferred    the call-duration access it has to ordinary parameters (inferred_borrows)
+///   slots       what it does with values of a type parameter's type (slot_profiles)
+///   region      its code keeps to its object's own state (effect_regions)
+///   proof       its verified contract record (`-prove-library')
+///   unchanging  it changes nothing it is given (`-prove-library')
+/// The assembly carries one too, with `library' (the verified library's version and pins) and the verified records
+/// that have no method of their own. Libraries compiled before this read through their older attributes and resource.
+internal sealed class MethodSummary
+{
+  static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass,MethodSummary]=
+    System.Runtime.CompilerServices.ConditionalWeakTable();
+  public static For(manager : ManagerClass) : MethodSummary { instances.GetValue(manager,value=>MethodSummary(value)) }
+
+  public static AttributeName : string = "Nemerle.Internal.SummaryAttribute";
+  manager : ManagerClass;
+  this(manager : ManagerClass) { this.manager=manager }
+
+  /// (this compile's methods: their facts, in the order they were found; the assembly's under null)
+  pending : SCG.Dictionary[object,SCG.List[string*string]]=SCG.Dictionary();
+  order : SCG.List[object]=SCG.List();
+  mutable emitted : bool;
+  /// (a compiled method's facts, read once)
+  read : SCG.Dictionary[object,SCG.List[string*string]]=SCG.Dictionary();
+  static AssemblyKey : object = object();
+
+  /// Records a fact about one of this compile's methods (null: the assembly).
+  public static Put(manager : ManagerClass, method : MethodBuilder, kind : string, text : string) : void
+  {
+    def summary=For(manager);
+    def key=if(method==null) AssemblyKey else method : object;
+    def late=lock(summary.pending)
+    {
+      mutable facts;
+      unless(summary.pending.TryGetValue(key,out facts))
+      { facts=SCG.List(); summary.pending[key]=facts; summary.order.Add(key); }
+      _=facts.RemoveAll(fact=>fact[0]==kind && kind!="proof");
+      facts.Add((kind,text ?? ""));
+      summary.emitted
+    };
+    // (facts found only while typing a body keep its file from reuse; borrow facts are kept for reused methods)
+    when(method!=null && (kind=="slots" || kind=="inferred") && manager.Incremental!=null && !string.IsNullOrEmpty(method.Location.File))
+      manager.Incremental.Record(method.Location.File).UserMacro=true;
+    // (a fact found after the summaries were written gets its own: readers merge them)
+    when(late) summary.Write(key,[(kind,text ?? "")]);
+  }
+
+  /// A fact this compile recorded about its own method, or null.
+  public static Own(manager : ManagerClass, method : MethodBuilder, kind : string) : string
+  {
+    def summary=For(manager);
+    lock(summary.pending)
+    {
+      mutable facts;
+      if(summary.pending.TryGetValue(method,out facts)) Find(facts,kind) else null
+    }
+  }
+
+  static Find(facts : SCG.List[string*string], kind : string) : string
+  {
+    foreach((found,text) in facts) when(found==kind) return text;
+    null
+  }
+
+  /// Writes the summaries, while the types can still take attributes.
+  public static Emit(manager : ManagerClass) : void
+  {
+    def summary=For(manager);
+    def entries=lock(summary.pending)
+    {
+      summary.emitted=true;
+      def result=SCG.List();
+      foreach(key in summary.order) result.Add((key,Nemerle.Collections.NList.FromArray(summary.pending[key].ToArray())));
+      result
+    };
+    foreach((key,facts) in entries) summary.Write(key,facts);
+  }
+
+  Write(key : object, facts : list[string*string]) : void
+  {
+    def marker=match(manager.CoreEnv.LookupType(["Nemerle","Internal","SummaryAttribute"])) { | Some(found) when !(found is TypeBuilder) => found | _ => null };
+    when(marker==null || facts.IsEmpty) return;
+    def text=string.Join("\n",facts.Map((kind,value)=>kind+"\t"+value.Replace("\n"," ")));
+    def attribute=manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType,text);
+    match(key)
+    {
+      | method is MethodBuilder => when(method.HasMethodBase) manager.Hierarchy.ClrEmitter.SetAttribute(method.GetMethodBase(),attribute)
+      | _ => manager.Hierarchy.SetAssemblyAttribute(attribute)
+    }
+  }
+
+  /// Splits a summary's text into its facts.
+  public static Parse(text : string, into : SCG.List[string*string]) : void
+  {
+    when(text!=null)
+      foreach(line in text.Split('\n'))
+      {
+        def tab=line.IndexOf('\t');
+        when(tab>0) into.Add((line.Substring(0,tab),line.Substring(tab+1)));
+      }
+  }
+
+  /// (the older attribute that carried each kind, before one summary carried them all)
+  static Legacy(kind : string) : string
+  {
+    match(kind)
+    {
+      | "borrow" => "Nemerle.Internal.BorrowSignatureAttribute"
+      | "inferred" => "Nemerle.Internal.InferredBorrowAttribute"
+      | "slots" => "Nemerle.Internal.SlotProfileAttribute"
+      | "region" => "Nemerle.Internal.RegionOwnAttribute"
+      | _ => null
+    }
+  }
+
+  /// A compiled member's fact: from its summary, or from the older attribute of that kind; null when it has none.
+  public static Compiled(manager : ManagerClass, member : System.Reflection.MemberInfo, kind : string) : string
+  {
+    when(member==null) return null;
+    def summary=For(manager);
+    mutable facts;
+    unless(lock(summary.read) summary.read.TryGetValue(member,out facts))
+    {
+      facts=SCG.List();
+      def attributes=try { member.GetCustomAttributesData() } catch { | _ is System.Exception => null };
+      mutable summarized=false;
+      when(attributes!=null)
+        foreach(attribute in attributes)
+        {
+          def name=(attribute.AttributeType.FullName ?? "").Replace('+','.');
+          when(name==AttributeName && attribute.ConstructorArguments.Count==1)
+          { summarized=true; Parse(attribute.ConstructorArguments[0].Value :> string,facts); }
+        }
+      // (a library from before the summary: its facts are its older attributes)
+      when(!summarized && attributes!=null)
+        foreach(attribute in attributes)
+        {
+          def name=(attribute.AttributeType.FullName ?? "").Replace('+','.');
+          foreach(old in ["borrow","inferred","slots","region"])
+            when(name==Legacy(old))
+            {
+              def value=if(attribute.ConstructorArguments.Count==1) attribute.ConstructorArguments[0].Value :> string
+                else if(attribute.ConstructorArguments.Count==0) "" else null;
+              when(value!=null) facts.Add((old,value));
+            }
+        }
+      lock(summary.read) summary.read[member]=facts;
+    }
+    Find(facts,kind)
+  }
+
+  /// A method's fact, from this compile or from its library.
+  public static Of(manager : ManagerClass, method : IMethod, kind : string) : string
+  {
+    match(method)
+    {
+      | null => null
+      | builder is MethodBuilder => Own(manager,builder,kind)
+      | _ =>
+        def handle=try { method.GetMethodBase() } catch { | _ is System.Exception => null };
+        Compiled(manager,handle,kind)
+    }
+  }
+
+  /// The summaries of an assembly's bytes (its methods' and its own), without loading it: (scope, kind, text), the
+  /// scope being null for the assembly's own.
+  public static OfBytes(metadata : System.Reflection.Metadata.MetadataReader) : SCG.List[string*string*string]
+  {
+    def result=SCG.List();
+    def typeName(handle : System.Reflection.Metadata.EntityHandle) : string
+    {
+      match(handle.Kind)
+      {
+        | System.Reflection.Metadata.HandleKind.TypeReference =>
+          def reference=metadata.GetTypeReference(handle :> System.Reflection.Metadata.TypeReferenceHandle);
+          // (a nested type: named inside the type that holds it, as a file module's are)
+          def outer=if(reference.ResolutionScope.Kind==System.Reflection.Metadata.HandleKind.TypeReference) typeName(reference.ResolutionScope) + "."
+            else { def space=metadata.GetString(reference.Namespace); if(space.Length>0) space+"." else "" };
+          outer+metadata.GetString(reference.Name)
+        | System.Reflection.Metadata.HandleKind.TypeDefinition =>
+          def definition=metadata.GetTypeDefinition(handle :> System.Reflection.Metadata.TypeDefinitionHandle);
+          def holder=definition.GetDeclaringType();
+          def outer=if(!holder.IsNil) typeName(holder) + "."
+            else { def space=metadata.GetString(definition.Namespace); if(space.Length>0) space+"." else "" };
+          outer+metadata.GetString(definition.Name)
+        | _ => ""
+      }
+    }
+    foreach(handle in metadata.CustomAttributes)
+    {
+      def attribute=metadata.GetCustomAttribute(handle);
+      def owner=match(attribute.Constructor.Kind)
+      {
+        | System.Reflection.Metadata.HandleKind.MemberReference =>
+          typeName(metadata.GetMemberReference(attribute.Constructor :> System.Reflection.Metadata.MemberReferenceHandle).Parent)
+        | System.Reflection.Metadata.HandleKind.MethodDefinition =>
+          typeName(metadata.GetMethodDefinition(attribute.Constructor :> System.Reflection.Metadata.MethodDefinitionHandle).GetDeclaringType())
+        | _ => ""
+      };
+      when(owner==AttributeName)
+      {
+        // (a struct: read in statements of its own, so each read moves this reader and not a copy)
+        mutable blob=metadata.GetBlobReader(attribute.Value);
+        def prolog=if(blob.Length>=2) blob.ReadUInt16() :> int else 0;
+        def text=if(prolog==1) blob.ReadSerializedString() else null;
+        when(text!=null)
+        {
+          def scope=match(attribute.Parent.Kind)
+          {
+            | System.Reflection.Metadata.HandleKind.MethodDefinition =>
+              def method=metadata.GetMethodDefinition(attribute.Parent :> System.Reflection.Metadata.MethodDefinitionHandle);
+              typeName(method.GetDeclaringType())+"."+metadata.GetString(method.Name)
+            | System.Reflection.Metadata.HandleKind.AssemblyDefinition => null
+            | _ => ""
+          };
+          def facts=SCG.List();
+          Parse(text,facts);
+          foreach((kind,value) in facts) result.Add((scope,kind,value));
+        }
+      }
+    }
+    result
+  }
+}

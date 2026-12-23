@@ -304,7 +304,8 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
 
 /// `ncc -prove': each method with a contract leaves its record, read from its typed body (proof_typed), in the
 /// manager's `Nemerle.ProofRecords' list while typing; after the ownership and effect checks pass, the records are proved and the reports written. A verified
-/// library (`-prove-library') carries its methods' summaries as the resource `Nemerle.VerifiedContracts.v1'.
+/// library (`-prove-library') carries its methods' records in their summaries (method_summary); one compiled before
+/// them, as the resource `Nemerle.VerifiedContracts.v1'.
 internal module ProofDriver
 {
   public ResourceName : string = "Nemerle.VerifiedContracts.v1";
@@ -523,20 +524,71 @@ internal module ProofDriver
         def skipped = match (manager.UserData["Nemerle.ProvedChecks"]) { | s is SCG.HashSet[object] => s.Count | _ => 0 };
         Message.Hint("contract proof: all " + run.Total.ToString() + " obligations proved (see " + report + ")"
           + (if (skipped > 0) "; " + skipped.ToString() + " proved runtime check(s) left out of the code" else ""));
-        when (options.ProofLibrary)
-        {
-          mutable pins;
-          _ = runs.TryGetValue(manager, out pins);
-          def manifest = System.IO.Path.Combine(directory, "verified.proof");
-          System.IO.File.WriteAllBytes(manifest, Manifest(run.Methods, pins, run.GuardedEffects, Unchanging(manager)));
-          options.EmbeddedResources = (manifest + "," + ResourceName) :: options.EmbeddedResources;
-        }
+        // (a readable copy of what the library's summaries carry)
+        mutable published;
+        when (options.ProofLibrary && manifests.TryGetValue(manager, out published))
+          System.IO.File.WriteAllBytes(System.IO.Path.Combine(directory, "verified.proof"), published);
       }
     }
     catch
     {
       | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
       | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
+    }
+  }
+
+  manifests : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, array[byte]] = System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  /// A verified library's records ride in its methods' summaries (`proof', `unchanging'), with the library's version
+  /// and pins in the assembly's (`library'); written while the types can still take attributes.
+  public Publish(manager : ManagerClass) : void
+  {
+    def run = Proof(manager);
+    mutable pins : SCG.Dictionary[string, string] = null;
+    unless (manager.Options.ProofLibrary && manager.Options.ProofOutput != null && run != null && run.Failed.Count == 0
+            && !Message.SeenError && runs.TryGetValue(manager, out pins)) return;
+    try
+    {
+      def unchanging = Unchanging(manager);
+      def bytes = Manifest(run.Methods, pins, run.GuardedEffects, unchanging);
+      manifests.AddOrUpdate(manager, bytes);
+      def builders = SCG.Dictionary.[string, SCG.List[MethodBuilder]]();
+      def visit(type : Nemerle.Compiler.type_builder.TypeBuilder) : void
+      {
+        foreach (method is MethodBuilder in type.GetDirectMembers())
+        {
+          def key = type.FullName + "." + method.Name;
+          mutable found;
+          unless (builders.TryGetValue(key, out found)) { found = SCG.List(); builders[key] = found }
+          found.Add(method)
+        }
+        foreach (nested in type.DeclaredNestedTypes) visit(nested)
+      }
+      foreach (type in manager.Hierarchy.TopTypeBuilders()) visit(type);
+      def put(key : string, kind : string, text : string, all : bool) : void
+      {
+        mutable found;
+        if (builders.TryGetValue(key, out found))
+          foreach (method in (if (all) found else SCG.List([found[0]]))) Nemerle.Compiler.method_summary.MethodSummary.Put(manager, method, kind, text)
+        else Nemerle.Compiler.method_summary.MethodSummary.Put(manager, null, kind, text)
+      }
+      def root = JsonDocument.Parse(bytes).RootElement;
+      def library = System.IO.MemoryStream();
+      def writer = Utf8JsonWriter(library);
+      writer.WriteStartObject();
+      writer.WriteNumber("version", 3);
+      writer.WritePropertyName("dependencies");
+      root.GetProperty("dependencies").WriteTo(writer);
+      writer.WriteEndObject();
+      writer.Flush();
+      Nemerle.Compiler.method_summary.MethodSummary.Put(manager, null, "library", System.Text.Encoding.UTF8.GetString(library.ToArray()));
+      foreach (record in root.GetProperty("methods").EnumerateArray())
+        put(ProofEngine.Dotted(ProofRecord(record).Key), "proof", record.GetRawText(), false);
+      foreach (key in unchanging) put(key, "unchanging", key, true)
+    }
+    catch
+    {
+      | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
     }
   }
 
@@ -613,7 +665,7 @@ internal module ProofDriver
       def path = spec.Substring(0, at);
       def bytes = System.IO.File.ReadAllBytes(path);
       when (Digest(bytes) != expected) throw ProofError("verified library digest mismatch: " + path);
-      def (assembly, payload) = ReadResource(bytes, path);
+      def (assembly, payload) = ReadSummaries(bytes, path);
       when (pins.ContainsKey(assembly)) throw ProofError("duplicate verified assembly identity: " + assembly);
       pins[assembly] = expected;
       def root = JsonDocument.Parse(payload).RootElement;
@@ -643,7 +695,42 @@ internal module ProofDriver
     (summaries, pins, unchanging)
   }
 
-  /// The assembly's name and its summary resource.
+  /// The assembly's name and its verified summaries, as one document: from its summaries, or from the resource of a
+  /// library compiled before them.
+  ReadSummaries(bytes : array[byte], path : string) : string * array[byte]
+  {
+    def facts = using (reader = System.Reflection.PortableExecutable.PEReader(System.IO.MemoryStream(bytes)))
+    {
+      unless (reader.HasMetadata) throw ProofError("this is not a .NET assembly: " + path);
+      def metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(reader);
+      (metadata.GetString(metadata.GetAssemblyDefinition().Name), Nemerle.Compiler.method_summary.MethodSummary.OfBytes(metadata))
+    };
+    def (name, found) = facts;
+    mutable library = null;
+    foreach ((scope, kind, text) when scope == null && kind == "library" in found) library = text;
+    if (library == null) ReadResource(bytes, path)
+    else
+    {
+      def stream = System.IO.MemoryStream();
+      def writer = Utf8JsonWriter(stream);
+      def head = JsonDocument.Parse(library).RootElement;
+      writer.WriteStartObject();
+      writer.WritePropertyName("version"); head.GetProperty("version").WriteTo(writer);
+      writer.WritePropertyName("dependencies"); head.GetProperty("dependencies").WriteTo(writer);
+      writer.WriteStartArray("methods");
+      foreach ((_, kind, text) when kind == "proof" in found) writer.WriteRawValue(text);
+      writer.WriteEndArray();
+      writer.WriteStartArray("unchanging");
+      def seen = SCG.HashSet(System.StringComparer.Ordinal);
+      foreach ((_, kind, text) when kind == "unchanging" && seen.Add(text) in found) writer.WriteStringValue(text);
+      writer.WriteEndArray();
+      writer.WriteEndObject();
+      writer.Flush();
+      (name, stream.ToArray())
+    }
+  }
+
+  /// The assembly's name and its summary resource (a library compiled before the summaries).
   ReadResource(bytes : array[byte], path : string) : string * array[byte]
   {
     using (reader = System.Reflection.PortableExecutable.PEReader(System.IO.MemoryStream(bytes)))
@@ -664,7 +751,7 @@ internal module ProofDriver
           result = blob.ReadBytes(length);
         }
       }
-      when (result == null) throw ProofError("this assembly has no verified contract resource: " + path);
+      when (result == null) throw ProofError("this assembly has no verified contract summary: " + path);
       (name, result)
     }
   }
