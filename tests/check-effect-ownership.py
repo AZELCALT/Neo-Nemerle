@@ -72,8 +72,10 @@ CASES = [
     ('loop-performs','C():int { '+F+'mutable s=0; foreach(i in [1,2,3]) s+=perform One.one(); file.Read(s) } W(handle {C()} with {One.one(resume[Owner])=>resume(5)});','a read|a closed|15'),
     ('two-files','C():int { '+F+'let g[Owner]:File=File("b"); def n=perform One.one(); file.Read(n)+g.Read(n) } W(handle {C()} with {One.one(resume[Owner])=>resume(5)});','a read|b read|b closed|a closed|10'),
     ('writer','rule Writer { exclusive; } C():int { let x[Owner]:array[int]=array[1]; def r={ let w[Writer]:array[int]=x; def n=perform One.one(); w[0]=n; n }; x[0]+r } W(handle {C()} with {One.one(resume[Owner])=>resume(5)});','10'),
-    ('async','async F():System.Threading.Tasks.Task[int] { def a=perform One.one(); a } W(1);','!cannot leave `One'),
-    ('async-stream','F():System.Collections.Generic.IEnumerable[int] { yield perform One.one() } W(1);','!cannot leave `One'),
+    # (an async function leaves the effect to whoever awaits it, whose handler it reaches directly)
+    ('async','async F():System.Threading.Tasks.Task[int] { def a=perform One.one(); a } W(1);','1'),
+    # (an iterator leaves the effect to whoever steps it, whose handler it reaches directly)
+    ('async-stream','F():System.Collections.Generic.IEnumerable[int] { yield perform One.one() } W(1);','1'),
     ('async-handled','async F():System.Threading.Tasks.Task[int] { handle { '+F+'def n=perform One.one(); file.Read(n) } with { One.one(resume[Owner])=>resume(3) } } W(F().Result);','a read|a closed|3'),
     ('async-await-held','async F():System.Threading.Tasks.Task[int] { handle { '+F+'await System.Threading.Tasks.Task.Delay(1); def n=perform One.one(); await System.Threading.Tasks.Task.Delay(1); file.Read(n) } with { One.one(resume[Owner])=>resume(3) } } W(F().Result);','a read|a closed|3'),
     ('async-await-never','async F():System.Threading.Tasks.Task[int] { handle { '+F+'await System.Threading.Tasks.Task.Delay(1); def n=perform One.one(); file.Read(n) } with { One.one(resume[Owner])=>0 } } W(F().Result);','a closed|0'),

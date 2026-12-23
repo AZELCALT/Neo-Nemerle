@@ -199,6 +199,8 @@ internal module Ownership
     match (Strip(expression))
     {
       | TExpr.Array | TExpr.Tuple => true
+      // (a struct's `S()': its zero value, held by no one; and `null', which holds nothing)
+      | TExpr.ImplicitValueTypeCtor | TExpr.Literal(Literal.Null) => true
       | TExpr.DefFunctionsIn(functions,TExpr.LocalFunRef(local,_)) =>
         functions.Exists(function=>function.decl.Equals(local))
       | TExpr.Call(TExpr.StaticRef(_, method is IMethod, _), _, _) => method.IsConstructor
@@ -1366,7 +1368,8 @@ internal sealed class OwnershipChecker
     mutable held : OwnershipState=null;
     def known=holder!=null && facts.TryGetValue(holder,out held);
     when(known) Access(holder,value.Location,policy.Mode=="exclusive");
-    facts[local]=OwnershipState(policy,if(known) holder else null,false);
+    // (an exclusive slot takes only exclusive storage: its element is unique, as `l[0]' given to a call is)
+    facts[local]=OwnershipState(policy,if(known) holder else null,policy.Mode=="exclusive");
     when(known) if(policy.Mode=="exclusive") _=held.Writers.Add(local) else _=held.Readers.Add(local);
   }
 
@@ -1705,6 +1708,12 @@ internal sealed class OwnershipChecker
   /// A borrow ends at its last use (Rust's non-lexical lifetimes): before the statement after the last one that names
   /// it, its loans on what it borrows are given back, when nothing borrows from it then and no closure holds it.
   releaseBefore : SCG.Dictionary[object,list[LocalValue]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
+  /// Borrows whose last use has passed while something still held them: released with their last holder.
+  waitingRelease : SCG.HashSet[LocalValue]=SCG.HashSet();
+  /// Closures bound to a local that capture borrows (`def g = () => r.Read(1)'): the borrows, by closure.
+  closureBorrows : SCG.Dictionary[TFunHeader,list[LocalValue]]=SCG.Dictionary();
+  /// The closure a `def' being visited binds, if its value is one.
+  mutable bindingClosure : TExpr;
   releasing : SCG.HashSet[object]=SCG.HashSet(SCG.ReferenceEqualityComparer.Instance);
 
   /// The statements of a scope in the order they run: a sequence's parts, a binding's value and then its scope's.
@@ -1719,10 +1728,28 @@ internal sealed class OwnershipChecker
     }
   }
 
+  /// Whether `expression' uses `local': names it, or names a local function whose body (or a function it names) does.
   static Names(expression : TExpr, local : LocalValue) : bool
+  { Names(expression, local, SCG.HashSet()) }
+
+  static Names(expression : TExpr, local : LocalValue, seen : SCG.HashSet[TFunHeader]) : bool
   {
     mutable found = false;
-    _ = expression.Walk(node => match (node) { | TExpr.LocalRef(other) when other.Equals(local) => found = true; node | _ => if (found) node else null });
+    _ = expression.Walk(node =>
+      if (found) node
+      else match (node)
+      {
+        | TExpr.LocalRef(other) when other.Equals(local) => found = true; node
+        | TExpr.LocalFunRef(function, _) =>
+          match (function.ValKind)
+          {
+            | LocalValue.Kind.Function(header, _) when header.TypedBody != null && seen.Add(header) =>
+              when (Names(header.TypedBody, local, seen)) found = true
+            | _ => ()
+          }
+          node
+        | _ => null
+      });
     found
   }
 
@@ -1731,7 +1758,9 @@ internal sealed class OwnershipChecker
   {
     mutable state;
     unless (facts.TryGetValue(local, out state) && state.Source != null && state.Policy != null
-            && (state.Policy.Mode == "shared" || state.Policy.Mode == "exclusive") && !local.InClosure) return;
+            && (state.Policy.Mode == "shared" || state.Policy.Mode == "exclusive")) return;
+    // (a borrow is in no closure value, which the checker refuses; in an async or iterator body every local is the
+    // state machine's, and a local function that uses it uses it where it is named: see Names)
     def items = Spine(rest).ToArray();
     mutable last = -1;
     for (mutable i = 0; i < items.Length; i++) when (Names(items[i], local)) last = i;
@@ -1747,13 +1776,104 @@ internal sealed class OwnershipChecker
   ReleaseBorrow(local : LocalValue) : void
   {
     mutable state;
-    when (facts.TryGetValue(local, out state) && state.Readers.Count == 0 && state.Writers.Count == 0 && !slotHolders.Contains(local))
+    when (facts.TryGetValue(local, out state))
+      if (state.Readers.Count == 0 && state.Writers.Count == 0 && !slotHolders.Contains(local))
+      {
+        _ = waitingRelease.Remove(local);
+        mutable owner;
+        when (state.Source != null && facts.TryGetValue(state.Source, out owner))
+        { _ = owner.Readers.Remove(local); _ = owner.Writers.Remove(local); }
+        foreach(origin in state.Origins)
+          when(facts.TryGetValue(origin,out owner)) { _=owner.Readers.Remove(local); _=owner.Writers.Remove(local); }
+        // (a borrow held only by this one, whose own last use has passed, goes with it)
+        when (state.Source != null && waitingRelease.Contains(state.Source)) ReleaseBorrow(state.Source);
+        foreach(origin in state.Origins) when (waitingRelease.Contains(origin)) ReleaseBorrow(origin);
+      }
+      else when (state.Source != null) _ = waitingRelease.Add(local);
+  }
+
+  /// `def g = () => r.Read(1)': the closure borrows what its captured borrows borrow, in the strongest of their modes,
+  /// for as long as it is used; it is called as a borrowed callable.
+  LendClosure(local : LocalValue, captured : list[LocalValue]) : void
+  {
+    def known = captured.Filter(borrow => facts.ContainsKey(borrow));
+    when (known.IsEmpty) return;
+    def exclusive = known.Exists(borrow => facts[borrow].Policy.Mode == "exclusive");
+    def state = OwnershipState(OwnershipBinding(if (exclusive) "exclusive" else "shared", null, true, local.Location), known.Head, false);
+    state.Origins = known.Tail;
+    state.BorrowedCallable = true;
+    facts[local] = state;
+    foreach (borrow in known)
+      if (exclusive) _ = facts[borrow].Writers.Add(local) else _ = facts[borrow].Readers.Add(local);
+  }
+
+  /// Whether a borrow of the receiver may call `method' (as Rust's `&self' and `&mut self'): its summary says it keeps
+  /// and returns nothing of its object, and, for a shared borrow, it changes nothing.
+  BorrowCallable(method : IMethod, mode : string, receiver : TExpr) : bool
+  {
+    when (method == null || method.IsStatic) return false;
+    def own(path : string) : bool { path == "t" || path.StartsWith("t.", System.StringComparison.Ordinal) || path.StartsWith("t[", System.StringComparison.Ordinal) }
+    def holders = Nemerle.Compiler.borrow_holders.BorrowHolders.For(method.DeclaringType.Manager);
+    def alias = holders.AliasOf(method, true);
+    def known = method is Nemerle.Compiler.ClassMembers.MethodBuilder || alias != null;
+    def escapes = alias != null && (alias.Stores.Exists((_, source) => own(source)) || alias.Results.Exists(own));
+    _ = receiver;
+    def scalarResult = Ownership.ImmutableType(method.ReturnType)
+      || match (method.ReturnType.Fix()) { | FixedType.Void => true | FixedType.Class(info, _) => info.IsValueType | _ => false };
+    known && !escapes && (alias == null || scalarResult || !alias.Results.Exists(own))
+      && (mode == "exclusive" || !holders.Writes(method))
+  }
+
+  /// The owner a `using' binds (`def x = f; try ... finally dispose x' with `f' an owned resource), or null.
+  UsingOwner(local : LocalValue, value : TExpr, cleanup : TExpr) : LocalValue
+  {
+    def source = match (Ownership.Strip(value)) { | TExpr.LocalRef(source) => source | _ => null };
+    mutable state;
+    mutable disposes = false;
+    when (cleanup != null)
+      _ = cleanup.Walk(n => { match (n) { | TExpr.LocalRef(other) when other.Equals(local) => disposes = true | _ => () } null });
+    if (source != null && disposes && facts.TryGetValue(source, out state) && state.Policy != null && state.Policy.Mode == "owned"
+        && match (source.Type.Hint) { | Some(FixedType.Class(info, _)) => Ownership.DisposableType(info) | _ => false })
+      source
+    else null
+  }
+
+  /// A pattern's name for a part of a matched owned or borrowed value: a shared borrow of it for the branch.
+  Lend(bound : LocalValue, root : LocalValue, location : Location, borrows : SCG.List[LocalValue]) : void
+  {
+    facts[bound] = OwnershipState(OwnershipBinding("shared", null, true, location), root, false);
+    _ = facts[root].Readers.Add(bound);
+    borrows.Add(bound);
+  }
+
+  /// The names a pattern gives inside it (`Full(x)'), each lent from `root' when it is an owned or borrowed value.
+  PatternNames(pattern : Pattern, top : bool, root : LocalValue, borrows : SCG.List[LocalValue]) : void
+  {
+    match (pattern)
     {
-      mutable owner;
-      when (state.Source != null && facts.TryGetValue(state.Source, out owner))
-      { _ = owner.Readers.Remove(local); _ = owner.Writers.Remove(local); }
-      foreach(origin in state.Origins)
-        when(facts.TryGetValue(origin,out owner)) { _=owner.Readers.Remove(local); _=owner.Writers.Remove(local); }
+      | Pattern.As(rest, bound) =>
+        when (!top && root != null && facts.ContainsKey(root) && !facts.ContainsKey(bound)
+              && !Ownership.ImmutableType(bound.Type)
+              && !(match (bound.Type.Hint) { | Some(FixedType.Class(info, _)) => info.IsValueType && info.FullName.StartsWith("System.", System.StringComparison.Ordinal) | _ => false }))
+          Lend(bound, root, pattern.Location, borrows);
+        PatternNames(rest, false, root, borrows)
+      | Pattern.Tuple(items) => foreach (item in items) PatternNames(item, false, root, borrows)
+      | Pattern.Record(fields) => foreach ((_, item) in fields) PatternNames(item, false, root, borrows)
+      | Pattern.Application(_, item) => PatternNames(item, false, root, borrows)
+      | _ => ()
+    }
+  }
+
+  /// Operators and methods that only look at their arguments: identity and equality, hashing, the text of a value.
+  static LooksOnly(func : TExpr, method : IMethod) : bool
+  {
+    match (Ownership.Strip(func))
+    {
+      | TExpr.OpCode(name) => name == "==" || name == "!=" || name == "==.ref" || name == "!=.ref"
+      | _ =>
+        method != null && ["Equals", "ReferenceEquals", "op_Equality", "op_Inequality", "GetHashCode", "ToString", "IsNullOrEmpty"].Contains(method.Name)
+          && (method.DeclaringType.FullName == "System.Object" || method.DeclaringType.FullName == "System.String"
+              || method.Name == "op_Equality" || method.Name == "op_Inequality" || method.Name == "Equals" && method.IsStatic)
     }
   }
 
@@ -1909,6 +2029,30 @@ internal sealed class OwnershipChecker
           foreach(clause in clauses) Visit(clause.Function);
           node
 
+        // `using (f) body' over an owner: the `using' disposes it, so it takes over the owner's cleanup; the owner stays
+        // usable in the body and counts as moved after it (once disposed, as C#'s `using')
+        | TExpr.DefValIn(local, value, TExpr.TryFinally(body, cleanup)) when reachable && Ownership.Policy(local, value) == null
+            && UsingOwner(local, value, cleanup) != null =>
+          def owner = UsingOwner(local, value, cleanup);
+          Visit(value);
+          // (the `using' has the owner from here, whether its body ends or throws)
+          value.OwnershipMove = Place(value);
+          def named = !local.Name.StartsWith("_N_", System.StringComparison.Ordinal);
+          when (named)
+          {
+            facts[local] = OwnershipState(OwnershipBinding("shared", null, true, value.Location), owner, false);
+            _ = facts[owner].Readers.Add(local);
+          }
+          Visit(body);
+          when (named) EndBinding(local);
+          mutable state;
+          when (reachable && facts.TryGetValue(owner, out state))
+          {
+            if (state.Availability != 1 || state.MovedPaths.Count > 0)
+              Error(owner, value.Location, "an owner given to `using' cannot be moved inside it: the `using' disposes it");
+            else Move(owner, value.Location);
+          }
+          node
         | TExpr.DefValIn(local, value, rest) =>
           def policy = Ownership.Policy(local, value);
           if (reachable)
@@ -1924,7 +2068,15 @@ internal sealed class OwnershipChecker
               facts[local]=OwnershipState(OwnershipBinding("shared",policy.Rule,true,value.Location),source,false);
               _=reserved.Readers.Add(local);
             }
-            Visit(value,policy!=null,policy!=null && policy.Mode=="owned",policy!=null && policy.Mode=="shared");
+            def closure=match(Ownership.Strip(value)) { | TExpr.DefFunctionsIn(_,TExpr.LocalFunRef) as made when policy==null => made | _ => null };
+            def outerClosure=bindingClosure;
+            bindingClosure=closure;
+            try Visit(value,policy!=null,policy!=null && policy.Mode=="owned",policy!=null && policy.Mode=="shared")
+            finally bindingClosure=outerClosure;
+            def lentBy=if(closure==null) None() else match(closure) { | TExpr.DefFunctionsIn(functions,TExpr.LocalFunRef(made,_)) =>
+                functions.Find(function=>function.decl!=null && function.decl.Equals(made)) | _ => None() };
+            mutable closureLoans=[];
+            def lendsBorrows=match(lentBy) { | Some(function) => closureBorrows.TryGetValue(function,out closureLoans) | _ => false };
             when(reserve)
             {
               mutable current;
@@ -1932,6 +2084,7 @@ internal sealed class OwnershipChecker
               _=facts.Remove(local);
             }
             if (policy != null) Initialize(local, value, policy);
+            else if (lendsBorrows) LendClosure(local, closureLoans);
             else if (SlotPolicy(value) != null && !Ownership.Scalar(value) && !Ownership.ImmutableType(value.Type)) SlotBinding(local, value);
             else Escape(value, false);
             PlanRelease(local, rest);
@@ -1995,8 +2148,12 @@ internal sealed class OwnershipChecker
           def local = Root(target);
           mutable state : OwnershipState=null;
           def targetPlace=Place(target);
+          // (a field of an object no binding here owns, or a static field: its own declaration says what it keeps)
+          def directField=match(Ownership.Strip(target)) { | TExpr.FieldMember(_,field) => field | TExpr.StaticRef(_,field is IField,_) => field | _ => null };
           def fieldPolicy=if(targetPlace!=null && targetPlace.Field!=null)
-            Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(targetPlace.Field) else null;
+            Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(targetPlace.Field)
+            else if(directField!=null) Nemerle.Compiler.ownership_fields.OwnershipFields.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).Get(directField)
+            else null;
           def targetSlot=SlotPolicy(target);
           def ownedElement=Ownership.Strip(target) is TExpr.ArrayIndexer && (if(targetSlot!=null) targetSlot.Mode=="owned" else OwnedStorage(target));
           def ownedTarget=target is TExpr.LocalRef && local!=null && facts.TryGetValue(local,out state) && state.Policy.Mode=="owned"
@@ -2110,7 +2267,10 @@ internal sealed class OwnershipChecker
                 parent=container.Source;
               }
             }
-            when(fieldPolicy!=null && fieldPolicy.Mode=="owned") node.OwnershipRestore=place;
+            // (an owned field no binding here tracks: the store drops what it held; see the lowering)
+            when(fieldPolicy!=null && fieldPolicy.Mode=="owned")
+              node.OwnershipRestore=if(place!=null && place.Root!=null && facts.ContainsKey(place.Root)) place
+                else Nemerle.Compiler.ownership_places.OwnershipPlace(null,null,[],target,null);
             when(fieldPolicy!=null && fieldPolicy.Mode=="owned" && place!=null && place.Root!=null)
             {
               mutable parent : OwnershipState=null;
@@ -2183,15 +2343,20 @@ internal sealed class OwnershipChecker
                   || state.BorrowedCallable && Ownership.IdentitySource(receiver)!=null && method.Name=="Apply"
                   || method.DeclaringType.FullName == "System.Array"
                   && ["get_Length", "get_LongLength", "get_Rank", "GetLength", "GetLongLength", "GetLowerBound", "GetUpperBound"].Contains(method.Name);
-                if (state.Policy.Mode != "owned" && !readOnly)
-                  Error(local, node.Location, "a borrow cannot call a method without a checked ownership contract");
+                if (state.Policy.Mode != "owned" && !readOnly && !BorrowCallable(method, state.Policy.Mode, receiver))
+                  Error(local, node.Location,
+                    if (state.Policy.Mode == "shared" && BorrowCallable(method, "exclusive", receiver))
+                      $"a shared borrow cannot call `$(method.Name)': it changes its object (borrow it exclusively)"
+                    else $"a borrow cannot call `$(method.Name)': it may keep or return its object, or what it holds");
                 else
                 {
+                  // (a method that changes nothing of its object and keeps none of it only reads it, `&self')
+                  def reads=readOnly || BorrowCallable(method, "shared", receiver);
                   def place=Place(getterSource ?? receiver);
-                  if(place!=null && !place.Path.IsEmpty) CheckPlace(place,!readOnly)
-                  else Access(local,node.Location,!readOnly);
+                  if(place!=null && !place.Path.IsEmpty) CheckPlace(place,!reads)
+                  else Access(local,node.Location,!reads);
+                  unless (reads) state.Unique = false;
                 }
-                unless (readOnly) state.Unique = false;
               }
               if(getterSource!=null && Place(getterSource)!=null && Place(getterSource).Root!=null)
                 VisitPlaceOperands(receiver)
@@ -2239,6 +2404,9 @@ internal sealed class OwnershipChecker
               // (a law of the library: its combinators read the array and keep none of it)
               if(Nemerle.Compiler.library_laws.LibraryLaws.ReadsArray(method,argumentIndex,argument.expr.Type))
                 OwnershipBinding("shared","a law of the library: it reads the array and keeps none of it",true,argument.expr.Location)
+              // (comparing, hashing or describing a value only looks at it: `f == null', `Equals', `ToString')
+              else if(LooksOnly(func,method))
+                OwnershipBinding("shared","it only compares or describes the value",true,argument.expr.Location)
               else Nemerle.Compiler.inferred_borrows.InferredBorrows.For(argument.expr.Type.Manager)
                 .Policy(method,argumentIndex,binding,argument.expr.Location)
               else explicitPolicy;
@@ -2370,6 +2538,8 @@ internal sealed class OwnershipChecker
                 mutable closureBody=child;
                 mutable immutableCaptures : list[LocalValue]=[];
                 mutable sharedCaptures : list[LocalValue]=[];
+                mutable borrowCaptures : list[LocalValue]=[];
+                def bound=bindingClosure!=null && System.Object.ReferenceEquals(Ownership.Strip(bindingClosure),node);
                 mutable captures=function.OwnershipCaptures;
                 _ = child.Walk(inner =>
                 {
@@ -2393,6 +2563,11 @@ internal sealed class OwnershipChecker
                       {
                         unless(captures.Exists(capture=>capture.Source.Equals(local)))
                           captures ::= Nemerle.Compiler.ownership_closures.OwnershipCapturePlan(local,function);
+                      }
+                      // (a closure bound to a local holds the borrows it captures while it is used: see LendClosure)
+                      else if(bound && (policies[local].Mode=="shared" || policies[local].Mode=="exclusive") && facts.ContainsKey(local))
+                      {
+                        unless(borrowCaptures.Contains(local)) borrowCaptures ::= local;
                       }
                       else Error(local, inner.Location, "a borrowed policy binding cannot escape into a closure");
                     | _ => ();
@@ -2432,8 +2607,9 @@ internal sealed class OwnershipChecker
                     });
                 }
                 def borrowedResults=NamedResults(function,closureBody,lent);
+                unless(borrowCaptures.IsEmpty) closureBorrows[function]=borrowCaptures;
                 function.body = FunBody.Typed(nested.Run(closureBody,
-                  captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures+lent.Rev(),borrowedLeaves=borrowedResults,
+                  captures.Map(capture=>capture.Value)+immutableCaptures+sharedCaptures+borrowCaptures+lent.Rev(),borrowedLeaves=borrowedResults,
                   resultOrigins=if(function.OwnershipOrigins==null) null
                     else function.OwnershipOrigins.Filter(index=>index<function.Parameters.Length).Map(index=>function.Parameters.Nth(index).Declaration)));
               | _ => ();
@@ -2475,8 +2651,13 @@ internal sealed class OwnershipChecker
           def slotNamed=SlotPolicy(subject)!=null && !Ownership.Scalar(subject) && !Ownership.ImmutableType(subject.Type)
             && cases.ForAll(branch=>branch.patterns.ForAll(fun (item) { | (Pattern.Wildcard,_,[]) | (Pattern.As(Pattern.Wildcard,_),_,[]) => true | _ => false }));
           // The discard pattern reads its subject without storing a new alias.
+          // A pattern names the subject itself only at its top (`| x =>', `| ... as x =>'); one that tests its shape or
+          // binds its fields reads it (a field binding is a field read, checked as one through the bindings below).
+          def namesSubject(pattern : Pattern) : bool { match (pattern) { | Pattern.As(_, _) => true | _ => false } }
           when(!slotNamed && cases.Exists(branch=>branch.patterns.Exists(fun (item)
-            { | (Pattern.Wildcard,_,[]) => false | _ => true }))) Escape(subject,false);
+            { | (pattern,_,_) => namesSubject(pattern) }))) Escape(subject,false);
+          def matchedRoot=Root(subject);
+          when(matchedRoot!=null && facts.ContainsKey(matchedRoot)) Access(matchedRoot,subject.Location,false);
           mutable before = CopyFacts();
           def entered = reachable;
           mutable merged : SCG.Dictionary[LocalValue, OwnershipState] = null;
@@ -2499,9 +2680,20 @@ internal sealed class OwnershipChecker
               | _ => []
             };
             distinctIndices = selected + known;
+            // (a pattern's name for a field of an owned or borrowed subject borrows the subject, shared, for the branch:
+            // as Rust's `match &b { Full(x) => ... }')
+            def patternBorrows = SCG.List.[LocalValue]();
+            foreach ((pattern, _, _) in branch.patterns) PatternNames(pattern, true, matchedRoot, patternBorrows);
             foreach ((_, guard, bindings) in branch.patterns)
             {
-              foreach ((_, initializer) in bindings) { Visit(initializer); Escape(initializer, false); }
+              foreach ((bound, initializer) in bindings)
+              {
+                Visit(initializer);
+                if (matchedRoot != null && facts.ContainsKey(matchedRoot) && System.Object.ReferenceEquals(Root(initializer), matchedRoot)
+                    && !Ownership.Scalar(initializer) && !Ownership.ImmutableType(initializer.Type) && !facts.ContainsKey(bound))
+                  Lend(bound, matchedRoot, initializer.Location, patternBorrows)
+                else Escape(initializer, false);
+              }
               Visit(guard);
             }
             def named=if(slotNamed) branch.patterns.FoldLeft([],fun(item,acc) { match(item) { | (Pattern.As(_,local),_,_) => local :: acc | _ => acc } }) else [];
@@ -2509,6 +2701,7 @@ internal sealed class OwnershipChecker
             def guarded = CopyFacts();
             Visit(branch.body);
             foreach(local in named) EndBinding(local);
+            foreach(local in patternBorrows) EndBinding(local);
             when (reachable) reached ::= selected;
             when (reachable)
               if (merged == null) merged = CopyFacts();

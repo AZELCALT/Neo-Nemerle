@@ -89,22 +89,33 @@ it violates the type system, the same way generic types were "not here yet" befo
   stores, returns and keeps apart goes into its library; an ordinary .NET call is taken to store nothing. Rules are
   written in parts, `rule Tx { live always; use write, move; exclusive; must; }`: how long (`live call`, `always`, a
   borrow `x`, `x within y`), what for (read, write, lend, move), shared or exclusive, and how often (many, once,
-  must). Lifetimes are written only where a borrow is held, as `live x within y`. Keep ownership opt-in through policies and leave managed memory with the
-  CLR.
+  must). Lifetimes are written only where a borrow is held, as `live x within y`. A borrow ends at its last use, in
+  `async` and iterator bodies too, and a closure bound to a local (`def g = () => r.Read(1)`) holds the borrows it
+  captures while it is used. Keep ownership opt-in through policies and leave managed memory with the CLR.
+- **Owned storage outside a function.** An owned field (`let Keep[Owner] : File`), instance or static, takes an
+  owner by a move and disposes what it held; a plain field or static refuses an owner, as a plain binding does. At a
+  script's top level, `let f[Owner]` is a local of the top-level code, disposed where it ends: the file's functions
+  are given it as an argument, not shared module state.
 - **Owned values and handlers.** A handler takes a continuation holding an affine owner or a live borrow with
   `resume[Owner]`, which is called at most once. Interface and virtual slots can publish a one-shot requirement
   for declared effects based on implementations in the same compilation. A later implementation must fit the
   slot's published requirements. Function values that leave an effect with a live owner or borrow remain open.
-  An `async` function
-  cannot leave an effect to its caller at all. A value held across an `await` whose task never ends is not disposed of.
+  A value held across an `await` whose task never ends is not disposed of.
+- **Effects where no continuation can be taken.** An iterator, an `async` function or a function given to compiled
+  code (`List.Map`, `List.ForEach`) leaves its effects to the handler of whoever steps or calls it, reached directly.
+  There the clause either ends with `resume(v)`, called once, or returns without resuming, which ends its `handle` with
+  that value (passing the compiled frames between as an exception does). A clause that resumes twice or does more
+  after resuming cannot run there: it is a runtime error that says so, not a compile-time one.
 - **Flix-inspired regions.** Named regions cover fresh arrays of any element (struct element fields too), loops and
   branches, `@` in loops and in local functions that are only called, and helpers that read, write or allocate in the
   caller's region. `State(r)` is an effect of its own: a helper may do IO and other work, and the caller's region ends
   only `State(r)`. Objects of any class are region storage too, tagged with the region like arrays, and nested storage
-  stays in the region. A helper has up to four regions, `State(q)` and `State(r)` each its own. Constructors and
+  stays in the region. A helper has up to 32 regions, `State(q)` and `State(r)` each its own. Constructors and
   methods that keep to their object are checked and marked in the library (`RegionOwn`), so a region object's state is
-  the region's. Base constructor calls use the base constructor’s effect summary. Open: calls on
-  objects read out of other storage and overrides in sealed classes.
+  the region's; an override in a sealed class and `base.M()` run their own bodies. Base constructor calls use the base
+  constructor’s effect summary. A region may be used in an `async` function, across `await`; storage captured by a
+  function value is refused, since the value may outlive the region. Open: calls on objects read out of other storage
+  that are not the region's elements.
 - **Effects of .NET calls.** An ordinary .NET call counts as `IO`. Looking inside such calls is a later experiment.
 - **Testing.** Planned: random programs checked against an oracle, a comparison with `rustc`, and switching the
   checker's rules off one at a time to see which no test notices.

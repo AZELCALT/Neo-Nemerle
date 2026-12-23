@@ -530,11 +530,48 @@ internal sealed class HandledContinuation : EffectContinuation
   }
 }
 
+// A runner started while another runs native code (a function called by compiled code, an iterator or an async body
+// stepped from there) sends what it does not handle to the other's handlers, as they are at that moment.
+internal sealed class EffectFallback
+{
+  public Runner : EffectCoroutine;
+  public Fixed : EffectStackFrame;
+  public Next : EffectFallback;
+  public this(runner : EffectCoroutine, fixedStack : EffectStackFrame, next : EffectFallback)
+  { Runner=runner; Fixed=fixedStack; Next=next; }
+  public Frames() : EffectStackFrame { if(Runner!=null) Runner.Frames else Fixed }
+}
+
+// A clause reached that way: `resume(v)' at its end gives `v' to the perform; there is no continuation to run past it.
+internal sealed class EffectDirectResume : EffectStep
+{
+  public Value : object;
+  public this(value : object) { Value=value; }
+}
+
+internal sealed class EffectDirectContinuation : EffectContinuation
+{
+  public override Resume(value : object) : EffectStep { EffectDirectResume(value) }
+}
+
+// A clause reached that way that returns without resuming: its value is its `handle''s, through the compiled frames
+// between, as an exception passes them.
+public sealed class EffectDirectAbort : System.Exception
+{
+  internal Target : EffectStackFrame;
+  public Value : object;
+  internal this(target : EffectStackFrame, value : object)
+  { base("an effect handler returned without resuming: its `handle' ends with this value"); Target=target; Value=value; }
+}
+
 public sealed class EffectCoroutine : System.IDisposable
 {
+  static ambient : System.Threading.AsyncLocal[EffectCoroutine]=System.Threading.AsyncLocal();
+  mutable fallback : EffectFallback;
   mutable current : EffectStep;
   mutable stack : EffectStackFrame;
   mutable done : bool;
+  internal Frames : EffectStackFrame { get { if(done) null else stack } }
   public mutable Current : object;
   public mutable CurrentIsAwait : bool;
   public mutable Disposing : bool;
@@ -542,12 +579,58 @@ public sealed class EffectCoroutine : System.IDisposable
   public this(step : EffectStep, handlers : EffectHandlerFrame)
   {
     current=step;
+    def outer=ambient.Value;
+    when(outer!=null && !outer.done) fallback=EffectFallback(outer,null,outer.fallback);
     def initial : System.Collections.Generic.Stack[EffectHandler] = System.Collections.Generic.Stack();
     mutable context : EffectHandlerFrame = handlers;
     while (context != null) { initial.Push(context.Handler); context = context.Parent; }
     while (initial.Count > 0) stack = EffectStackFrame(null, initial.Pop(), stack);
   }
   public MoveNext() : bool
+  {
+    def previous=ambient.Value;
+    def swap = !System.Object.ReferenceEquals(previous,this);
+    when(swap) ambient.Value=this;
+    try Step() finally when(swap) ambient.Value=previous;
+  }
+
+  /// A request no handler of this runner takes: the clause of the runner it was started under, run here.
+  Direct(request : EffectRequest) : EffectStep
+  {
+    mutable level=fallback;
+    mutable found : EffectStackFrame=null;
+    while(level!=null && found==null)
+    {
+      mutable frame=level.Frames();
+      while(frame!=null && (frame.Handler==null || !frame.Handler.Handles(request.Effect,request.Operation))) frame=frame.Parent;
+      if(frame!=null) found=frame else level=level.Next;
+    }
+    when(found==null)
+    {
+      // (an operation's identity is `assembly:M:Effect`0::name:signature': its name is what the message needs)
+      def operation=request.Operation;
+      def at=operation.LastIndexOf("::",System.StringComparison.Ordinal);
+      def name=if(at<0) operation else { def rest=operation.Substring(at+2); def colon=rest.IndexOf(':'); if(colon<0) rest else rest.Substring(0,colon) };
+      throw System.InvalidOperationException("Unhandled effect: " + request.Effect.Name + "." + name
+        + " is performed where no handler of it is active");
+    }
+    def clause=EffectCoroutine(found.Handler.Handle(request,EffectDirectContinuation()),null);
+    clause.fallback=EffectFallback(null,found.Parent,level.Next);
+    mutable value : object=null;
+    try
+    {
+      when(clause.MoveNext()) throw System.InvalidOperationException("A coroutine suspension requires a coroutine caller.");
+      value=clause.Result;
+    }
+    finally clause.Dispose();
+    match(value)
+    {
+      | direct is EffectDirectResume => request.Continuation.Resume(direct.Value)
+      | _ => throw EffectDirectAbort(found,value)
+    }
+  }
+
+  Step() : bool
   {
     when(done) return false;
     Current=null;CurrentIsAwait=false;
@@ -606,10 +689,20 @@ public sealed class EffectCoroutine : System.IDisposable
             current=EffectBind(cleanup,EffectAfterCleanup(exit));
           }
         | unwind is EffectUnwind =>
+          def abort=match(unwind.Dispatch.SourceException)
+          {
+            | aborted is EffectDirectAbort => aborted
+            | many is System.AggregateException when many.InnerExceptions.Count==1 && many.InnerException is EffectDirectAbort =>
+              many.InnerException :> EffectDirectAbort
+            | _ => null
+          };
           mutable frame=stack;
-          while(frame!=null && frame.Cleanup==null && frame.Catcher==null
-            && !(frame.Suspension!=null && !frame.Suspension.Entered)) frame=frame.Parent;
+          while(frame!=null && frame.Cleanup==null && (frame.Catcher==null || abort!=null)
+            && !(frame.Suspension!=null && !frame.Suspension.Entered)
+            && !(abort!=null && System.Object.ReferenceEquals(frame,abort.Target))) frame=frame.Parent;
           if(frame==null) {stack=null;escaping=unwind.Dispatch;}
+          else if(abort!=null && System.Object.ReferenceEquals(frame,abort.Target))
+          { stack=frame.Parent; current=EffectResult(abort.Value); }
           else
           {
             stack=frame.Parent;
@@ -650,12 +743,26 @@ public sealed class EffectCoroutine : System.IDisposable
           mutable selected : EffectStackFrame = stack;
           while (selected != null && (selected.Handler == null || !selected.Handler.Handles(request.Effect, request.Operation)))
             selected = selected.Parent;
-          when (selected == null)
-            throw System.InvalidOperationException("Unhandled effect: " + request.Effect.FullName + "." + request.Operation);
-          def suspension=EffectSuspension(stack,selected.Parent);
-          def resume = HandledContinuation(request.Continuation, stack, selected.Parent,suspension);
-          stack = EffectStackFrame(null,null,selected.Parent,suspension=EffectSuspensionActivation(suspension));
-          current = selected.Handler.Handle(request, resume);
+          if (selected == null) current = Direct(request);
+          else
+          {
+            def suspension=EffectSuspension(stack,selected.Parent);
+            def resume = HandledContinuation(request.Continuation, stack, selected.Parent,suspension);
+            stack = EffectStackFrame(null,null,selected.Parent,suspension=EffectSuspensionActivation(suspension));
+            current = selected.Handler.Handle(request, resume);
+          }
+        | direct is EffectDirectResume =>
+          mutable frame=stack;
+          while(frame!=null)
+          {
+            when(frame.Continuation!=null || frame.Cleanup!=null || frame.Catcher!=null || frame.Handler!=null
+                 || frame.Scope!=null || frame.Suspension!=null)
+              throw System.InvalidOperationException("the handler of an effect performed in a function called by compiled code, "
+                + "an iterator or an async function must end with `resume(...)', called once: there is nothing to run after it there");
+            frame=frame.Parent;
+          }
+          Result=direct;done=true;current=null;
+          return false;
         | _ => throw System.InvalidOperationException("An effect computation returned an invalid step.");
         }
       }

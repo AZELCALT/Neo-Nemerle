@@ -53,6 +53,7 @@ internal sealed class OwnershipContracts
   resolvingGetters : SCG.HashSet[IMethod]=SCG.HashSet();
   emittedGetters : SCG.HashSet[IMethod]=SCG.HashSet();
   ownedResults : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
+  freshResults : SCG.Dictionary[IMethod,bool]=SCG.Dictionary();
   contracts : SCG.Dictionary[IMethod,list[OwnershipBinding]]=SCG.Dictionary();
   validated : SCG.HashSet[IMethod]=SCG.HashSet();
   identities : SCG.Dictionary[IMethod,string]=SCG.Dictionary();
@@ -744,9 +745,117 @@ internal sealed class OwnershipContracts
   {
     match(Ownership.WithoutThrowingConversion(expression))
     {
-      | TExpr.Call(function,_,_) => CallReturnsOwned(CalledMethod(function))
+      | TExpr.Call(function,_,_) => def method=CalledMethod(function); CallReturnsOwned(method) || FreshResult(method)
       | _ => false;
     }
+  }
+
+  /// A method of this compilation, not overridable, whose every result is a new object no one else holds (`File("a")',
+  /// or a local made so that is only changed and read, never stored or given away): its caller may own the result,
+  /// as it may a constructor's.
+  public FreshResult(method : IMethod) : bool
+  {
+    def source=match(method) { | source is MethodBuilder => source | _ => null };
+    when(source==null || source.IsAbstract || source.Attributes %&& (NemerleModifiers.Virtual | NemerleModifiers.Override) && !(source.Attributes %&& NemerleModifiers.Sealed) || source.IsConstructor) return false;
+    match(source.ReturnType.Fix())
+    {
+      | FixedType.Class(info,_) when !info.IsValueType && !info.IsDelegate && !Ownership.ImmutableType(source.ReturnType) => ()
+      | FixedType.Array => ()
+      | _ => return false
+    }
+    lock(freshResults)
+    {
+      mutable known;
+      when(freshResults.TryGetValue(method,out known)) return known;
+      freshResults[method]=false;
+    }
+    def body=Nemerle.Compiler.borrow_holders.BorrowHolders.For(manager).BodyOf(source);
+    def result=body!=null && FreshBody(body);
+    lock(freshResults) freshResults[method]=result;
+    result
+  }
+
+  FreshBody(body : TExpr) : bool
+  {
+    def holders=Nemerle.Compiler.borrow_holders.BorrowHolders.For(manager);
+    // a local made fresh whose every other use only changes or reads it
+    def keptLocal(local : LocalValue) : bool
+    {
+      when(local.InClosure || local.IsMutable) return false;
+      mutable made=false;
+      mutable kept=true;
+      def receiver(value : TExpr) : bool { match(Ownership.Strip(value)) { | TExpr.LocalRef(other) => other.Equals(local) | _ => false } }
+      def uses=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+      _=body.Walk(node=>
+      {
+        match(node)
+        {
+          | TExpr.DefValIn(other,value,_) when other.Equals(local) => made=Ownership.FreshRoot(value) || IsOwnedResultCall(value)
+          | TExpr.FieldMember(obj,_) when receiver(obj) => _=uses.Add(Ownership.Strip(obj))
+          | TExpr.Assign(TExpr.FieldMember(_,_),value) when receiver(value) => kept=false
+          | TExpr.Call(function,arguments,_) =>
+            match(Ownership.Strip(function))
+            {
+              | TExpr.MethodRef(obj,callee,_,_) when receiver(obj) =>
+                def alias=holders.AliasOf(callee,true);
+                def own(path : string) : bool { path=="t" || path.StartsWith("t.",System.StringComparison.Ordinal) || path.StartsWith("t[",System.StringComparison.Ordinal) }
+                if(callee is MethodBuilder && (alias==null || !alias.Stores.Exists((_,from)=>own(from)) && !alias.Results.Exists(own)))
+                  _=uses.Add(Ownership.Strip(obj))
+                else kept=false
+              | _ => ()
+            }
+            when(arguments.Exists(argument=>receiver(argument.expr))) kept=false
+          | _ => ()
+        }
+        null
+      });
+      when(!made || !kept) return false;
+      // (every other naming of it is one of those uses, or a result)
+      def tails=SCG.HashSet.[TExpr](System.Collections.Generic.ReferenceEqualityComparer.Instance);
+      def collect(value : TExpr) : void
+      {
+        match(value)
+        {
+          | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => collect(last)
+          | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => collect(inner)
+          | TExpr.If(_,yes,no,_,_) => collect(yes); collect(no)
+          | TExpr.Match(_,cases) => foreach(branch in cases) collect(branch.body)
+          | other => _=tails.Add(Ownership.Strip(other))
+        }
+      }
+      collect(body);
+      _=body.Walk(node=>
+      {
+        match(node)
+        {
+          | TExpr.LocalRef(other) when other.Equals(local) && !uses.Contains(node) && !tails.Contains(node) => kept=false
+          | _ => ()
+        }
+        null
+      });
+      kept
+    }
+    def fresh(value : TExpr) : bool
+    {
+      match(value)
+      {
+        | TExpr.Sequence(_,last) | TExpr.DefValIn(_,_,last) | TExpr.DefFunctionsIn(_,last) => fresh(last)
+        | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => fresh(inner)
+        | TExpr.If(_,yes,no,_,_) => fresh(yes) && fresh(no)
+        | TExpr.Match(_,cases) => cases.ForAll(branch=>fresh(branch.body))
+        | TExpr.Throw => true
+        | other =>
+          match(Ownership.Strip(other))
+          {
+            | TExpr.LocalRef(local) => keptLocal(local)
+            | stripped => Ownership.FreshRoot(stripped) || IsOwnedResultCall(stripped)
+          }
+      }
+    }
+    // (a body with early returns, `return x', is left to its declaration)
+    mutable jumps=false;
+    _=body.Walk(node=>{ match(node) { | TExpr.Goto | TExpr.Label => jumps=true | _ => () } null });
+    !jumps && fresh(body)
   }
 
   public CheckBorrowedConstructor(method : MethodBuilder, body : TExpr, origins : list[LocalValue]) : bool

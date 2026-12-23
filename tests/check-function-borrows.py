@@ -47,7 +47,9 @@ CASES = [
     ('returned','Make():(x[Reader]:File)->int { fun(x[Reader]:File) { x.N+4 } } Run(f:(x[Reader]:File)->int):int { '+O+'f(file) } W(Run(Make()));','closed|5'),
     ('call-while-writer','Run(f:(x[Reader]:File)->int):int { '+O+'let w[Writer]:File=file; f(file)+w.N } W(Run(x=>x.N+1));','!error'),
     ('async-lambda','Run(f:(x[Reader]:File)->System.Threading.Tasks.Task[int]):int { '+O+'f(file).Result } W(Run(async x=>{ await System.Threading.Tasks.Task.Delay(1); x.N+1 }));','!error'),
-    ('capture-in-inner','Run(f:(x[Reader]:File)->int):int { '+O+'f(file) } W(Run(x=>{ def h=()=>x.N+1; h() }));','!error'),
+    # (a closure bound to a local holds the borrow it captures while it is used)
+    ('capture-in-inner','Run(f:(x[Reader]:File)->int):int { '+O+'f(file) } W(Run(x=>{ def h=()=>x.N+1; h() }));','closed|2'),
+    ('capture-in-inner-escape','module K { public mutable Keep : void -> int; } Run(f:(x[Reader]:File)->int):int { '+O+'f(file) } W(Run(x=>{ def h=()=>x.N+1; K.Keep=h; 0 }));','!error'),
     ('plain-untouched','Run(f:File->int):int { f(File()) } W(Run(x=>x.N+1));','2'),
     ('returned-bare','Make():(x[Reader]:File)->int { x=>x.N+4 } W(1);','!say the rule'),
     ('field-of-functions','class Box { public F:(x[Reader]:File)->int; public this(f:(x[Reader]:File)->int) { F=f; } } Run(b:Box):int { '+O+'b.F(file) } W(Run(Box(x=>x.N+2)));','closed|3'),

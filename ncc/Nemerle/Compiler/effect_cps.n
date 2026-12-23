@@ -41,9 +41,13 @@ internal sealed class EffectCps
   mutable coroutineCursor : LocalValue;
   resumable : (TExpr.Call * TFunHeader) -> TExpr;
 
+  /// The continuation that ends a computation with its value: a call given it is in tail position.
+  returning : (TExpr * TFunHeader) -> TExpr;
+
   public this(ctx : Typer, resumable : (TExpr.Call * TFunHeader) -> TExpr)
   {
     this.ctx=ctx; this.resumable=resumable;
+    returning=(value,_)=>Result(value);
     runtime=Lookup(["Nemerle","effect_runtime","EffectComputation"]);
     step=Lookup(["Nemerle","effect_runtime","EffectStep"]).GetMemType();
   }
@@ -286,7 +290,25 @@ internal sealed class EffectCps
   {
     // Constructing a computation does not run any user code. The runner enters
     // the thunk, including its native exceptions, under the active handlers.
-    Call("Delay",[Frame(owner,[],(_,frame)=>Lower(expression,frame,(value,_)=>Result(value)))])
+    Call("Delay",[Frame(owner,[],(_,frame)=>Lower(expression,frame,returning))])
+  }
+
+  /// A perform where no continuation is taken (in an iterator or an async body that leaves the effect to its caller):
+  /// the handler is reached directly, from where the body is stepped (`EffectComputation.Run(Request(...))').
+  public Direct(call : TExpr.Call, arguments : list[TExpr]) : TExpr
+  {
+    def operation=call.SourceEffectOperation;
+    def boxed=arguments.Map(value=>TExpr.TypeConversion(ctx.Manager.InternalType.Object,value,
+      ctx.Manager.InternalType.Object,if(value.Type.IsValueType || value.Type.Hint is Some(FixedType.StaticTypeVarRef))
+        ConversionKind.Boxing() else ConversionKind.UpCast()) : TExpr);
+    def request=Call("Request",[
+      TExpr.TypeOf(ctx.Manager.InternalType.Type,operation.Effect.GetMemType()),
+      TExpr.Literal(ctx.Manager.InternalType.String,Literal.String(operation.Identity)),
+      ArrayValue(FixedType.Array(ctx.Manager.InternalType.Object,1),boxed)]);
+    def result=if(IsVoid(call.Type)) RuntimeValue("RunVoid",[request],ctx.Manager.InternalType.Void)
+      else RuntimeValue("Run",[request],call.Type,[call.Type]);
+    result.Location=call.Location;
+    result
   }
 
   public RunComplete(expression : TExpr, owner : TFunHeader) : TExpr
@@ -613,7 +635,7 @@ internal sealed class EffectCps
         def handler=Frame(owner,[exceptionType],(arguments,frame)=>CatchCases(cases,arguments.Head,frame));
         Bind(Call("Catch",[Complete(body,owner),handler]),expression.Type,owner,next)
       | TExpr.TryFinally(body,cleanup) =>
-        def finish=Frame(owner,[],(_,frame)=>Lower(cleanup,frame,(value,_)=>Result(value)));
+        def finish=Frame(owner,[],(_,frame)=>Lower(cleanup,frame,returning));
         Bind(Call("Finally",[Complete(body,owner),finish]),expression.Type,owner,next)
       | TExpr.HandleEffect(body,clauses) => Handle(expression.Type,body,clauses,owner,next)
       | TExpr.DefFunctionsIn(declarations,body) => LocalFunctions(declarations,body,owner,next)
@@ -802,7 +824,7 @@ internal sealed class EffectCps
           mutable bindings;
           when(referenceBindings.TryGetValue(source,out bindings))
             foreach((original,replacement) in bindings) referenceParameters[original]=replacement;
-          source.body=FunBody.Typed(Lower(source.TypedBody,source,(value,_)=>Result(value)));
+          source.body=FunBody.Typed(Lower(source.TypedBody,source,returning));
           when(bindings!=null) foreach((original,_) in bindings) _=referenceParameters.Remove(original);
         }
       }
@@ -835,7 +857,7 @@ internal sealed class EffectCps
         mutable matched : TExpr=null;
         try
         {
-          if(filter==null) matched=Lower(handler,owner,(value,_)=>Result(value));
+          if(filter==null) matched=Lower(handler,owner,returning);
           else
           {
             // CLR filters treat their own exceptions as a failed match.
@@ -843,7 +865,7 @@ internal sealed class EffectCps
               Result(TExpr.FalseLiteral(ctx.Manager)));
             def guarded=Call("Catch",[Complete(filter,owner),recover]);
             matched=Bind(guarded,ctx.Manager.InternalType.Boolean,owner,(condition,frame)=>
-              TExpr.If(step,condition,Lower(handler,frame,(value,_)=>Result(value)),CatchCases(rest,error,frame),Location.Default,Location.Default));
+              TExpr.If(step,condition,Lower(handler,frame,returning),CatchCases(rest,error,frame),Location.Default,Location.Default));
           }
         }
         finally
@@ -890,7 +912,7 @@ internal sealed class EffectCps
             saved ::= (local,TExpr.TypeConversion(parameter.Type,item,parameter.Type,ConversionKind.DownCast(false)) : TExpr);
             index++;
           }
-          mutable code=Lower(header.TypedBody,frame,(value,_)=>Result(value));
+          mutable code=Lower(header.TypedBody,frame,returning);
           foreach((local,value) in saved) code=TExpr.DefValIn(step,local,value,code);
           code
         }
@@ -985,7 +1007,8 @@ internal sealed class EffectCps
               { | Some(member) => member :> IMethod | _ => Nemerle.Compiler.MessageMacros.FatalError("missing runtime resumption"); null };
             def signature=FixedType.ConstructFunctionType([ctx.Manager.InternalType.Object],step);
             def invoke=TExpr.Call(step,TExpr.MethodRef(signature,resume,method,[],false),[Parm(value)],false);
-            Bind(invoke,call.Type,frame,next)
+            // (in tail position the resumption is the clause's result itself, as a local function's call is)
+            if(tail || System.Object.ReferenceEquals(next,returning)) invoke else Bind(invoke,call.Type,frame,next)
           });
       | _ => ();
     }

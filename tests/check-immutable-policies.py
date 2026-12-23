@@ -120,12 +120,13 @@ for name, source, expected, error in cases:
         print('PASS:', name, 'as script', flush=True)
 
 
-# Immutable snapshot values can be stored globally; explicit policies still
-# need a lexical ownership boundary. Scripts have a lexical entry scope, so
-# these two checks intentionally exercise compiled file state only.
-for name, declaration in [
-    ('explicit-immutable-module-policy', 'let saved[Frozen]:Data=Data(42);_=saved;'),
-    ('explicit-owned-module-policy', 'let saved[Owner]:array[int]=array[42];_=saved;'),
+# Immutable snapshot values can be stored globally. A top-level binding with an explicit policy is a local of the
+# top-level code (lexical storage, ended where that code ends), not the module's state: it builds and runs, and the
+# file's functions do not see it.
+for name, declaration, builds in [
+    ('explicit-immutable-module-policy', 'let saved[Frozen]:Data=Data(42);_=saved;', True),
+    ('explicit-owned-module-policy', 'let saved[Owner]:array[int]=array[42];_=saved;', True),
+    ('explicit-policy-not-module-state', 'Peek():int { saved.Length } let saved[Owner]:array[int]=array[42];_=saved;', False),
 ]:
     main = work / 'module_policy.n'
     main.write_text(prefix + declaration + '\n')
@@ -133,8 +134,13 @@ for name, declaration in [
                             '-launcher-', '-target-references:' + str(tc / 'references'), '-no-color'],
                            capture_output=True, text=True, timeout=120)
     diagnostic = built.stdout + built.stderr
-    assert built.returncode != 0 and 'needs lexical local storage' in diagnostic, (name, diagnostic)
     assert 'internal compiler error' not in diagnostic.lower(), (name, diagnostic)
+    if builds:
+        assert built.returncode == 0, (name, diagnostic)
+        ran = subprocess.run(['dotnet', str(work / 'program.dll')], capture_output=True, text=True, timeout=60)
+        assert ran.returncode == 0, (name, ran.stdout + ran.stderr)
+    else:
+        assert built.returncode != 0 and 'unbound name' in diagnostic, (name, diagnostic)
     print('PASS:', name, flush=True)
 
 # CLR init setters can write initonly backing fields outside a constructor.
@@ -179,10 +185,10 @@ public class BadClassConstraint {}
         ('CLR-readonly-fields', 'let x[Frozen]:ClrData.ReadonlyData=ClrData.ReadonlyData(); System.Console.WriteLine(x.Value);', None),
         ('CLR-init-setter', 'let x[Frozen]:ClrData.InitData=ClrData.InitData();', 'provably immutable'),
         ('CLR-inherited-init-setter', 'let x[Frozen]:ClrData.InitDerived=ClrData.InitDerived();', 'provably immutable'),
-        ('CLR-struct-receiver', 'let x[Frozen]:ClrData.Swappable=ClrData.Swappable(42); x.Reset();', 'without a checked ownership contract'),
-        ('CLR-generic-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {let frozen[Frozen]:T=value; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'without a checked ownership contract'),
+        ('CLR-struct-receiver', 'let x[Frozen]:ClrData.Swappable=ClrData.Swappable(42); x.Reset();', 'a borrow cannot call `Reset'),
+        ('CLR-generic-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {let frozen[Frozen]:T=value; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'a borrow cannot call `Reset'),
         ('CLR-boxed-struct-copy', 'let frozen[Frozen]:ClrData.Swappable=ClrData.Swappable(42); (frozen:ClrData.IReset).Reset(); System.Console.WriteLine(frozen.Value);', None),
-        ('CLR-generic-copy-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {mutable cell:T=value; def frozen:T=copy cell; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'without a checked ownership contract'),
+        ('CLR-generic-copy-struct-receiver', 'def Reset[T](value:T):void where T:Frozen,ClrData.IReset {mutable cell:T=value; def frozen:T=copy cell; frozen.Reset();} Reset.[ClrData.Swappable](ClrData.Swappable(42));', 'a borrow cannot call `Reset'),
         ('CLR-generic-snapshot-field-copy', 'def Read[T](value:T):T where T:Frozen,ClrData.IReset {mutable payload:Payload[T]=Payload(value); def frozen=copy payload; frozen.Value.Reset(); frozen.Value} System.Console.WriteLine(Read.[ClrData.Swappable](ClrData.Swappable(42)).Value);', None),
         ('CLR-runtime-copy-rejects-init-setter', 'try {_=Nemerle.snapshot_runtime.CopyObject.[ClrData.InitData,ClrData.InitData](ClrData.InitData());} catch {| _ is System.NotSupportedException=>System.Console.WriteLine(42);}', None),
         ('CLR-runtime-copy-rejects-array-field', 'try {_=Nemerle.snapshot_runtime.CopyObject.[ClrData.ReadonlyArray,ClrData.ReadonlyArray](ClrData.ReadonlyArray());} catch {| _ is System.NotSupportedException=>System.Console.WriteLine(42);}', None),

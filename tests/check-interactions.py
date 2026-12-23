@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Features used together: ownership with match, `==', `using', closures, slots, owned fields and statics, script top
+level; effects leaving iterators, async bodies and functions given to compiled code; regions and last-use borrows in
+async. Each case is compiled and run; an expected output is its lines joined by `|', and `!text' is an error with text."""
+import argparse, concurrent.futures as cf, pathlib, shutil, subprocess, sys, tempfile
+
+p = argparse.ArgumentParser()
+p.add_argument('--toolchain', type=pathlib.Path, required=True)
+p.add_argument('--case', action='append', default=[], help='Run only named cases (repeatable)')
+args = p.parse_args()
+T = args.toolchain.resolve()
+
+P = 'rule Owner { owned; } rule Reader { shared; } rule Writer { exclusive; } class File : System.IDisposable { public mutable N : int; name : string; public this(n : string) { name = n } public Read(k : int) : int { N + k } public Dispose() : void { System.Console.WriteLine(name + " closed") } } effect One { def one() : int; } W(x : object) : void { System.Console.WriteLine(x) } '
+CASES = [
+    ('nll-async', '$P$using System.Threading.Tasks; async Run() : Task[int] { let f[Owner] : File = File("a"); let r[Writer] : File = f; r.N = 5; f.N = 6; await Task.Yield(); f.N } Main() : void { W(Run().Result) }', 'a closed|6'),
+    ('nll-async-across', '$P$using System.Threading.Tasks; async Run() : Task[int] { let f[Owner] : File = File("a"); let r[Writer] : File = f; r.N = 5; await Task.Yield(); f.N = 6; f.N } Main() : void { W(Run().Result) }', 'a closed|6'),
+    ('nll-async-live', '$P$using System.Threading.Tasks; async Run() : Task[int] { let f[Owner] : File = File("a"); let r[Writer] : File = f; await Task.Yield(); f.N = 6; r.N } Main() : void { W(Run().Result) }', '!borrow'),
+    ('nll-localfn-later', '$P$Main() : void { let f[Owner] : File = File("a"); let r[Writer] : File = f; def g() { r.N = 3 } f.N = 1; g(); W(f.N) }', '!borrow'),
+    ('borrow-call-read', '$P$Main() : void { let f[Owner] : File = File("a"); let r[Reader] : File = f; W(r.Read(2)) }', '2|a closed'),
+    ('borrow-call-write-shared', '$P$class C { public mutable N : int; public Bump() : void { N++ } } Main() : void { let c[Owner] : C = C(); let r[Reader] : C = c; r.Bump() }', '!changes its object'),
+    ('borrow-call-write-excl', '$P$class C { public mutable N : int; public Bump() : void { N++ } } Main() : void { let c[Owner] : C = C(); let r[Writer] : C = c; r.Bump(); W(c.N) }', '1'),
+    ('borrow-call-escape', '$P$module K { public mutable Keep : C; } class C { public Leak() : void { K.Keep = this } } Main() : void { let c[Owner] : C = C(); let r[Writer] : C = c; r.Leak() }', '!keep or return'),
+    ('borrow-iface', '$P$interface IUse { Use(f[Reader] : File) : int; } class U : IUse { public Use(f[Reader] : File) : int { f.Read(5) } } Main() : void { let f[Owner] : File = File("a"); def u : IUse = U(); W(u.Use(f)); f.N = 1; W(f.N) }', '5|1|a closed'),
+    ('match-owner-shape', '$P$variant Box { | Full { f : File } | Empty } Main() : void { let b[Owner] : Box = Box.Full(File("a")); match (b) { | Box.Full(_) => W(1) | Box.Empty => W(0) } }', '1'),
+    ('match-owner-field', '$P$variant Box { | Full { f : File } | Empty } Main() : void { let b[Owner] : Box = Box.Full(File("a")); match (b) { | Box.Full(x) => W(x.Read(3)) | Box.Empty => W(0) } }', '3'),
+    ('match-owner-field-escape', '$P$module K { public mutable Keep : File; } variant Box { | Full { f : File } | Empty } Main() : void { let b[Owner] : Box = Box.Full(File("a")); match (b) { | Box.Full(x) => K.Keep = x | Box.Empty => () } }', '!a borrow cannot escape into an unqualified binding or call'),
+    ('match-owner-whole', '$P$module K { public mutable Keep : Box; } variant Box { | Full { f : File } | Empty } Main() : void { let b[Owner] : Box = Box.Full(File("a")); match (b) { | x => K.Keep = x } }', '!use an ownership-qualified destination or an immutable snaps'),
+    ('match-borrow', '$P$variant Box { | Full { f : File } | Empty } Main() : void { let b[Owner] : Box = Box.Full(File("a")); let r[Reader] : Box = b; match (r) { | Box.Full(_) => W(1) | _ => W(0) } }', '1'),
+    ('is-owner', '$P$Main() : void { let f[Owner] : File = File("a"); when (f is File) W(1) }', '1|a closed'),
+    ('eq-owner', '$P$Main() : void { let f[Owner] : File = File("a"); W(f == null); W(f.Equals(f)); W(f.GetHashCode() == f.GetHashCode()) }', 'False|True|True|a closed'),
+    ('slot-foreach-writer', '$P$Bump(f[Writer] : File) : void { f.N++ } Main() : void { let l[Owner] : System.Collections.Generic.List[File : Writer] = System.Collections.Generic.List(); l.Add(File("a")); l.Add(File("b")); foreach (x in l) Bump(x); W(l[0].N + l[1].N) }', '2'),
+    ('list-owner-dispose', '$P$Main() : void { { let l[Owner] : System.Collections.Generic.List[File : Owner] = System.Collections.Generic.List(); l.Add(File("x")); l.Add(File("y")); W(l.Count) } W("after") }', '2|x closed|y closed|after'),
+    ('dict-owner-dispose', '$P$Main() : void { { let d[Owner] : System.Collections.Generic.Dictionary[string, File : Owner] = System.Collections.Generic.Dictionary(); d["a"] = File("a"); W(d.Count) } W("after") }', '1|a closed|after'),
+    ('list-reader-nodispose', '$P$Main() : void { let f[Owner] : File = File("a"); { let l[Owner] : System.Collections.Generic.List[File : Reader] = System.Collections.Generic.List(); l.Add(f); W(l.Count) } W("after") }', '1|after|a closed'),
+    ('region-async', '$P$using System.Threading.Tasks; async Run() : Task[int] { region s { def a = array[40] @ s; await Task.Yield(); a[0] += 2; a[0] } } Main() : void { W(Run().Result) }', '42'),
+    ('region-async-no-await', '$P$using System.Threading.Tasks; async Run() : Task[int] { def n = region s { def a = array[40] @ s; a[0] += 2; a[0] }; await Task.Yield(); n } Main() : void { W(Run().Result) }', '42'),
+    ('region-lambda-value', '$P$Answer() : int { region s { def a = array[40] @ s; def f = () => a[0] + 2; f() } } Main() : void { W(Answer()) }', '!escape'),
+    ('using-owner', '$P$Main() : void { let f[Owner] : File = File("a"); using (f) { W(f.Read(1)) } W("after") }', '1|a closed|after'),
+    ('using-owner-named', '$P$Main() : void { let f[Owner] : File = File("a"); using (g = f) { W(g.Read(2)) } W("after") }', '2|a closed|after'),
+    ('using-owner-after', '$P$Main() : void { let f[Owner] : File = File("a"); using (f) { W(1) } W(f.N) }', '!moved'),
+    ('using-owner-move-inside', '$P$Take(f[Owner] : File) : void { W(f.N) } Main() : void { let f[Owner] : File = File("a"); using (f) { Take(f) } }', '!using'),
+    ('using-owner-throw', '$P$Main() : void { let f[Owner] : File = File("a"); try { using (f) { throw System.Exception("x") } } catch { | _ => W("caught") } }', 'a closed|caught'),
+    ('using-plain', 'Main() : void { using (s = System.IO.MemoryStream()) { System.Console.WriteLine(s.Length) } }', '0'),
+    ('fresh-result', '$P$Make() : File { File("m") } Main() : void { { let f[Owner] : File = Make(); W(f.Read(1)) } W("after") }', '1|m closed|after'),
+    ('fresh-result-local', '$P$Make() : File { def f = File("m"); f.N = 4; f } Main() : void { { let f[Owner] : File = Make(); W(f.N) } W("after") }', '4|m closed|after'),
+    ('fresh-result-kept', '$P$module K { public mutable Keep : File; } Make() : File { def f = File("m"); K.Keep = f; f } Main() : void { let f[Owner] : File = Make(); W(f.N) }', '!fresh'),
+    ('fresh-result-static', '$P$module K { public Keep : File = File("k"); } Get() : File { K.Keep } Main() : void { let f[Owner] : File = Get(); W(f.N) }', '!fresh'),
+    ('owned-struct', '$P$[Record] struct S { public A : int; } Main() : void { let s[Owner] : S = S(); W(s.A) }', '0'),
+    ('closure-borrow', '$P$Main() : void { let f[Owner] : File = File("a"); let r[Reader] : File = f; def g = () => r.Read(1); W(g()); f.N = 3; W(f.N) }', '1|3|a closed'),
+    ('closure-borrow-live', '$P$Main() : void { let f[Owner] : File = File("a"); let r[Reader] : File = f; def g = () => r.Read(1); f.N = 3; W(g()) }', '!borrow'),
+    ('closure-borrow-escape', '$P$module K { public mutable Keep : void -> int; } Main() : void { let f[Owner] : File = File("a"); let r[Reader] : File = f; def g = () => r.Read(1); K.Keep = g }', '!a borrow cannot escape into an unqualified binding or call'),
+    ('closure-borrow-writer', '$P$Main() : void { let f[Owner] : File = File("a"); let r[Writer] : File = f; def g = () => { r.N += 2 }; g(); g(); W(f.N) }', '4|a closed'),
+    ('eff-in-iterator', '$P$Gen() : System.Collections.Generic.IEnumerable[int] { yield perform One.one(); yield 2 } Main() : void { W(handle { mutable s = 0; foreach (x in Gen()) s += x; s } with { One.one(resume) => resume(40) }) }', '42'),
+    ('eff-in-map', '$P$Main() : void { W(handle { [1, 2].Map(x => x + perform One.one()).FoldLeft(0, _ + _) } with { One.one(resume) => resume(10) }) }', '23'),
+    ('eff-in-dotnet-delegate', '$P$Main() : void { W(handle { mutable s = 0; def l = System.Collections.Generic.List([1, 2]); l.ForEach(x => s += x + perform One.one()); s } with { One.one(resume) => resume(10) }) }', '23'),
+    ('eff-in-map-abort', '$P$Main() : void { W(handle { [1, 2].Map(x => x + perform One.one()).FoldLeft(0, _ + _) } with { One.one(resume) => 7 }) }', '7'),
+    ('eff-in-async', '$P$using System.Threading.Tasks; async Run() : Task[int] { await Task.Yield(); perform One.one() } Main() : void { W(handle { Run().Result } with { One.one(resume) => resume(1) }) }', '1'),
+    ('eff-async-stream', '$P$using System.Threading.Tasks; async Gen() : System.Collections.Generic.IAsyncEnumerable[int] { yield perform One.one() } Main() : void { W(handle { def e = Gen().GetAsyncEnumerator(); _ = e.MoveNextAsync().AsTask().Result; e.Current } with { One.one(resume) => resume(5) }) }', '5'),
+    ('eff-iterator-no-handler', '$P$Gen() : System.Collections.Generic.IEnumerable[int] { yield perform One.one() } Main() : void { try { foreach (x in Gen()) W(x) } catch { | e is System.InvalidOperationException => W(e.Message) } }', 'Unhandled effect: One.one is performed where no handler of it is active'),
+    ('static-owner', '$P$module K { public mutable Keep : File; } Main() : void { let f[Owner] : File = File("a"); K.Keep = f; W(K.Keep.N) }', '!use an ownership-qualified destination or an immutable snaps'),
+    ('script-owner', 'rule Owner { owned; } rule Reader { shared; } rule Writer { exclusive; } class File : System.IDisposable { public mutable N : int; name : string; public this(n : string) { name = n } public Read(k : int) : int { N + k } public Dispose() : void { System.Console.WriteLine(name + " closed") } } let f[Owner] : File = File("s"); System.Console.WriteLine(f.Read(1));', '1|s closed'),
+    ('field-owner-assign', '$P$class Box { public let Keep[Owner] : File = File("b"); } Main() : void { def b = Box(); let f[Owner] : File = File("a"); b.Keep = f; W(b.Keep.N) }', 'b closed|0'),
+    ('static-owner-assign', '$P$module K { public let Keep[Owner] : File = File("k"); } Main() : void { let f[Owner] : File = File("a"); K.Keep = f; W(K.Keep.N) }', 'k closed|0'),
+    ('static-owner-assign-fresh', '$P$module K { public let Keep[Owner] : File = null; } Main() : void { K.Keep = File("a"); K.Keep = File("c"); W(K.Keep.N) }', 'a closed|0'),
+    ('static-owner-use-after', '$P$module K { public let Keep[Owner] : File = null; } Main() : void { let f[Owner] : File = File("a"); K.Keep = f; W(f.N) }', '!moved'),
+    ('owned-box-assign', '$P$class Box { public let Keep[Owner] : File = File("b"); } Main() : void { { let b[Owner] : Box = Box(); let f[Owner] : File = File("a"); b.Keep = f; W(b.Keep.N) } W("end") }', 'b closed|0|a closed|end'),
+]
+
+def run(case):
+    name, source, expected = case
+    source = source.replace('$P$', P)
+    with tempfile.TemporaryDirectory(prefix='nemerle-interactions-') as directory:
+        work = pathlib.Path(directory)
+        shutil.copy2(T / 'Nemerle.dll', work / 'Nemerle.dll')
+        (work / 'main.n').write_text(source)
+        exe = work / 'main.exe'
+        compiled = subprocess.run([str(T / 'ncc'), '-no-color', '-out:' + str(exe), str(work / 'main.n')], capture_output=True, text=True, cwd=work, timeout=600)
+        text = compiled.stdout + compiled.stderr
+        if 'internal compiler error' in text.lower(): return name, False, 'compiler crash: ' + text[-400:]
+        if compiled.returncode != 0 or not exe.exists():
+            if expected.startswith('!') and expected[1:] in text: return name, True, ''
+            return name, False, 'compile: ' + text[-400:]
+        if expected.startswith('!'): return name, False, 'compiled, but expected an error: ' + expected[1:]
+        ran = subprocess.run(['dotnet', str(exe)], capture_output=True, text=True, cwd=work, timeout=120)
+        out = (ran.stdout + ran.stderr).strip().replace('\n', '|')
+        return name, out == expected, 'output ' + repr(out) + ', expected ' + repr(expected)
+
+selected = [case for case in CASES if not args.case or case[0] in args.case]
+failed = 0
+with cf.ThreadPoolExecutor(8) as pool:
+    for name, passed, detail in pool.map(run, selected):
+        if not passed:
+            failed += 1
+            print('FAIL: ' + name + ': ' + detail)
+if failed: sys.exit(1)
+print('PASS: %d feature interactions compile, run and refuse as expected' % len(selected))

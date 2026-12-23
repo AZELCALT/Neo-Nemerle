@@ -60,7 +60,7 @@ internal sealed class EffectMethodPlan : EffectScopePlan
   public Typer : Typer;
   public Second : Typer2;
   public State : ManagerClass.TypingState;
-  public Body : TExpr;
+  public mutable Body : TExpr;
   public Calls : SCG.HashSet[TFunHeader]=SCG.HashSet();
   public References : SCG.HashSet[IMethod]=SCG.HashSet();
   public mutable Resumable : bool;
@@ -218,6 +218,30 @@ internal sealed class EffectLowering
       def values : SCG.HashSet[TFunHeader]=SCG.HashSet();
       // (immutable bindings of a known function: their calls run it)
       def boundFunctions : SCG.Dictionary[LocalValue,TFunHeader]=SCG.Dictionary();
+      // (an iterator or async body has no continuation to give: what it performs outside its own handlers reaches the
+      // handler of whoever steps it, directly)
+      def cps=EffectCps(typer,lowering.Computation);
+      def direct(body : TExpr) : TExpr
+      {
+        body.Walk(inner=>
+          match(inner)
+          {
+            | TExpr.HandleEffect => inner
+            | TExpr.DefFunctionsIn as defined => defined.body=direct(defined.body); inner
+            | TExpr.Call as performed when performed.SourceEffectOperation!=null =>
+              cps.Direct(performed,performed.parms.Map(argument=>direct(argument.expr)))
+            | _ => null
+          })
+      }
+      // (an async function's state machine steps its body from IAsyncStateMachine.MoveNext: it is the body's driver)
+      def machine=plan.Method.ImplementedMethods.Exists((_,contract)=>contract.Name=="MoveNext"
+        && contract.DeclaringType.FullName=="System.Runtime.CompilerServices.IAsyncStateMachine");
+      when((plan.Method.Header.yield_type!=null || machine) && plan.Body!=null)
+      {
+        plan.Body=direct(plan.Body);
+        plan.Method.Header.body=FunBody.Typed(plan.Body);
+        plan.IsCoroutineBody=true;
+      }
       def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan, around : LocalValue = null) : void
       {
         // the affine binding live across a call: here, or where the computation it belongs to is resumed
@@ -288,6 +312,10 @@ internal sealed class EffectLowering
                   child=EffectScopePlan();child.IsCoroutineBody=function.IsCoroutineBody;
                   lowering.scopes[function]=child;
                   child.Header=function;
+                  // (an iterator or async body has no continuation to give: what it performs outside its own handlers
+                  // reaches the handler of whoever steps it, directly)
+                  when(function.IsCoroutineBody && function.TypedBody!=null)
+                    function.body=FunBody.Typed(direct(function.TypedBody));
                   when(function.TypedBody!=null) scan(function.TypedBody,SCG.HashSet(),child);
                 }
                 scope.Children.Add(child);
@@ -707,8 +735,13 @@ internal sealed class EffectLowering
                 if(IsHeld(effect)) carry(effect,"an owned value or borrow")
                 else
                 {
-                  when(!site.Handled.Contains(effect) && plan.Effects.Add(effect)) changed=true;
-                  when(site.Holder!=null) carry(Held(effect),site.Holder);
+                  // (a method called from an iterator or async body runs through its plain entry, which reaches the
+                  // handler directly)
+                  unless(plan.IsCoroutineBody && site.Method!=null)
+                  {
+                    when(!site.Handled.Contains(effect) && plan.Effects.Add(effect)) changed=true;
+                    when(site.Holder!=null) carry(Held(effect),site.Holder);
+                  }
                 }
               }
           }
@@ -753,11 +786,8 @@ internal sealed class EffectLowering
                         +parent.DeclaringType.Name+"."+parent.Name+"' cannot know: the slot's effect footprint must require one-shot resumption");
                   }
           | _ =>
-            when(plan.Header!=null && plan.IsCoroutineBody)
-              foreach(effect in plan.Effects.:OrderBy(name=>name))
-                unless(IsHeld(effect))
-                  Message.Error(plan.Header.Location,"an async function or an iterator cannot leave `"+ShortName(effect)
-                    +"' to its caller, who has no continuation of it: handle the effect in its body");
+            // (an async function or an iterator that leaves an effect to its caller reaches the caller's handler directly,
+            // from where it is stepped; see EffectCoroutine.Direct)
             when(plan.Header!=null && !plan.IsCoroutineBody && plan.IsValue && plan.Effects.:Any(IsHeld))
               Message.Error(plan.Header.Location,"a function value cannot hold an owned value while it performs an effect: who calls it cannot know");
         }
@@ -765,7 +795,9 @@ internal sealed class EffectLowering
       foreach(plan in plans)
       {
         plan.Resumable=plan.Effects.Count>0;
-        def nativeCoroutine=plan.Method.Header.yield_type!=null && !plan.Resumable && !plan.HasCallableCalls;
+        // (an iterator's function values are called from native code, which reaches their handlers directly)
+        def nativeCoroutine=(plan.Method.Header.yield_type!=null || plan.IsCoroutineBody) && !plan.Resumable
+          && (!plan.HasCallableCalls || plan.IsCoroutineBody);
         def nativeReferenceMask=plan.Method.Header.Parameters.Exists(parameter=>parameter.Kind!=ParmKind.Normal)
           && !plan.Resumable && (!plan.HasCallableCalls
             || Nemerle.Compiler.effect_analysis.EffectAnalysis.IsNativeDataMask(manager,plan.Method));

@@ -73,15 +73,32 @@ internal sealed class OwnershipLowering
     match (ctx.Manager.CoreEnv.LookupType(["Nemerle", "ownership_runtime"]))
     {
       | Some(runtime) =>
-        def method = runtime.LookupMember("Drop").Find(m => m is IMethod);
+        // (a collection with owned slots, `List[File : Owner]': its owned elements go with it)
+        def ownedSlots = match (value.Type.Hint)
+        {
+          | Some(FixedType.Class(info, arguments)) when !arguments.IsEmpty && arguments.Length <= 2 && info.FullName != "System.Array" =>
+            def owned(argument : Nemerle.Compiler.type_var.TypeVar) : bool
+            {
+              def slot = if (argument.SlotPolicy != null) argument.SlotPolicy else match (argument.Hint) { | Some(hint) => hint.SlotPolicy | _ => null };
+              slot != null && slot.Mode == "owned"
+            }
+            def text = string.Join("", arguments.Map(a => if (owned(a)) "1" else "0"));
+            if (text.Contains("1")) text else null
+          | _ => null
+        };
+        def method = runtime.LookupMember(if (ownedSlots == null) "Drop" else "DropSlots").Find(m => m is IMethod);
         match (method)
         {
           | Some(dispose) =>
             def from = runtime.GetMemType() :> FixedType.Class;
-            def signature = FixedType.ConstructFunctionType([value.Type], ctx.Manager.InternalType.Void);
+            def stringType = ctx.Manager.InternalType.String;
+            def signature = if (ownedSlots == null) FixedType.ConstructFunctionType([value.Type], ctx.Manager.InternalType.Void)
+              else FixedType.ConstructFunctionType([value.Type, stringType], ctx.Manager.InternalType.Void);
             def function = TExpr.StaticRef(signature, from, dispose, [value.Type]);
             def argument = Parm(ParmKind.Normal, Ref(value), "", value.Type);
-            def call = TExpr.Call(ctx.Manager.InternalType.Void, function, [argument], false);
+            def arguments = if (ownedSlots == null) [argument]
+              else [argument, Parm(ParmKind.Normal, TExpr.Literal(stringType, Literal.String(ownedSlots)), "", stringType)];
+            def call = TExpr.Call(ctx.Manager.InternalType.Void, function, arguments, false);
             call.Location = value.Location;
             second.LowerGenerated(call, owner)
           | _ => Message.Error(value.Location, "the runtime is missing ownership cleanup support"); Void();
@@ -417,6 +434,10 @@ internal sealed class OwnershipLowering
               capture.SourceExpression=Ref(capture.Source);
           TExpr.DefFunctionsIn(node.Type, functions,Rewrite(rest, owner))
         | TExpr.LocalRef(local) when captureFields.ContainsKey(local) => Ref(local)
+        // (a `using' over an owner: the owner's cleanup is the `using''s from here)
+        | TExpr.DefValIn(local, value, rest) when !flags.ContainsKey(local) && value.OwnershipMove != null
+            && value.OwnershipMove.Path.IsEmpty && value.OwnershipMove.Root != null && flags.ContainsKey(value.OwnershipMove.Root) =>
+          TExpr.DefValIn(node.Type, local, Rewrite(value, owner), Sequence(SetFlag(flags[value.OwnershipMove.Root], false), Rewrite(rest, owner)))
         | TExpr.DefValIn(local, value, rest) when flags.ContainsKey(local) =>
           mutable flag = flags[local];
           def source = Ownership.IdentitySource(value);
@@ -478,6 +499,23 @@ internal sealed class OwnershipLowering
           Nemerle.Collections.NList.Iter2(savedIndices.Rev(),indices.Rev(),(saved,index)=>
             code=TExpr.DefValIn(node.Type,saved,Rewrite(index,owner),code));
           TExpr.DefValIn(node.Type,savedReceiver,Rewrite(receiver,owner),code)
+        // (an owned field of an object no binding tracks, or an owned static: the old value goes, the new one is kept)
+        | TExpr.Assign(target,value) when node.OwnershipRestore!=null && node.OwnershipRestore.Root==null
+            && (target is TExpr.FieldMember || target is TExpr.StaticRef) =>
+          def (access,around)=match(target)
+          {
+            | TExpr.FieldMember(receiver,field) =>
+              def savedReceiver=NewLocal(owner,receiver.Type,"ownership_field_receiver",false);
+              (TExpr.FieldMember(target.Type,Ref(savedReceiver),field) : TExpr,
+               fun(code : TExpr) : TExpr { TExpr.DefValIn(node.Type,savedReceiver,Rewrite(receiver,owner),code) })
+            | _ => (target,fun(code : TExpr) : TExpr { code })
+          };
+          def savedValue=NewLocal(owner,value.Type,"ownership_field_new",false);
+          def savedOld=NewLocal(owner,target.Type,"ownership_field_old",false);
+          def store=TExpr.Assign(node.Type,access,Ref(savedValue));
+          around(TExpr.DefValIn(node.Type,savedValue,Rewrite(value,owner),
+            TExpr.DefValIn(node.Type,savedOld,access,
+              Sequence(store,Sequence(CommitMoves(value,owner),Drop(savedOld,owner))))))
         | TExpr.Assign(TExpr.FieldMember(receiver,field) as target,value)
             when node.OwnershipRestore!=null && node.OwnershipRestore.Root!=null
               && remainders.ContainsKey(node.OwnershipRestore.Root) =>
