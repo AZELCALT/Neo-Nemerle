@@ -474,10 +474,11 @@ internal sealed class ResultLoanUses
       if(!seen.Add(expression)) _=points.Remove(expression);
       else when(boundary) points[expression]=step;
     }
-    def scan(expression : TExpr) : void
+    def scan(expressions : list[TExpr]) : void
     {
       def uses : SCG.HashSet[LocalValue]=SCG.HashSet();
       mutable canReplay=false;
+      foreach(expression in expressions)
       ExprWalker().Walk(expression,info=>
         match(info.Node)
         {
@@ -507,10 +508,24 @@ internal sealed class ResultLoanUses
       {
         | TExpr.Sequence(first,last) => index(first); index(last);
         | TExpr.DefValIn(_,value,rest) =>
-          when(value!=null) { note(value,false); scan(value); }
+          when(value!=null) { note(value,false); scan([value]); }
           index(rest);
         | TExpr.DebugInfo(inner,_) | TExpr.MacroEnvelope(_,_,inner,_) => index(inner);
-        | _ => scan(expression);
+        // (an `if's condition, a `match's subject, is a step before its branches: what only it uses ends there)
+        | TExpr.If(condition,yes,no,_,_) =>
+          note(condition,false); scan([condition]);
+          note(yes,true); note(no,true); scan([yes,no]);
+        | TExpr.Match(subject,cases) when !CasesBind(cases) =>
+          note(subject,false); scan([subject]);
+          def rest=SCG.List();
+          foreach(branch in cases)
+          {
+            foreach((_,guard,bindings) in branch.patterns) { rest.Add(guard); foreach((_,initializer) in bindings) rest.Add(initializer); }
+            note(branch.body,true);
+            rest.Add(branch.body);
+          }
+          scan(Nemerle.Collections.NList.FromArray(rest.ToArray()));
+        | _ => scan([expression]);
       }
     }
     index(body);
@@ -520,6 +535,23 @@ internal sealed class ResultLoanUses
       when(!labels.TryGetValue(label,out destination) || destination<from)
         points.Clear();
     }
+  }
+
+  public static CasesBind(cases : list[Match_case]) : bool
+  {
+    mutable found=false;
+    foreach(branch in cases) foreach((pattern,_,_) in branch.patterns) when(Binds(pattern)) found=true;
+    found
+  }
+
+  /// Whether a pattern names anything (a binding there may hold what the subject's loan lends).
+  public static Binds(pattern : Pattern) : bool
+  {
+    | Pattern.As => true
+    | Pattern.Tuple(items) => items.Exists(Binds)
+    | Pattern.Record(fields) => fields.Exists((_,item)=>Binds(item))
+    | Pattern.Application(_,item) => Binds(item)
+    | _ => false
   }
 
   public At(expression : TExpr, step : out int) : bool { points.TryGetValue(expression,out step) }
@@ -1708,6 +1740,8 @@ internal sealed class OwnershipChecker
   /// A borrow ends at its last use (Rust's non-lexical lifetimes): before the statement after the last one that names
   /// it, its loans on what it borrows are given back, when nothing borrows from it then and no closure holds it.
   releaseBefore : SCG.Dictionary[object,list[LocalValue]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
+  // (an `if' or `match' whose test is a borrow's last use: the borrow ends once the test is done, before the branch)
+  releaseAfterTest : SCG.Dictionary[object,list[LocalValue]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
   /// Borrows whose last use has passed while something still held them: released with their last holder.
   waitingRelease : SCG.HashSet[LocalValue]=SCG.HashSet();
   /// Closures bound to a local that capture borrows (`def g = () => r.Read(1)'): the borrows, by closure.
@@ -1761,9 +1795,20 @@ internal sealed class OwnershipChecker
             && (state.Policy.Mode == "shared" || state.Policy.Mode == "exclusive")) return;
     // (a borrow is in no closure value, which the checker refuses; in an async or iterator body every local is the
     // state machine's, and a local function that uses it uses it where it is named: see Names)
+    PlanEnd(local, rest);
+  }
+
+  /// Where `local' ends in `rest': before the statement after its last use; inside that statement when it is a
+  /// statement list of its own, after an `if'/`match' test, or in the one branch that uses it. Never inside a loop, a
+  /// `try', a `handle' or a function, where code may run again or elsewhere after the place it is last named.
+  PlanEnd(local : LocalValue, rest : TExpr) : void
+  {
     def items = Spine(rest).ToArray();
+    // (a label may be jumped back to from a later statement: these statements may run again, so none is a last use)
+    when (items.Length > 1 && System.Array.Exists(items, HasLabel)) return;
     mutable last = -1;
     for (mutable i = 0; i < items.Length; i++) when (Names(items[i], local)) last = i;
+    when (last >= 0) Within(local, items[last]);
     def next = last + 1;
     when (next < items.Length)
     {
@@ -1771,6 +1816,72 @@ internal sealed class OwnershipChecker
       unless (releaseBefore.TryGetValue(items[next], out waiting)) waiting = [];
       releaseBefore[items[next]] = local :: waiting;
     }
+    def tested = if (last >= 0) TestOnly(items[last], local) else null;
+    when (tested != null)
+    {
+      mutable waiting;
+      unless (releaseAfterTest.TryGetValue(tested, out waiting)) waiting = [];
+      releaseAfterTest[tested] = local :: waiting;
+    }
+  }
+
+  /// The last statement naming `local': its own statements, or the branches of an `if'/`match' whose test does not
+  /// name it (each path of the branches is checked apart; a branch that does not end it leaves it to after the whole).
+  Within(local : LocalValue, statement : TExpr) : void
+  {
+    match (statement)
+    {
+      | TExpr.DebugInfo(inner, _) | TExpr.MacroEnvelope(_, _, inner, _) => Within(local, inner)
+      // (a branch's value converted to the `if's type: the conversion runs after its statements)
+      | TExpr.TypeConversion(inner, _, _, _) => Within(local, inner)
+      | TExpr.Sequence | TExpr.DefValIn => PlanEnd(local, statement)
+      | TExpr.If(condition, yes, no, _, _) when !Names(condition, local) =>
+        when (Names(yes, local)) PlanEnd(local, yes);
+        when (Names(no, local)) PlanEnd(local, no);
+      | TExpr.Match(subject, cases) when !Names(subject, local) && !ResultLoanUses.CasesBind(cases) =>
+        foreach (branch in cases)
+          when (branch.patterns.ForAll(fun (item) { | (_, guard, bindings) => !Names(guard, local) && bindings.ForAll((_, value) => !Names(value, local)) })
+                && Names(branch.body, local))
+            PlanEnd(local, branch.body)
+      | _ => ()
+    }
+  }
+
+  /// The `if' or `match' that names `local' only in its test (its condition or subject): not in a branch, a guard or
+  /// a pattern's binding, nor through a local function called there. A loop's test runs again after its body, so a
+  /// loop (a local function calling itself) is never one.
+  static TestOnly(expression : TExpr, local : LocalValue) : TExpr
+  {
+    match (expression)
+    {
+      | TExpr.DebugInfo(inner, _) | TExpr.MacroEnvelope(_, _, inner, _) => TestOnly(inner, local)
+      | TExpr.If(condition, yes, no, _, _) when Names(condition, local) && !Names(yes, local) && !Names(no, local) => expression
+      | TExpr.Match(subject, cases) when Names(subject, local)
+          && cases.ForAll(branch => !Names(branch.body, local)
+            && branch.patterns.ForAll(fun (item)
+              {
+                | (pattern, guard, bindings) =>
+                  !NamesSubject(pattern) && !Names(guard, local) && bindings.ForAll((_, initializer) => !Names(initializer, local))
+              })) => expression
+      | _ => null
+    }
+  }
+
+  static HasLabel(expression : TExpr) : bool
+  {
+    mutable found = false;
+    _ = expression.Walk(node => match (node) { | TExpr.Label => found = true; node | _ => null });
+    found
+  }
+
+  /// `| x =>' or `| ... as x =>': a name for the subject itself, which may be the borrow under another name.
+  static NamesSubject(pattern : Pattern) : bool { pattern is Pattern.As }
+
+  /// What the test of `node' was the last use of ends here, on the path being checked.
+  ReleaseAfterTest(node : TExpr) : void
+  {
+    mutable ending;
+    when (reachable && releaseAfterTest.TryGetValue(node, out ending)) foreach (local in ending) ReleaseBorrow(local);
   }
 
   ReleaseBorrow(local : LocalValue) : void
@@ -2280,6 +2391,7 @@ internal sealed class OwnershipChecker
           node
         | TExpr.If(condition, yes, no, _, _) =>
           Visit(condition);
+          ReleaseAfterTest(node);
           def before = CopyFacts();
           def entered = reachable;
           // (what the condition proves about index keys holds in its branch, and after it when the other one leaves)
@@ -2698,6 +2810,8 @@ internal sealed class OwnershipChecker
             }
             def named=if(slotNamed) branch.patterns.FoldLeft([],fun(item,acc) { match(item) { | (Pattern.As(_,local),_,_) => local :: acc | _ => acc } }) else [];
             foreach(local in named) SlotBinding(local,subject);
+            // (after the patterns' bindings borrow from it: a borrow they hold waits for them, see ReleaseBorrow)
+            unless (slotNamed) ReleaseAfterTest(node);
             def guarded = CopyFacts();
             Visit(branch.body);
             foreach(local in named) EndBinding(local);
