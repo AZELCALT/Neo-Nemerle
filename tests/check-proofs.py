@@ -950,6 +950,99 @@ broken = {method for _, method in failed}
 check('exceptions and handlers: a catch, a finally and a handler answer that break the contract fail',
       code != 0 and broken == {'CatchKeeps', 'FinallyForgets', 'WrongAnswer', 'UnknownAnswer'}, out[-2000:])
 
+# nonlinear arithmetic: unknowns multiplied out (`x*y' is `y*x'), facts multiplied by each other and squares at least 0
+# when a proof needs them, and division and remainder by a constant rounded toward zero, as .NET does
+source = work / 'nonlinear.n'
+source.write_text('''Area(w : int, h : int) : int
+  [requires w >= 0 && w <= 1000 && h >= 1 && h <= 1000, ensures value >= w && value <= 1000000]
+{
+  w * h
+}
+
+Commutes(x : int, y : int) : int
+  [requires x >= -1000 && x <= 1000 && y >= -1000 && y <= 1000, ensures value == 0]
+{
+  x * y - y * x
+}
+
+Square(x : int) : int
+  [requires x >= -40000 && x <= 40000, ensures value >= 0]
+{
+  x * x
+}
+
+Grows(x : int, y : int) : int
+  [requires x >= 3 && x <= 1000 && y >= x && y <= 1000, ensures value >= 9]
+{
+  x * y
+}
+
+Expand(a : int, b : int) : int
+  [requires a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000, ensures value == a * a + 2 * a * b + b * b]
+{
+  (a + b) * (a + b)
+}
+
+Half(n : int) : int
+  [requires n >= 0 && n <= 1000, ensures value * 2 <= n && n <= value * 2 + 1]
+{
+  n / 2
+}
+
+Digit(n : int) : int
+  [requires n >= -1000 && n <= 1000, ensures value > -10 && value < 10]
+{
+  n % 10
+}
+
+Mean(a : int, b : int) : int
+  [requires a >= 0 && a <= 1000 && b >= a && b <= 1000, ensures value >= a && value <= b]
+{
+  (a + b) / 2
+}
+''', encoding='utf-8')
+code, out, directory = ncc('nonlinear', [source])
+rejected = lean(directory) if code == 0 else None
+check('nonlinear arithmetic: all 27 obligations proved' + (', Lean agrees' if rejected == set() else ''),
+      code == 0 and 'all 27 obligations proved' in out and not rejected,
+      out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
+source = work / 'nonlinear_broken.n'
+source.write_text('''BadSquare(x : int) : int
+  [requires x >= -40000 && x <= 40000, ensures value > 0]
+{
+  x * x
+}
+
+BadGrows(x : int, y : int) : int
+  [requires x >= 3 && x <= 1000 && y >= x && y <= 1000, ensures value >= 10]
+{
+  x * y
+}
+
+BadHalf(n : int) : int
+  [requires n >= -1000 && n <= 1000, ensures value * 2 <= n]
+{
+  n / 2
+}
+
+BadDigit(n : int) : int
+  [requires n >= -1000 && n <= 1000, ensures value >= 0]
+{
+  n % 10
+}
+
+Overflow(x : int, y : int) : int
+  [requires x >= 0 && y >= 0 && x <= 100000 && y <= 100000, ensures value >= 0]
+{
+  x * y
+}
+''', encoding='utf-8')
+code, out, directory = ncc('nonlinear_broken', [source])
+failed = set(re.findall(r'(Contract\d+\.check_\w+) at nonlinear_broken\.(\w+)/', out))
+check('nonlinear arithmetic: a square above 0, a product too small, a rounding the wrong way, a negative remainder and an overflowing product fail',
+      code != 0 and {method for _, method in failed} == {'BadSquare', 'BadGrows', 'BadHalf', 'BadDigit', 'Overflow'}
+      and any(c.endswith('body_overflow') for c, m in failed if m == 'Overflow'), out[-2000:])
+
 if failures:
     raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))
 shutil.rmtree(work, ignore_errors=True)

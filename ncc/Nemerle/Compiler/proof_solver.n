@@ -225,9 +225,22 @@ internal module ProofSolver
   {
     def steps = SCG.List();
     steps.Add("Suppose the opposite: " + ProofFact.Not(goal).ToString() + ".");
-    def state = Search();
-    def hypotheses = facts.Map((label, fact) => (label, fact)) + ProductBounds(facts, goal) + [("the opposite of the goal", ProofFact.Not(goal))];
-    def proved = state.Refute(hypotheses, [], [], [], [], steps, "");
+    def hypotheses = facts.Map((label, fact) => (label, fact)) + ProductBounds(facts, goal) + DivisionFacts(facts.Map((_, fact) => fact), goal)
+                     + [("the opposite of the goal", ProofFact.Not(goal))];
+    mutable state = Search();
+    mutable proved = state.Refute(hypotheses, [], [], [], [], steps, "");
+    // (with unknowns multiplied together: again, with facts multiplied by each other and squares at least 0)
+    def hints = NonlinearHints(facts.Map((_, fact) => fact), goal);
+    when (!proved && !hints.IsEmpty)
+    {
+      def again = SCG.List();
+      again.Add(steps[0]);
+      def retry = Search();
+      when (retry.Refute(hypotheses + hints.Map((label, fact, _) => (label, fact)), [], [], [], [], again, ""))
+      {
+        steps.Clear(); steps.AddRange(again); state = retry; proved = true
+      }
+    }
     unless (proved)
     {
       steps.Add("No contradiction was found, so this is not proved.");
@@ -237,7 +250,7 @@ internal module ProofSolver
         def shown = SCG.List();
         def names = SCG.List(values.Keys);
         names.Sort(fun(a, b) { def c = a.Contains("[").CompareTo(b.Contains("[")); if (c != 0) c else string.CompareOrdinal(a, b) });
-        foreach (name when !name.StartsWith("some_index") in names) shown.Add(name + " = " + values[name].ToString());
+        foreach (name when !name.StartsWith("some_index") && !name.Contains("·") in names) shown.Add(name + " = " + values[name].ToString());
         def factsHold = facts.ForAll((_, fact) => state.Holds(fact, values) is Some(true));
         when (factsHold && state.Holds(goal, values) is Some(false) && shown.Count > 0)
           steps.Add("For example, " + string.Join(", ", shown) + ": every fact holds there and the goal does not.");
@@ -267,6 +280,142 @@ internal module ProofSolver
       }
     }
     result
+  }
+
+  /// The quotients rounded toward zero in the facts or the goal (and in their dividends), each with its dividend and
+  /// its divisor.
+  public static Divisions(facts : list[ProofFact], goal : ProofFact) : list[string * ProofTerm * BigInteger]
+  {
+    def found = SCG.List();
+    def inTerm(term : ProofTerm) : void
+    {
+      match (term)
+      {
+        | ProofTerm.Name(name) =>
+          mutable entry;
+          when (!found.Exists((n, _, _) => n == name) && ProofText.Divisions.TryGetValue(name, out entry))
+          {
+            def (dividend, c) = entry;
+            found.Add((name, dividend, c));
+            inTerm(dividend)
+          }
+        | ProofTerm.Plus(a, b) | ProofTerm.Minus(a, b) | ProofTerm.Times(a, b) => inTerm(a); inTerm(b)
+        | ProofTerm.Read(_, index) => inTerm(index)
+        | _ => ()
+      }
+    }
+    def inFact(fact : ProofFact) : void
+    {
+      match (fact)
+      {
+        | ProofFact.Compare(_, a, b) => inTerm(a); inTerm(b)
+        | ProofFact.And(a, b) | ProofFact.Or(a, b) => inFact(a); inFact(b)
+        | ProofFact.Not(a) => inFact(a)
+        | ProofFact.Every(_, ending, body) => inTerm(ending); inFact(body)
+        | _ => ()
+      }
+    }
+    foreach (fact in facts) inFact(fact);
+    inFact(goal);
+    Nemerle.Collections.NList.FromArray(found.ToArray())
+  }
+
+  /// What a quotient rounded toward zero is: from a dividend at least 0, `c*q <= a < c*q + c'; from one at most 0,
+  /// `c*q - c < a <= c*q'.
+  static DivisionFacts(facts : list[ProofFact], goal : ProofFact) : list[string * ProofFact]
+  {
+    Divisions(facts, goal).Map((name, a, c) =>
+    {
+      def q = ProofTerm.Times(ProofTerm.Number(c), ProofTerm.Name(name));
+      def last = ProofTerm.Number(c - 1);
+      ("dividing " + a.ToString() + " by " + c.ToString() + " (rounded toward zero)",
+       ProofFact.And(ProofFact.Or(ProofFact.Compare("<", a, ProofTerm.Of(0)), ProofFact.And(ProofFact.Compare("<=", q, a), ProofFact.Compare("<=", a, ProofTerm.Plus(q, last)))),
+                     ProofFact.Or(ProofFact.Compare(">", a, ProofTerm.Of(0)), ProofFact.And(ProofFact.Compare("<=", a, q), ProofFact.Compare("<=", q, ProofTerm.Plus(a, last))))))
+    })
+  }
+
+  /// Facts that follow from multiplying, for goals with unknowns multiplied together: each two comparisons among the
+  /// facts and the opposite of the goal multiplied by each other (`p >= 0' and `q >= 0' give `p*q >= 0'), and each
+  /// name in a product squared (`x*x >= 0'). With each, how Lean sees it: "mul p q" from the two facts, or "square x".
+  public static NonlinearHints(facts : list[ProofFact], goal : ProofFact) : list[string * ProofFact * string]
+  {
+    def products = ProductRanges(facts, goal);
+    when (products.IsEmpty) return [];
+    def relevant = SCG.HashSet();
+    def namesIn(term : ProofTerm) : void
+    {
+      match (term)
+      {
+        | ProofTerm.Name(name) => _ = relevant.Add(name)
+        | ProofTerm.Plus(a, b) | ProofTerm.Minus(a, b) | ProofTerm.Times(a, b) => namesIn(a); namesIn(b)
+        | _ => ()
+      }
+    }
+    foreach ((a, b, _) in products) { namesIn(a); namesIn(b) }
+    def linear(term : ProofTerm) : bool
+    {
+      match (term)
+      {
+        | ProofTerm.Number | ProofTerm.Name => true
+        | ProofTerm.Plus(a, b) | ProofTerm.Minus(a, b) => linear(a) && linear(b)
+        | ProofTerm.Times(a, b) => (a.Constant.IsSome || b.Constant.IsSome) && linear(a) && linear(b)
+        | ProofTerm.Read => false
+      }
+    }
+    def mentions(term : ProofTerm) : bool
+    {
+      match (term)
+      {
+        | ProofTerm.Name(name) => relevant.Contains(name)
+        | ProofTerm.Plus(a, b) | ProofTerm.Minus(a, b) | ProofTerm.Times(a, b) => mentions(a) || mentions(b)
+        | _ => false
+      }
+    }
+    // (each comparison as `p >= 0', with the text it is shown as)
+    def atoms = SCG.List();
+    def atom(op : string, left : ProofTerm, right : ProofTerm, shown : string) : void
+    {
+      when (atoms.Count < 8 && linear(left) && linear(right) && (mentions(left) || mentions(right)))
+        match (op)
+        {
+          | "<=" => atoms.Add((ProofTerm.Minus(right, left), shown))
+          | "<" => atoms.Add((ProofTerm.Minus(ProofTerm.Minus(right, left), ProofTerm.Of(1)), shown))
+          | ">=" => atoms.Add((ProofTerm.Minus(left, right), shown))
+          | ">" => atoms.Add((ProofTerm.Minus(ProofTerm.Minus(left, right), ProofTerm.Of(1)), shown))
+          | "==" => atoms.Add((ProofTerm.Minus(right, left), shown)); atoms.Add((ProofTerm.Minus(left, right), shown))
+          | _ => ()
+        }
+    }
+    match (goal)
+    {
+      | ProofFact.Compare(op, l, r) =>
+        def opposite = match (op) { | "<" => ">=" | "<=" => ">" | ">" => "<=" | ">=" => "<" | _ => "" };
+        atom(opposite, l, r, "the opposite of the goal")
+      | _ => ()
+    }
+    def top(fact : ProofFact) : void
+    {
+      match (fact)
+      {
+        | ProofFact.And(a, b) => top(a); top(b)
+        | ProofFact.Compare(op, l, r) => atom(op, l, r, "`" + fact.ToString() + "'")
+        | _ => ()
+      }
+    }
+    foreach (fact in facts) top(fact);
+    mutable result = [];
+    for (mutable i = 0; i < atoms.Count; i++)
+      for (mutable j = i; j < atoms.Count; j++)
+      {
+        def (p, ps) = atoms[i];
+        def (q, qs) = atoms[j];
+        result ::= ("multiplying " + ps + " by " + (if (i == j) "itself" else qs) + " (two numbers at least 0 have a product at least 0)",
+                    ProofFact.Compare(">=", ProofTerm.Times(p, q), ProofTerm.Of(0)), "mul " + p.ToString() + " " + q.ToString());
+      }
+    foreach (name in relevant)
+      result ::= ("a square is at least 0 (" + name + " * " + name + ")",
+                  ProofFact.Compare(">=", ProofTerm.Times(ProofTerm.Name(name), ProofTerm.Name(name)), ProofTerm.Of(0)), "square " + name);
+    result.Rev()
   }
 
   /// Each product of two unknowns in the facts or the goal, with its factors' ranges when the facts bound both.
@@ -706,10 +855,10 @@ internal module ProofSolver
             {
               | (Some(x), _) => add(b, sign * x)
               | (_, Some(y)) => add(a, sign * y)
+              // (unknowns multiplied out into monomials, so `x*y' and `y*x' are one name and `(a+b)*(a+b)' its parts)
               | _ =>
-                def name = "(" + Pretty(a) + ")*(" + Pretty(b) + ")";
-                products[name] = (a, b);
-                put(name, sign)
+                foreach (part in Multiply(Poly(a), Poly(b)))
+                  if (part.Key == "") constant += sign * part.Value else put(part.Key, sign * part.Value)
             }
         }
       }
@@ -726,6 +875,49 @@ internal module ProofSolver
       add(upper, BigInteger.MinusOne);
       def limit = -constant - (if (op == "<" || op == ">") BigInteger.One else BigInteger.Zero);
       Tighten(Bound(sum, limit, label, []))
+    }
+
+    /// A term as a sum of monomials: each a product of names (joined by `·', in order) with its whole-number factor;
+    /// the key "" is the constant.
+    Poly(term : ProofTerm) : SCG.Dictionary[string, BigInteger]
+    {
+      def result = SCG.Dictionary();
+      def add(key : string, amount : BigInteger) : void
+      {
+        mutable old;
+        _ = result.TryGetValue(key, out old);
+        def total = old + amount;
+        if (total.IsZero) _ = result.Remove(key) else result[key] = total
+      }
+      match (term)
+      {
+        | Number(value) => add("", value)
+        | Name(name) => add(name, BigInteger.One)
+        | Read(items, index) =>
+          def name = items.ToString() + "[" + Canonical(index) + "]";
+          reads[name] = (items, index);
+          add(name, BigInteger.One)
+        | Plus(a, b) => foreach (p in Poly(a)) add(p.Key, p.Value); foreach (p in Poly(b)) add(p.Key, p.Value)
+        | Minus(a, b) => foreach (p in Poly(a)) add(p.Key, p.Value); foreach (p in Poly(b)) add(p.Key, -p.Value)
+        | Times(a, b) => foreach (p in Multiply(Poly(a), Poly(b))) add(p.Key, p.Value)
+      }
+      result
+    }
+
+    static Multiply(x : SCG.Dictionary[string, BigInteger], y : SCG.Dictionary[string, BigInteger]) : SCG.Dictionary[string, BigInteger]
+    {
+      def result = SCG.Dictionary();
+      foreach (px in x)
+        foreach (py in y)
+        {
+          def key = if (px.Key == "") py.Key else if (py.Key == "") px.Key
+                    else { def parts = SCG.List(px.Key.Split('·')); parts.AddRange(py.Key.Split('·')); parts.Sort(string.CompareOrdinal); string.Join("·", parts) };
+          mutable old;
+          _ = result.TryGetValue(key, out old);
+          def total = old + px.Value * py.Value;
+          if (total.IsZero) _ = result.Remove(key) else result[key] = total
+        }
+      result
     }
 
     /// An index in a fixed form, so `a[i + 1]' and `a[1 + i]' are one read.
@@ -878,6 +1070,9 @@ internal module ProofSolver
 /// that starts with `array_data' stands for an array's contents.
 internal module ProofText
 {
+  /// Each quotient name the parser made, with its dividend and divisor (the same text always means the same quotient).
+  public Divisions : System.Collections.Concurrent.ConcurrentDictionary[string, ProofTerm * BigInteger] = System.Collections.Concurrent.ConcurrentDictionary();
+
   public Parse(text : string) : ProofFact
   {
     def reader = Reader(text);
@@ -1024,6 +1219,20 @@ internal module ProofText
       if (t == "-" && Peek.Length > 0 && char.IsDigit(Peek[0])) ProofTerm.Number(-BigInteger.Parse(Take()))
       else if (t == "-") ProofTerm.Minus(ProofTerm.Of(0), Atom())
       else if (t.Length > 0 && char.IsDigit(t[0])) ProofTerm.Number(BigInteger.Parse(t))
+      else if (t == "(" && Peek == "Int" && at + 2 < tokens.Count && tokens[at + 1] == "." && (tokens[at + 2] == "tdiv" || tokens[at + 2] == "tmod"))
+      {
+        // (a quotient rounded toward zero by a constant above 0 is one name, with the facts that bound it; the
+        // remainder is what is left)
+        _ = Take(); _ = Take();
+        def what = Take();
+        def dividend = Atom();
+        def divisor = Atom();
+        Expect(")");
+        def c = match (divisor.Constant) { | Some(c) when c.Sign > 0 => c | _ => throw System.FormatException("a division by something other than a constant above 0") };
+        def quotient = ProofTerm.Name("(Int.tdiv " + dividend.ToString() + " " + c.ToString() + ")");
+        ProofText.Divisions[quotient.name] = (dividend, c);
+        if (what == "tdiv") quotient else ProofTerm.Minus(dividend, ProofTerm.Times(ProofTerm.Number(c), quotient))
+      }
       else if (t == "(")
       {
         // a number in parentheses, or an element read `(contents index)'
