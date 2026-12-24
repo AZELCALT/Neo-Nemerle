@@ -472,6 +472,13 @@ internal module ProofEngine
         | "branch" => FieldSteps(Items(step[2]), into); FieldSteps(Items(step[3]), into)
         | "loop" => foreach (block in From(step, 3)) FieldSteps(Items(block), into)
         | "steps" => FieldSteps(From(step, 1), into)
+        | "try" => FieldSteps(Items(step[1]), into); foreach (handler in Items(step[2])) FieldSteps(Items(handler), into)
+        | "try_finally" => FieldSteps(Items(step[1]), into); FieldSteps(Items(step[2]), into)
+        | "handle" => FieldSteps(Items(step[2]), into)
+        | "list_match" => FieldSteps(Items(step[2]), into); FieldSteps(Items(step[5]), into)
+        | "variant_match" =>
+          foreach (arm in Items(step[2])) FieldSteps(Items(arm[2]), into);
+          when (step[3].ValueKind == JsonValueKind.Array) FieldSteps(Items(step[3]), into)
         | _ => ()
       }
     }
@@ -498,6 +505,12 @@ sealed class Collector
   public mutable LoopsEnd : bool = true;
   public LoopNotes : SCG.List[string] = SCG.List();
   public PureCalls : SCG.HashSet[string] = SCG.HashSet();
+  /// Each `throw' reached on some path: the path, and whether its facts can hold (false: it cannot run).
+  public ThrowPaths : SCG.List[string * bool] = SCG.List();
+  /// The clauses of the handlers around what is being read, innermost first.
+  mutable clauses : list[SCG.Dictionary[string, JsonElement]] = [];
+  /// The states where an aborting clause ended the handled computation, found while reading an expression.
+  mutable aborted : SCG.List[PathState] = SCG.List();
   /// For each method called with a contract: at each call, which parameter positions get a smaller ("i down") or a
   /// larger ("i up") value than this method's own parameter at that position.
   public CallMeasures : SCG.Dictionary[string, SCG.List[SCG.List[string]]] = SCG.Dictionary();
@@ -714,9 +727,9 @@ sealed class Collector
       def states = Execute(steps, [PathState(bindings, assumptions, entryParameters, "entry", "next")]);
       foreach (state in states)
       {
-        unless (state.Destination == "next" || state.Destination == "return")
+        unless (state.Destination == "next" || state.Destination == "return" || state.Destination == "throw")
           throw ProofError(state.Destination + " has no enclosing loop");
-        CheckExit(state.Current, state.Facts, state.Names, state.Path);
+        unless (state.Destination == "throw") CheckExit(state.Current, state.Facts, state.Names, state.Path);
       }
     }
   }
@@ -1170,7 +1183,7 @@ sealed class Collector
     def backEdge(state : PathState) : void
     {
       if (state.Destination == "break") exits.Add(PathState(state.Current, state.Facts, state.Names, state.Path, "next"))
-      else if (state.Destination == "return") exits.Add(state)
+      else if (state.Destination == "return" || state.Destination == "throw") exits.Add(state)
       else
       {
         Trace.Add("  path   " + state.Path + " / back edge");
@@ -1180,7 +1193,7 @@ sealed class Collector
       }
     }
     foreach (state in bodyStates)
-      if (state.Destination == "break" || state.Destination == "return") backEdge(state)
+      if (state.Destination == "break" || state.Destination == "return" || state.Destination == "throw") backEdge(state)
       else foreach (updated in Execute(update, [PathState(state.Current, state.Facts, state.Names, state.Path, "next")])) backEdge(updated);
     // (every value here is an integer of its type, so a distance between two of them that goes down on every pass
     // cannot go down forever)
@@ -1226,9 +1239,9 @@ sealed class Collector
       def guard = ProofEngine.Encode(predicate, head, SCG.List(), SCG.List(), []);
       def backs = SCG.List();
       foreach (state in Execute(body, [PathState(head, Plus(assumed, guard), names, path + " / loop body", "next")]))
-        unless (state.Destination == "break" || state.Destination == "return")
+        unless (state.Destination == "break" || state.Destination == "return" || state.Destination == "throw")
           foreach (updated in Execute(update, [PathState(state.Current, state.Facts, state.Names, state.Path, "next")]))
-            unless (updated.Destination == "break" || updated.Destination == "return") backs.Add(updated);
+            unless (updated.Destination == "break" || updated.Destination == "return" || updated.Destination == "throw") backs.Add(updated);
       Checks.RemoveRange(checks, Checks.Count - checks); Trace.RemoveRange(trace, Trace.Count - trace);
       LoopNotes.RemoveRange(notes, LoopNotes.Count - notes); LoopsEnd = ends;
       CallMeasures.Clear(); foreach (pair in measures) CallMeasures[pair.Key] = pair.Value;
@@ -1375,6 +1388,56 @@ sealed class Collector
           def slot = "\u00a7call" + nextResult.ToString() + "_" + calls.ToString();
           bound.Set(slot, value);
           writer.WriteStringValue(slot)
+        | "perform" =>
+          when (conditional) throw ProofError("an effect performed only under a condition is outside this proof fragment");
+          def operation = n[1].GetString();
+          def arguments = SCG.List();
+          foreach (argument in ProofEngine.Items(n[2]))
+          {
+            def stream = System.IO.MemoryStream();
+            def inner = Utf8JsonWriter(stream);
+            rewrite(argument, false, inner); inner.Flush();
+            arguments.Add(CheckedExpression(JsonDocument.Parse(stream.ToArray()).RootElement, bound, facts, names, "argument_overflow"));
+          }
+          calls++;
+          def slot = "\u00a7perform" + nextResult.ToString() + "_" + calls.ToString();
+          mutable answer : option[JsonElement] = None();
+          foreach (level in clauses) when (answer.IsNone) { mutable found; when (level.TryGetValue(operation, out found)) answer = Some(found) }
+          if (answer.IsNone)
+          {
+            // (no handler here says what it answers: any value of the operation's result type, and whatever answers it
+            // goes on at most once or not at all)
+            when (n[3].ValueKind != JsonValueKind.Array) throw ProofError("the result of " + operation + " is not an integer");
+            nextResult++;
+            def value = "perform_result" + nextResult.ToString();
+            def (lo, hi) = RangeOf(n[3]);
+            names = Plus(names, value);
+            facts = Plus(facts, Inside(value, lo, hi));
+            Trace.Add("bind   " + value + " = what the handler of " + operation + " answers: any value of its type");
+            bound.Set(slot, value)
+          }
+          else
+          {
+            def clause = answer.Value;
+            def b = bound.Copy();
+            def parameters = ProofEngine.Items(clause[1]);
+            for (mutable i = 0; i < System.Math.Min(parameters.Count, arguments.Count); i++) b.Set(parameters[i].GetString(), arguments[i]);
+            def value = CheckedExpression(clause[3], b, facts, names, "handler_overflow");
+            if (clause[2].GetString() == "resume")
+            {
+              Trace.Add("bind   " + operation + " is answered by the handler here: it resumes with " + value);
+              bound.Set(slot, value)
+            }
+            else
+            {
+              Trace.Add("branch the handler of " + operation + " here does not resume: the handled computation ends with " + value);
+              aborted.Add(PathState(bound.With("value", value), facts, names, "", "return"));
+              // (nothing after the perform runs: the rest of this path is not reached)
+              facts = Plus(facts, "False");
+              bound.Set(slot, "0")
+            }
+          }
+          writer.WriteStringValue(slot)
         | null => n.WriteTo(writer)
         | head =>
           writer.WriteStartArray();
@@ -1482,6 +1545,46 @@ sealed class Collector
     r
   }
 
+  /// The state after part of some steps ran: each location they write holds an unknown value of its type.
+  Havoc(steps : SCG.List[JsonElement], state : PathState, what : string) : Bindings * SCG.List[string] * SCG.List[string]
+  {
+    def inner = SCG.List();
+    ProofEngine.FieldSteps(steps, inner);
+    def b = state.Current.Copy();
+    mutable facts = state.Facts;
+    mutable names = state.Names;
+    def written = SCG.Dictionary();
+    foreach (s in inner)
+      match (ProofEngine.Head(s))
+      {
+        | "store" => def k = Bindings.K("field", s[1].GetString()); written[Bindings.Show(k)] = k
+        | "array_store" => def k = Bindings.K("array", s[1].GetString()); written[Bindings.Show(k)] = k
+        | "local_set" => def k = s[1].GetString(); when (b.Contains(k)) written[k] = k
+        | "field_call" =>
+          def summary = summaries[s.GetRawText()];
+          foreach (field in summary.Writes)
+          {
+            def k = Bindings.K(if (summary.Callee.Strings("arrays").Contains(field)) "array" else "field", summary.Mapped[field]);
+            written[Bindings.Show(k)] = k;
+          }
+        | _ => ()
+      }
+    nextResult++;
+    mutable index = 0;
+    foreach (shown in ProofEngine.Sorted(written.Keys))
+    {
+      def key = written[shown];
+      index++;
+      def contents = Bindings.IsPair(key) && Bindings.Kind(key) == "array";
+      def value = (if (contents) "array_data_part" else "part") + nextResult.ToString() + "_" + index.ToString();
+      b.Set(key, value);
+      names = Plus(names, value);
+      unless (contents) facts = Plus(facts, Fits(value));
+      Trace.Add("bind   " + (if (Bindings.IsPair(key)) Bindings.Name(key) else key) + " = " + value + ", whatever " + what + " left it as");
+    }
+    (b, facts, names)
+  }
+
   static Leaves(head : string) : bool { head == "break" || head == "return" || head == "return_value" }
 
   /// Whether a loop distance (its shown form, then the two sides: up - down) is smaller after a pass than at the head.
@@ -1543,7 +1646,9 @@ sealed class Collector
             | "steps" => following.AddRange(Execute(ProofEngine.From(step, 1), [PathState(state.Current, state.Facts, state.Names, state.Path, "next")]))
             | "loop" => following.AddRange(CheckLoop(step, state.Current, state.Facts, state.Names, state.Path))
             | "return_value" =>
+              aborted = SCG.List();
               def (expression, bound, facts, names) = Hoist(step[1], state.Current, state.Facts, state.Names);
+              foreach (a in aborted) following.Add(PathState(a.Current, a.Facts, a.Names, state.Path + " / the handler ends it", "return"));
               def result = CheckedExpression(expression, bound, facts, names, "return_overflow");
               Trace.Add("bind   result = " + result);
               following.Add(PathState(state.Current.With("value", result), facts, names, state.Path + " / return", "return"))
@@ -1607,6 +1712,47 @@ sealed class Collector
                 Trace.Add("bind   " + tail + " = the rest of " + name + ": " + (length + " - 1") + " elements, " + shifted);
               }
               following.AddRange(Execute(ProofEngine.Items(step[5]), [PathState(b, facts, names, consPath, "next")]))
+            | "local_init" | "local_set" when step.GetRawText().Contains("\"perform\"") =>
+              aborted = SCG.List();
+              def (current, facts, names) = Advance(step, state.Current, state.Facts, state.Names);
+              foreach (a in aborted) following.Add(PathState(a.Current, a.Facts, a.Names, state.Path + " / the handler ends it", "return"));
+              following.Add(PathState(current, facts, names, state.Path, "next"))
+            | "throw" =>
+              def possible = !Holds(state.Facts, "False");
+              ThrowPaths.Add((state.Path, possible));
+              Trace.Add("branch throw [" + state.Path + " / throw]" + (if (possible) "" else " (this path cannot run)"));
+              following.Add(PathState(state.Current, state.Facts, state.Names, state.Path + " / throw", "throw"))
+            // (a handler's clauses for the operations performed in its body, read where they are performed)
+            | "handle" =>
+              def level = SCG.Dictionary();
+              foreach (clause in ProofEngine.Items(step[1])) level[clause[0].GetString()] = clause;
+              clauses = level :: clauses;
+              {
+                try { following.AddRange(Execute(ProofEngine.Items(step[2]), [state])) }
+                finally { clauses = clauses.Tail }
+              }
+            // (the catch starts where the try may have left off: what it writes may hold any value of its type)
+            | "try" =>
+              def body = ProofEngine.Items(step[1]);
+              foreach (after in Execute(body, [state]))
+                if (after.Destination == "throw") () else following.Add(after);
+              def (havoc, facts, names) = Havoc(body, state, "the try");
+              foreach (handler in ProofEngine.Items(step[2]))
+              {
+                def catchPath = state.Path + " / catch";
+                Trace.Add("branch an exception in the try [" + catchPath + "]");
+                following.AddRange(Execute(ProofEngine.Items(handler), [PathState(havoc, facts, names, catchPath, "next")]))
+              }
+            // (the finally runs after each way out of the body, and after an exception anywhere in it)
+            | "try_finally" =>
+              def body = ProofEngine.Items(step[1]);
+              def cleanup = ProofEngine.Items(step[2]);
+              foreach (after in Execute(body, [state]))
+                foreach (done in Execute(cleanup, [PathState(after.Current, after.Facts, after.Names, after.Path + " / finally", "next")]))
+                  following.Add(if (done.Destination == "next") PathState(done.Current, done.Facts, done.Names, done.Path, after.Destination) else done);
+              def (havoc, facts, names) = Havoc(body, state, "the body");
+              foreach (done in Execute(cleanup, [PathState(havoc, facts, names, state.Path + " / an exception / finally", "next")]))
+                following.Add(if (done.Destination == "next") PathState(done.Current, done.Facts, done.Names, done.Path, "throw") else done)
             | "break" | "continue" | "return" =>
               def destination = ProofEngine.Head(step);
               def route = state.Path + " / " + destination;

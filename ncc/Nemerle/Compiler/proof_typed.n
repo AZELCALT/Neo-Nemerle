@@ -626,6 +626,10 @@ internal module TypedProofExport
           when ((op == "+" || op == "-" || op == "*") && width(plain) != (if (wide) 64 else 32))
             throw System.NotSupportedException($"the $op at $(node.Location) is not $(if (wide) 64 else 32)-bit arithmetic");
           "[" + Stringify(op) + "," + nested([a.expr, b.expr]) + "]"
+        | TExpr.Call(_, args, _) when plain.SourceEffectOperation != null && !isPost =>
+          def operation = plain.SourceEffectOperation;
+          "[\"perform\"," + Stringify(operation.Effect.Name + "." + operation.Name) + ",[" + nested(args.Map(a => a.expr)) + "],"
+            + RangeJson(plain.Type.Fix()) + "]"
         | TExpr.Call(func, args, _) when !isPost =>
           match (Plain(func))
           {
@@ -732,7 +736,15 @@ internal module TypedProofExport
         _ = taken.Add(name);
         "[\"steps\"," + FoldStep(name, returned) + ",[\"return_value\"," + Stringify(name) + "]]"
       }
-      else match (VariantMatch(returned))
+      else match (Plain(returned))
+      {
+        | TExpr.Throw => "[\"throw\"]"
+        | TExpr.Try(inner, cases) when cases.ForAll(c => c is Try_case.Catch) =>
+          "[\"try\"," + Arm(inner) + ",[" + string.Join(",", cases.Map(c => match (c) { | Try_case.Catch(_, handler) => Arm(handler) | _ => "[]" }).ToArray()) + "]]"
+        | TExpr.TryFinally(inner, handler) => "[\"try_finally\"," + Arm(inner) + ",[" + string.Join(",", Flatten(handler).Map(s => Statement(s, false, true)).ToArray()) + "]]"
+        | TExpr.HandleEffect(inner, clauses) => "[\"handle\",[" + string.Join(",", clauses.Map(Clause).ToArray()) + "]," + Arm(inner) + "]"
+        | _ =>
+      match (VariantMatch(returned))
       {
         | Some((name, arms, other)) => "[\"variant_match\"," + VariantCases(name, arms, other, Arm) + "]"
         | _ =>
@@ -751,6 +763,34 @@ internal module TypedProofExport
           }
       }
       }
+      }
+    }
+
+    static Names(func : TExpr, local : LocalValue) : bool { match (Plain(func)) { | TExpr.LocalRef(l) => l.Equals(local) | _ => false } }
+
+    /// A handler clause the proof can read: `Op(x, resume) => resume(e)' answers the perform with e and goes on;
+    /// a clause that does not use `resume' ends the handled computation with its value.
+    Clause(clause : Nemerle.Compiler.effect_handlers.EffectHandlerClause) : string
+    {
+      def header = clause.Header;
+      when (header == null) throw System.NotSupportedException("a handler clause the proof cannot read");
+      def isResume(p : TParameter) : bool { p.Type.Fix() is FixedType.Fun }
+      def resume = header.Parameters.Find(isResume);
+      def arguments = header.Parameters.Filter(p => !isResume(p));
+      def body = match (header.body) { | FunBody.Typed(e) => e | _ => throw System.NotSupportedException("a handler clause the proof cannot read") };
+      def mentions(e : TExpr, local : LocalValue) : bool
+      {
+        match (Plain(e)) { | TExpr.LocalRef(l) when l.Equals(local) => true | plain => Children(plain).Exists(c => c != null && mentions(c, local)) }
+      }
+      def strip(e : TExpr) : TExpr { match (e) { | TExpr.DebugInfo(inner, _) | TExpr.Block(_, inner) => strip(inner) | _ => e } }
+      def (kind, value) = match ((resume, Plain(strip(body))))
+      {
+        | (Some(r), TExpr.Call(func, [argument], _)) when Names(func, r.Declaration) && !mentions(argument.expr, r.Declaration) => ("resume", argument.expr)
+        | (Some(r), _) when mentions(body, r.Declaration) => throw System.NotSupportedException("a handler clause that resumes other than as its last step")
+        | _ => ("abort", strip(body))
+      };
+      "[" + Stringify(clause.Operation.Effect.Name + "." + clause.Operation.Name) + ",["
+        + string.Join(",", arguments.Map(p => Stringify(Name(p.Declaration))).ToArray()) + "]," + Stringify(kind) + "," + Encode(value, false) + "]"
     }
 
     /// Whether a value is a truth value (an `if' of two facts stays one expression).
@@ -846,6 +886,11 @@ internal module TypedProofExport
               "[\"store\"," + Stringify(path) + "," + Encode(value, false) + "]"
             | _ => throw Unsupported(node)
           }
+        // (a throw ends its path; a catch starts from what the try may have left; a finally runs on every exit)
+        | TExpr.Throw => "[\"throw\"]"
+        | TExpr.Try(inner, cases) when cases.ForAll(c => c is Try_case.Catch) =>
+          "[\"try\"," + arm(inner) + ",[" + string.Join(",", cases.Map(c => match (c) { | Try_case.Catch(_, handler) => arm(handler) | _ => "[]" }).ToArray()) + "]]"
+        | TExpr.TryFinally(inner, handler) => "[\"try_finally\"," + arm(inner) + "," + arm(handler) + "]"
         | plain when Branch(plain).IsSome =>
           match (Branch(plain))
           {
@@ -1011,16 +1056,27 @@ internal module TypedProofExport
       writes = Metadata("ContractWriteAttribute");
       def effects = Metadata("EffectContractAttribute");
       def body = bodies.Head;
+      // (a body with a throw, a try, a handler or a perform is read step by step, as an array method's is)
+      def needsSteps(e : TExpr) : bool
+      {
+        match (Plain(e))
+        {
+          | TExpr.Throw | TExpr.Try | TExpr.TryFinally | TExpr.HandleEffect => true
+          | plain when plain.SourceEffectOperation != null => true
+          | plain => Children(plain).Exists(c => c != null && needsSteps(c))
+        }
+      }
+      def stepwise = fieldMethod || arrayMethod || needsSteps(bodies.Head);
       def encodedBody =
-        if (fieldMethod || arrayMethod)
+        if (stepwise)
         {
           def steps = Flatten(body);
           def encoded =
             match (steps.Rev())
             {
-              | tail :: rest when arrayMethod && !fieldMethod && !tail.Type.Fix().Equals(FixedType.Void()) && Tag(tail) == null =>
-                rest.Rev().Map(s => Statement(s, fieldMethod, arrayMethod)) + [ReturnValue(tail)]
-              | _ => steps.Map(s => Statement(s, fieldMethod, arrayMethod))
+              | tail :: rest when (arrayMethod || stepwise) && !fieldMethod && !tail.Type.Fix().Equals(FixedType.Void()) && Tag(tail) == null =>
+                rest.Rev().Map(s => Statement(s, fieldMethod, arrayMethod || stepwise)) + [ReturnValue(tail)]
+              | _ => steps.Map(s => Statement(s, fieldMethod, arrayMethod || stepwise))
             };
           "[" + string.Join(",", (Stringify("steps") :: encoded).ToArray()) + "]"
         }

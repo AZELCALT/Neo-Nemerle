@@ -830,6 +830,126 @@ Kind(s : Shape) : int
           code == 0 and f'all {count} obligations proved' in out and all(n in words for n in needles) and not rejected,
           out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else '') + '\n' + words[-1500:])
 
+# exceptions and handlers: a throw ends its path (and the report says whether one can run); a catch starts from what
+# the try may have left; a finally runs on every exit; a perform is answered by a handler in the method, or by any value
+source = work / 'exceptions.n'
+source.write_text('''using Nemerle.Imperative;
+
+rule WriteCounter { exclusive; }
+
+sealed class Counter
+{
+  public mutable Count : int;
+}
+
+effect Ask
+{
+  ask() : int;
+}
+
+Checked(n : int) : int
+  [requires n >= -100 && n <= 100, ensures value >= 0 && value <= 100]
+{
+  if (n < 0) throw System.ArgumentException("negative") else n
+}
+
+Never(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= 0]
+{
+  if (n < 0) throw System.ArgumentException("negative") else n
+}
+
+Guarded(counter[WriteCounter] : Counter) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < 1000, writes counter.Count, ensures counter.Count >= 0]
+{
+  try
+  {
+    counter.Count = counter.Count + 1;
+  }
+  catch
+  {
+    | _ is System.Exception => counter.Count = 0
+  }
+}
+
+Cleanup(counter[WriteCounter] : Counter) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < 1000, writes counter.Count, ensures counter.Count == 7]
+{
+  try
+  {
+    counter.Count = counter.Count + 1;
+  }
+  finally
+  {
+    counter.Count = 7;
+  }
+}
+
+Answered(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value == n + 5]
+{
+  handle { def k = perform Ask.ask(); n + k } with { Ask.ask(resume) => resume(5) }
+}
+
+Aborted(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value == 0]
+{
+  handle { def k = perform Ask.ask(); n + k } with { Ask.ask(resume) => 0 }
+}
+
+Unknown(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= -2147483648]
+{
+  def k = perform Ask.ask();
+  if (k > 0 && k < 100) n + k else n
+}
+''', encoding='utf-8')
+code, out, directory = ncc('exceptions', [source])
+words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+rejected = lean(directory) if code == 0 else None
+check('exceptions and handlers: all 16 obligations proved' + (', Lean agrees' if rejected == set() else ''),
+      code == 0 and 'all 16 obligations proved' in out and 'Throws: it may throw' in words
+      and "Throws: no `throw' here can run" in words and not rejected,
+      out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
+source = work / 'exceptions_broken.n'
+source.write_text('''using Nemerle.Imperative;
+rule WriteCounter { exclusive; }
+sealed class Counter { public mutable Count : int; }
+effect Ask { ask() : int; }
+
+CatchKeeps(counter[WriteCounter] : Counter) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < 1000, writes counter.Count, ensures counter.Count >= 1]
+{
+  try { counter.Count = counter.Count + 1; }
+  catch { | _ is System.Exception => () }
+}
+
+FinallyForgets(counter[WriteCounter] : Counter) : void \\ {IO, State, Throw}
+  [requires counter.Count >= 0 && counter.Count < 1000, writes counter.Count, ensures counter.Count == 7]
+{
+  try { counter.Count = 7; }
+  finally { counter.Count = counter.Count + 1; }
+}
+
+WrongAnswer(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value == n + 5]
+{
+  handle { def k = perform Ask.ask(); n + k } with { Ask.ask(resume) => resume(6) }
+}
+
+UnknownAnswer(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= n]
+{
+  def k = perform Ask.ask();
+  n + k
+}
+''', encoding='utf-8')
+code, out, directory = ncc('exceptions_broken', [source])
+failed = set(re.findall(r'(Contract\d+\.check_\w+) at exceptions_broken\.(\w+)/', out))
+broken = {method for _, method in failed}
+check('exceptions and handlers: a catch, a finally and a handler answer that break the contract fail',
+      code != 0 and broken == {'CatchKeeps', 'FinallyForgets', 'WrongAnswer', 'UnknownAnswer'}, out[-2000:])
+
 if failures:
     raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))
 shutil.rmtree(work, ignore_errors=True)
