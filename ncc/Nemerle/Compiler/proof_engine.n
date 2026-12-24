@@ -244,6 +244,26 @@ internal module ProofEngine
     }
   }
 
+  /// A fact without the parentheses around all of it.
+  internal Bare(fact : string) : string
+  {
+    mutable text = fact.Trim();
+    mutable going = true;
+    while (going && text.Length > 1 && text[0] == '(' && text[text.Length - 1] == ')')
+    {
+      mutable depth = 0;
+      mutable whole = true;
+      for (mutable i = 0; i < text.Length - 1 && whole; i++)
+      {
+        when (text[i] == '(') depth++;
+        when (text[i] == ')') depth--;
+        when (depth == 0) whole = false;
+      }
+      if (whole) text = text.Substring(1, text.Length - 2).Trim() else going = false
+    }
+    text
+  }
+
   /// An expression as source-like text, for the termination notes.
   internal Shown(node : JsonElement) : string
   {
@@ -256,6 +276,12 @@ internal module ProofEngine
         {
           | "field" => node[1].GetString()
           | "length" => node[1].GetString() + ".Length"
+          | "index" | "old_index" =>
+            (if (Head(node) == "old_index") "old(" + node[1].GetString() + ")" else node[1].GetString()) + "[" + Shown(node[node.GetArrayLength() - 1]) + "]"
+          | "prefix" => "NoMatchBefore(" + node[1].GetString() + ", " + Shown(node[2]) + ", " + Shown(node[3]) + ")"
+          | "forall" => node[1].GetString() + ".:ForAll(" + node[2].GetString() + " => " + Shown(node[3]) + ")"
+          | "exists" => node[1].GetString() + ".:Exists(" + node[2].GetString() + " => " + Shown(node[3]) + ")"
+          | "!" => "!" + Shown(node[1])
           | op when op != null && node.GetArrayLength() == 3 => "(" + Shown(node[1]) + " " + op + " " + Shown(node[2]) + ")"
           | _ => "…"
         }
@@ -1022,7 +1048,8 @@ sealed class Collector
     def invariant = step[2];
     def body = ProofEngine.Items(step[3]);
     def update = if (step.GetArrayLength() > 4) ProofEngine.Items(step[4]) else SCG.List();
-    CheckPredicate(invariant, current, facts, names, "invariant_entry");
+    def stated = invariant.ValueKind != JsonValueKind.True;
+    when (stated) CheckPredicate(invariant, current, facts, names, "invariant_entry");
     def written = SCG.Dictionary();  // shown form -> key
     def inner = SCG.List();
     ProofEngine.FieldSteps(body, inner);
@@ -1058,12 +1085,22 @@ sealed class Collector
       unless (arrayContent) known = Plus(known, Fits(value));
       Trace.Add("bind   " + (if (Bindings.IsPair(field)) Bindings.Name(field) else field) + " = " + value + " at an arbitrary loop head");
     }
-    foreach (clause in ProofEngine.Clauses(invariant))
+    when (stated)
+      foreach (clause in ProofEngine.Clauses(invariant))
+      {
+        // Entry and preservation prove evaluation is safe at reachable heads.
+        def fact = ProofEngine.Encode(clause, head, SCG.List(), SCG.List(), []);
+        known = Plus(known, fact);
+        Trace.Add("fact   " + fact + " (loop invariant)");
+      }
+    // (what else holds at every head: candidates that hold on entry and that no pass breaks, found by trying)
+    def inferred = Infer(predicate, body, update, current, facts, head, known, names, path, written);
+    foreach ((shown, at) in inferred)
     {
-      // Entry and preservation prove evaluation is safe at reachable heads.
-      def fact = ProofEngine.Encode(clause, head, SCG.List(), SCG.List(), []);
+      AddCheck("invariant_entry", facts, at(current), startNames);
+      def fact = at(head);
       known = Plus(known, fact);
-      Trace.Add("fact   " + fact + " (loop invariant)");
+      Trace.Add("fact   " + fact + " (inferred loop invariant: " + shown + ")");
     }
     def guard = CheckedExpression(predicate, head, known, names, "loop_condition_overflow");
     Trace.Add("branch " + guard + " [" + path + " / loop body]");
@@ -1078,7 +1115,8 @@ sealed class Collector
       else
       {
         Trace.Add("  path   " + state.Path + " / back edge");
-        CheckPredicate(invariant, state.Current, state.Facts, state.Names, "invariant_preserved");
+        when (stated) CheckPredicate(invariant, state.Current, state.Facts, state.Names, "invariant_preserved");
+        foreach ((_, at) in inferred) AddCheck("invariant_preserved", state.Facts, at(state.Current), state.Names);
         foreach (measure in measures.ToArray()) unless (GoesDown(measure, head, state)) _ = measures.Remove(measure);
       }
     }
@@ -1094,6 +1132,161 @@ sealed class Collector
     exits.Add(PathState(head, Plus(known, exitGuard), names, path + " / loop exit", "next"));
     exits
   }
+
+  /// A loop's inferred invariant. The candidates: its condition loosened to hold at the exit too; each number it changes
+  /// staying on one side of its value before the loop; each postcondition over the part done so far (the result, or an
+  /// array's length, standing for a number the loop changes); what it writes into an array at a counter, for every
+  /// element before the counter, and the elements from the counter on keeping their values; and, for a loop that leaves
+  /// when a condition holds, that no element before the counter met it. Those that fail on entry are dropped; then the
+  /// body runs (without leaving obligations) assuming the rest, and those some pass breaks are dropped, until none is.
+  Infer(predicate : JsonElement, body : SCG.List[JsonElement], update : SCG.List[JsonElement], current : Bindings,
+        facts : SCG.List[string], head : Bindings, known : SCG.List[string], names : SCG.List[string], path : string,
+        written : SCG.Dictionary[string, string]) : SCG.List[string * (Bindings -> string)]
+  {
+    def attempt(at : Bindings -> string, b : Bindings) : string { try { at(b) } catch { | _ is System.Exception => null } }
+    def candidates = Candidates(predicate, body, current, written);
+    mutable kept = SCG.List();
+    def seen = SCG.HashSet();
+    foreach ((shown, at) in candidates)
+    {
+      def start = attempt(at, current);
+      def there = attempt(at, head);
+      def bare = if (there == null) null else ProofEngine.Bare(there);
+      when (start != null && there != null && seen.Add(bare) && !known.Exists(f => ProofEngine.Bare(f) == bare) && Holds(facts, start)) kept.Add((shown, at));
+    }
+    mutable changed = kept.Count > 0;
+    // (a candidate the facts at the head already give adds nothing)
+    kept = kept.FindAll((_, at) => !Holds(known, at(head)));
+    while (changed)
+    {
+      def checks = Checks.Count; def trace = Trace.Count; def notes = LoopNotes.Count; def ends = LoopsEnd;
+      def measures = SCG.Dictionary();
+      foreach (pair in CallMeasures) measures[pair.Key] = SCG.List(pair.Value);
+      mutable assumed = known;
+      foreach ((_, at) in kept) assumed = Plus(assumed, at(head));
+      def guard = ProofEngine.Encode(predicate, head, SCG.List(), SCG.List(), []);
+      def backs = SCG.List();
+      foreach (state in Execute(body, [PathState(head, Plus(assumed, guard), names, path + " / loop body", "next")]))
+        unless (state.Destination == "break" || state.Destination == "return")
+          foreach (updated in Execute(update, [PathState(state.Current, state.Facts, state.Names, state.Path, "next")]))
+            unless (updated.Destination == "break" || updated.Destination == "return") backs.Add(updated);
+      Checks.RemoveRange(checks, Checks.Count - checks); Trace.RemoveRange(trace, Trace.Count - trace);
+      LoopNotes.RemoveRange(notes, LoopNotes.Count - notes); LoopsEnd = ends;
+      CallMeasures.Clear(); foreach (pair in measures) CallMeasures[pair.Key] = pair.Value;
+      def survivors = kept.FindAll((_, at) => backs.TrueForAll(state => { def f = attempt(at, state.Current); f != null && Holds(state.Facts, f) }));
+      changed = survivors.Count != kept.Count;
+      kept = survivors;
+    }
+    kept
+  }
+
+  Candidates(predicate : JsonElement, body : SCG.List[JsonElement], current : Bindings, written : SCG.Dictionary[string, string])
+    : SCG.List[string * (Bindings -> string)]
+  {
+    def r = SCG.List();
+    def enc(node : JsonElement, b : Bindings) : string { ProofEngine.Encode(node, b, SCG.List(), SCG.List(), []) }
+    def scalars = SCG.List();
+    foreach (key in ProofEngine.Sorted(written.Keys))
+    {
+      def k = written[key];
+      unless (Bindings.IsPair(k) && Bindings.Kind(k) == "array") scalars.Add(k);
+    }
+    def label(k : string) : string { if (Bindings.IsPair(k)) Bindings.Name(k) else k }
+    // (the counter standing for a number the loop changes, as a source expression, to substitute)
+    def counterOf(node : JsonElement) : string
+    {
+      match (node.ValueKind)
+      {
+        | JsonValueKind.String when scalars.Contains(node.GetString()) => node.GetString()
+        | JsonValueKind.Array when ProofEngine.Head(node) == "field" && scalars.Contains(Bindings.K("field", node[1].GetString())) => Bindings.K("field", node[1].GetString())
+        | _ => null
+      }
+    }
+    // (1) the condition, loosened so that it holds at the exit too
+    def comparisons = SCG.List();
+    def collect(node : JsonElement) : void
+    {
+      match (ProofEngine.Head(node))
+      {
+        | "&&" => collect(node[1]); collect(node[2])
+        | "<" | "<=" | ">" | ">=" => comparisons.Add(node)
+        | _ => ()
+      }
+    }
+    collect(predicate);
+    foreach (c in comparisons)
+    {
+      def (low, high, slack) = match (ProofEngine.Head(c)) { | "<" => (c[1], c[2], false) | "<=" => (c[1], c[2], true) | ">" => (c[2], c[1], false) | _ => (c[2], c[1], true) };
+      def shown = ProofEngine.Shown(low) + " ≤ " + ProofEngine.Shown(high) + (if (slack) " + 1" else "");
+      r.Add((shown, b => enc(low, b) + " ≤ " + (if (slack) "(" + enc(high, b) + " + 1)" else enc(high, b))));
+    }
+    // (2) each number the loop changes, on one side of its value before the loop
+    foreach (k in scalars)
+    {
+      def start = current[k];
+      r.Add((label(k) + " is at least its value before the loop", b => start + " ≤ " + b[k]));
+      r.Add((label(k) + " is at most its value before the loop", b => b[k] + " ≤ " + start));
+    }
+    // (3) the goal over the part done so far
+    foreach (clause in ProofEngine.Clauses(method["ensures"]))
+    {
+      r.Add(("the postcondition " + ProofEngine.Shown(clause), b => enc(clause, b)));
+      foreach (k in scalars)
+      {
+        r.Add(("the postcondition " + ProofEngine.Shown(clause) + " with " + label(k) + " for the result", b => enc(clause, b.With("value", b[k]))));
+        foreach (items in arrayNames)
+          r.Add(("the postcondition " + ProofEngine.Shown(clause) + " over the first " + label(k) + " elements of " + items,
+                 b => { def c = b.Copy(); c.Set(Bindings.K("length", items), b[k]); enc(clause, c) }));
+      }
+    }
+    def steps = SCG.List();
+    def flatten(items : SCG.IEnumerable[JsonElement]) : void
+    {
+      foreach (item in items)
+        match (ProofEngine.Head(item))
+        {
+          | "steps" => flatten(ProofEngine.From(item, 1))
+          | "branch" => steps.Add(item); flatten(ProofEngine.Items(item[2])); flatten(ProofEngine.Items(item[3]))
+          | _ => steps.Add(item)
+        }
+    }
+    flatten(body);
+    mutable fresh = 0;
+    foreach (item in steps)
+      match (ProofEngine.Head(item))
+      {
+        // (4) an element written at a counter: so is every element before it; those from it on are as they were
+        | "array_store" when counterOf(item[2]) != null =>
+          def name = item[1].GetString();
+          def counter = counterOf(item[2]);
+          def dataKey = Bindings.K("array", name);
+          def lengthKey = Bindings.K("length", name);
+          def entryData = current[dataKey];
+          fresh++;
+          def k = "k_inv" + nextResult.ToString() + "_" + fresh.ToString();
+          def at(b : Bindings) : Bindings { b.With(counter, k) }
+          r.Add(("every element of " + name + " before " + label(counter) + " is what the loop writes there",
+                 b => "(Every " + b[counter] + " (fun " + k + " => (" + b[dataKey] + " " + k + ") = " + enc(item[3], at(b)) + "))"));
+          r.Add(("every element of " + name + " before " + label(counter) + " is what the loop writes there, from the elements before the loop",
+                 b => "(Every " + b[counter] + " (fun " + k + " => (" + b[dataKey] + " " + k + ") = " + enc(item[3], at(b).With(dataKey, entryData)) + "))"));
+          r.Add(("the elements of " + name + " from " + label(counter) + " on are as they were before the loop",
+                 b => "(Every " + b[lengthKey] + " (fun " + k + " => (" + k + " < " + b[counter] + ") ∨ ((" + b[dataKey] + " " + k + ") = (" + entryData + " " + k + "))))"));
+        // (5) a loop that leaves when a condition holds: no element before the counter met it
+        | "branch" when ProofEngine.Items(item[3]).Count == 0 && ProofEngine.Items(item[2]).Count == 1
+                        && Leaves(ProofEngine.Head(ProofEngine.Items(item[2])[0])) =>
+          foreach (counter in scalars)
+          {
+            fresh++;
+            def k = "k_inv" + nextResult.ToString() + "_" + fresh.ToString();
+            r.Add(("no element before " + label(counter) + " meets " + ProofEngine.Shown(item[1]),
+                   b => "(Every " + b[counter] + " (fun " + k + " => ¬ (" + enc(item[1], b.With(counter, k)) + ")))"));
+          }
+        | _ => ()
+      }
+    r
+  }
+
+  static Leaves(head : string) : bool { head == "break" || head == "return" || head == "return_value" }
 
   /// Whether a loop distance (its shown form, then the two sides: up - down) is smaller after a pass than at the head.
   GoesDown(measure : JsonElement, head : Bindings, state : PathState) : bool

@@ -57,8 +57,8 @@ def check(name, ok, detail=''):
 
 # samples that prove, and how many obligations each has
 PROVED = [('scalar_proof', 3), ('call_proof', 6), ('field_proof', 3), ('counter_call_proof', 6),
-          ('counter_sequence_proof', 18), ('counter_branch_proof', 8), ('counter_loop_proof', 11),
-          ('counter_exit_proof', 16), ('array_search_proof', 22), ('array_write_proof', 19), ('subtype_proof', 9)]
+          ('counter_sequence_proof', 18), ('counter_branch_proof', 8), ('counter_loop_proof', 13),
+          ('counter_exit_proof', 20), ('array_search_proof', 22), ('array_write_proof', 19), ('subtype_proof', 9)]
 for name, count in PROVED:
     code, out, directory = ncc(name, [samples / (name + '.n')])
     ok = code == 0 and f'all {count} obligations proved' in out
@@ -124,7 +124,7 @@ Bump(counter[WriteCounter] : Counter, spare[ReadCounter] : Counter, limit : int)
 }
 ''', 4, 'Report changes no field or element (ownership: it writes nothing it is given)'),
          # (several arrays: an exclusive one is no other argument's array, so writing it keeps the others)
-         ('copy_arrays', COPY, 16, "dst is no other argument's array (ownership: it is an exclusive borrow)"),
+         ('copy_arrays', COPY, 20, "dst is no other argument's array (ownership: it is an exclusive borrow)"),
          ('pick_arrays', '''using Nemerle.Imperative;
 rule Reader { shared; }
 
@@ -677,6 +677,75 @@ check('termination: loop distances, recursion, cycles and callees (' + ', '.join
       code == 0 and ends == {'Spin': 'not shown', 'CountDown': 'yes', 'Forever': 'not shown', 'UsesCount': 'yes', 'Even': 'yes',
                              'Odd': 'yes', 'UsesEven': 'yes', 'Ping': 'yes', 'Pong': 'yes'}
       and "`limit - counter.Count' goes down" not in words.split('Spin at')[1].split('\n\n')[0], out[-2000:] + '\n' + words[-3000:])
+
+# loops without a written invariant: the prover infers one (bounds, start values, the goal over the part done, what is
+# written at a counter, what made no earlier pass leave), keeping only candidates that hold on entry and through a pass
+source = work / 'inferred.n'
+source.write_text('''using Nemerle.Imperative;
+using Nemerle.Collections;
+rule WriteCounter { exclusive; }
+rule ReadArray { shared; }
+rule WriteArray { exclusive; }
+
+sealed class Counter
+{
+  public mutable Count : int;
+}
+
+Fill(counter[WriteCounter] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires 0 <= counter.Count && counter.Count <= limit, writes counter.Count, ensures counter.Count == limit]
+{
+  while (counter.Count < limit)
+    counter.Count = counter.Count + 1;
+}
+
+Find(values[ReadArray] : array[int], key : int) : int
+  [ensures 0 <= value && value <= values.Length
+     && (value == values.Length || values[value] == key)
+     && Nemerle.Assertions.NoMatchBefore(values, key, value)]
+{
+  mutable index : int = 0;
+  while (index < values.Length)
+  {
+    when (values[index] == key) return index;
+    index = index + 1;
+  }
+  index
+}
+
+Clear(values[WriteArray] : array[int]) : void \\ {IO, State, Throw}
+  [writes values, ensures values.:ForAll(x => x == 0)]
+{
+  mutable i = 0;
+  while (i < values.Length)
+  {
+    values[i] = 0;
+    i = i + 1;
+  }
+}
+
+ClearFor(values[WriteArray] : array[int]) : void \\ {IO, State, Throw}
+  [writes values, ensures values.:ForAll(x => x == 0)]
+{
+  for (mutable i = 0; i < values.Length; i = i + 1)
+    values[i] = 0;
+}
+
+Double(values[WriteArray] : array[int]) : void \\ {IO, State, Throw}
+  [requires values.:ForAll(x => x >= 0 && x <= 1000), writes values, ensures values.:ForAll(x => x >= 0 && x <= 2000)]
+{
+  for (mutable i = 0; i < values.Length; i = i + 1)
+    values[i] = values[i] * 2;
+}
+''', encoding='utf-8')
+code, out, directory = ncc('inferred', [source])
+words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+rejected = lean(directory) if code == 0 else None
+check('loops without a written invariant prove from inferred ones' + (', Lean agrees' if rejected == set() else ''),
+      code == 0 and 'all ' in out and 'no element before index meets' in words
+      and 'every element of values before i is what the loop writes there' in words
+      and 'the elements of values from i on are as they were before the loop' in words and not rejected,
+      out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
 
 if failures:
     raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))
