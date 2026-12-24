@@ -747,6 +747,89 @@ check('loops without a written invariant prove from inferred ones' + (', Lean ag
       and 'the elements of values from i on are as they were before the loop' in words and not rejected,
       out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
 
+# sequences: a list[int] is a length and its elements; `[]' or a head and a tail one shorter; value calls anywhere in an
+# expression; recursion on the tail ends because the length goes down. Variants: which option, and its integer fields.
+for name, text, count, needles in [
+        ('sequences', '''using Nemerle.Imperative;
+
+Count(xs : list[int]) : int
+  [ensures value == xs.Length]
+{
+  match (xs)
+  {
+    | [] => 0
+    | _ :: rest => 1 + Count(rest)
+  }
+}
+
+FirstOr(xs : list[int], fallback : int) : int
+  [requires xs.ForAll(x => x >= 0) && fallback >= 0, ensures value >= 0]
+{
+  match (xs)
+  {
+    | [] => fallback
+    | h :: _ => h
+  }
+}
+
+Sum(xs : list[int]) : int
+  [requires xs.ForAll(x => x >= 0 && x <= 100) && xs.Length <= 1000, ensures value >= 0 && value <= 100 * xs.Length]
+{
+  match (xs)
+  {
+    | [] => 0
+    | h :: rest => h + Sum(rest)
+  }
+}
+''', 14, ["`xs.Length' here, goes down"]),
+        ('variants', '''using Nemerle.Imperative;
+
+variant Shape
+{
+  | Circle { r : int }
+  | Rect { w : int; h : int }
+  | Dot
+}
+
+Width(s : Shape) : int
+  [requires match (s) { | Circle(r) => r >= 0 && r <= 1000 | Rect(w, _) => w >= 0 && w <= 1000 | _ => true },
+   ensures value >= 0 && value <= 2000]
+{
+  match (s)
+  {
+    | Circle(r) => 2 * r
+    | Rect(w, _) => w
+    | Dot => 0
+  }
+}
+
+Twice(s : Shape) : int
+  [requires match (s) { | Circle(r) => r >= 0 && r <= 1000 | Rect(w, _) => w >= 0 && w <= 1000 | _ => true },
+   ensures value >= 0 && value <= 4000]
+{
+  Width(s) + Width(s)
+}
+
+Kind(s : Shape) : int
+  [ensures value >= 1 && value <= 3]
+{
+  match (s)
+  {
+    | Circle => 1
+    | Rect => 2
+    | _ => 3
+  }
+}
+''', 11, ['s is one of its 3 options', 'it calls variants_proofs.Width, which ends'])]:
+    source = work / (name + '_proofs.n')
+    source.write_text(text, encoding='utf-8')
+    code, out, directory = ncc(name + '_proofs', [source])
+    words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+    rejected = lean(directory) if code == 0 else None
+    check(f'{name}: all {count} obligations proved' + (', Lean agrees' if rejected == set() else ''),
+          code == 0 and f'all {count} obligations proved' in out and all(n in words for n in needles) and not rejected,
+          out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else '') + '\n' + words[-1500:])
+
 if failures:
     raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))
 shutil.rmtree(work, ignore_errors=True)

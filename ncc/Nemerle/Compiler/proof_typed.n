@@ -223,7 +223,134 @@ internal module TypedProofExport
       match (parameter.Type.Fix())
       {
         | FixedType.Array(element, 1) => element.Equals(intType) && ["shared", "exclusive"].Contains(Mode(parameter.Name))
+        | ty => IsList(ty)
+      }
+    }
+
+    /// `list[int]': read like an array that nothing writes (a length and its elements), shared by every reader.
+    IsList(ty : FixedType) : bool
+    {
+      match (ty)
+      {
+        | FixedType.Class(info, [element]) => info.FullName == "Nemerle.Core.list" && element.Fix().Equals(intType)
         | _ => false
+      }
+    }
+
+    /// A variant whose options hold only integer fields: each option with its field names, in declaration order.
+    VariantOptions(ty : FixedType) : list[TypeInfo * list[string]]
+    {
+      match (ty)
+      {
+        | FixedType.Class(info, []) =>
+          match (info.GetTydecl())
+          {
+            | TypeDeclaration.Variant(options) =>
+              mutable ok = true;
+              def shaped = options.Map(option =>
+              {
+                def fields = option.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                                              | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
+                unless (fields.ForAll(f => f.GetMemType().Equals(intType))) ok = false;
+                (option, fields.Map(f => f.Name))
+              });
+              if (ok && !options.IsEmpty) shaped else null
+            | _ => null
+          }
+        | _ => null
+      }
+    }
+
+    IsVariant(parameter : TParameter) : bool { VariantOptions(parameter.Type.Fix()) != null }
+
+    /// A match on a variant parameter: for each option matched, its index, its fields bound to locals, and the arm;
+    /// and the arm of a wildcard, or null.
+    VariantMatch(node : TExpr) : option[string * list[int * list[string * LocalValue] * TExpr] * TExpr]
+    {
+      match (Plain(node))
+      {
+        | TExpr.Match(scrutinee, cases) when Parameter(scrutinee) != null && IsVariant(Parameter(scrutinee)) =>
+          def options = VariantOptions(scrutinee.Type.Fix());
+          def arms = SCG.List();
+          mutable other = null;
+          foreach (case in cases)
+            match (case.patterns)
+            {
+              | [(pattern, guard, [])] when IsTrue(guard) =>
+                match (pattern)
+                {
+                  | Pattern.Application(info, inner) =>
+                    mutable index = -1;
+                    mutable position = 0;
+                    foreach (entry in options) { when (index < 0 && ReferenceEquals(entry[0], info)) index = position; position++ }
+                    when (index < 0) throw Unsupported(node);
+                    def bound = SCG.List();
+                    match (inner)
+                    {
+                      | Pattern.Record(fields) =>
+                        foreach ((member, field) in fields)
+                          match (field)
+                          {
+                            | Pattern.As(Pattern.Wildcard, decl) => bound.Add((member.Name, decl))
+                            | Pattern.Wildcard => ()
+                            | _ => throw Unsupported(node)
+                          }
+                      | Pattern.Wildcard => ()
+                      | _ => throw Unsupported(node)
+                    }
+                    arms.Add((index, NList.FromArray(bound.ToArray()), case.body))
+                  | Pattern.Wildcard when other == null => other = case.body
+                  | _ => throw Unsupported(node)
+                }
+              | _ => throw Unsupported(node)
+            }
+          Some((Parameter(scrutinee).Name, NList.FromArray(arms.ToArray()), other))
+        | _ => None()
+      }
+    }
+
+    /// A variant match encoded: its cases, each `[index, [[field, local]...], arm]', then the wildcard's arm or null.
+    VariantCases(name : string, arms : list[int * list[string * LocalValue] * TExpr], other : TExpr, encode : TExpr -> string) : string
+    {
+      def cases = arms.Map((index, fields, body) =>
+        "[" + index.ToString() + ",[" + string.Join(",", fields.Map((field, local) => "[" + Stringify(field) + "," + Stringify(Name(local)) + "]").ToArray())
+        + "]," + encode(body) + "]");
+      Stringify(name) + ",[" + string.Join(",", cases.ToArray()) + "]," + (if (other == null) "null" else encode(other))
+    }
+
+    /// The list a match reads, its cases: (the empty list's arm, the head, the tail, the other arm); an arm is null when
+    /// a wildcard stands for it.
+    ListMatch(node : TExpr) : option[string * TExpr * LocalValue * LocalValue * TExpr]
+    {
+      match (Plain(node))
+      {
+        | TExpr.Match(scrutinee, cases) when ArrayName(scrutinee) != null && IsList(scrutinee.Type.Fix()) =>
+          mutable empty = null; mutable cons = null; mutable head = null; mutable tail = null; mutable other = null;
+          mutable ok = true;
+          def bound(p : Pattern) : LocalValue
+          {
+            match (p) { | Pattern.As(Pattern.Wildcard, decl) => decl | Pattern.Wildcard => null | _ => ok = false; null }
+          }
+          foreach (case in cases)
+            match (case.patterns)
+            {
+              | [(pattern, guard, [])] when IsTrue(guard) =>
+                match (pattern)
+                {
+                  | Pattern.Application(info, _) when info.Name == "Nil" && empty == null => empty = case.body
+                  | Pattern.Application(info, Pattern.Record(fields)) when info.Name == "Cons" && cons == null =>
+                    foreach ((member, inner) in fields)
+                      if (member.Name == "hd") head = bound(inner) else if (member.Name == "tl") tail = bound(inner) else ok = false;
+                    cons = case.body
+                  | Pattern.Wildcard when other == null => other = case.body
+                  | _ => ok = false
+                }
+              | _ => ok = false
+            }
+          if (ok && (empty ?? other) != null && (cons ?? other) != null)
+            Some((ArrayName(scrutinee), empty ?? other, head, tail, cons ?? other))
+          else throw Unsupported(node)
+        | _ => None()
       }
     }
 
@@ -352,6 +479,18 @@ internal module TypedProofExport
     /// lambda inside the fragment: it has no effect and writes nothing): its name, the array, the parameter and body.
     Combinator(node : TExpr) : option[string * string * string * TExpr]
     {
+      match (Plain(node))
+      {
+        // (a list's own ForAll and Exists, from the Nemerle library)
+        | TExpr.Call(TExpr.MethodRef(obj, callee, _, _), [function], _)
+            when ["ForAll", "Exists"].Contains(callee.Name) && callee.DeclaringType.FullName == "Nemerle.Core.list"
+                 && !(callee is MethodBuilder) && ArrayName(obj) != null =>
+          match (Lambda(function.expr))
+          {
+            | Some((parameter, body)) when parameter.Type.Fix().Equals(intType) => Some((callee.Name, ArrayName(obj), Name(parameter), body))
+            | _ => None()
+          }
+        | _ =>
       match (CallParts(node))
       {
         | (func, [items, function]) when func != null =>
@@ -368,6 +507,7 @@ internal module TypedProofExport
             | _ => None()
           }
         | _ => None()
+      }
       }
     }
 
@@ -441,8 +581,12 @@ internal module TypedProofExport
       def subtype = SubtypeValue(plain, isPost);
       def prefix = Expansion(node, "NoMatchBefore");
       def branch = Branch(plain);
+      def variantMatch = VariantMatch(plain);
       match (plain)
       {
+        | _ when variantMatch.IsSome =>
+          def (name, arms, other) = variantMatch.Value;
+          "[\"vmatch\"," + VariantCases(name, arms, other, e => Encode(e, isPost)) + "]"
         | _ when subtype != null => Stringify(subtype)
         | _ when length != null && ArrayName(length) != null => "[\"length\"," + Stringify(ArrayName(length)) + "]"
         | _ when prefix != null => Prefix(prefix, isPost)
@@ -588,7 +732,40 @@ internal module TypedProofExport
         _ = taken.Add(name);
         "[\"steps\"," + FoldStep(name, returned) + ",[\"return_value\"," + Stringify(name) + "]]"
       }
-      else "[\"return_value\"," + Encode(returned, false) + "]"
+      else match (VariantMatch(returned))
+      {
+        | Some((name, arms, other)) => "[\"variant_match\"," + VariantCases(name, arms, other, Arm) + "]"
+        | _ =>
+      match (ListMatch(returned))
+      {
+        | Some((items, empty, head, tail, cons)) =>
+          when (tail != null) localArrays[tail] = Name(tail);
+          "[\"list_match\"," + Stringify(items) + "," + Arm(empty) + "," + (if (head == null) "null" else Stringify(Name(head)))
+            + "," + (if (tail == null) "null" else Stringify(Name(tail))) + "," + Arm(cons) + "]"
+        | _ =>
+          match (Branch(returned))
+          {
+            | Some((condition, yes, no)) when Written(returned) != "&&" && Written(returned) != "||" && !IsFactValue(returned) =>
+              "[\"branch\"," + Encode(condition, false) + "," + Arm(yes) + "," + Arm(no) + "]"
+            | _ => "[\"return_value\"," + Encode(returned, false) + "]"
+          }
+      }
+      }
+    }
+
+    /// Whether a value is a truth value (an `if' of two facts stays one expression).
+    IsFactValue(node : TExpr) : bool { node.Type.Fix().Equals(manager.InternalType.Boolean) }
+
+    /// An arm that ends a value method: its statements, then the value it returns.
+    Arm(node : TExpr) : string
+    {
+      def steps = Flatten(node);
+      match (steps.Rev())
+      {
+        | tail :: rest when !tail.Type.Fix().Equals(FixedType.Void()) && Tag(tail) == null =>
+          "[" + string.Join(",", (rest.Rev().Map(s => Statement(s, false, true)) + [ReturnValue(tail)]).ToArray()) + "]"
+        | _ => "[" + string.Join(",", steps.Map(s => Statement(s, false, true)).ToArray()) + "]"
+      }
     }
 
     Statement(node : TExpr, fieldMethod : bool, arrayMethod : bool) : string
@@ -777,6 +954,8 @@ internal module TypedProofExport
         throw System.NotSupportedException("proof export requires one postcondition");
 
       writes = Metadata("ContractWriteAttribute");
+      foreach (parameter when IsList(parameter.Type.Fix()) || IsVariant(parameter) in parameters) modes[parameter.Name] = "shared";
+      def variants = parameters.Filter(IsVariant);
       // (a reference parameter without a mode is a placeholder: exclusive when the method writes it, shared when it
       // does not; that it is no other argument's object is then shown by the evidence of the calls)
       foreach (parameter in parameters)
@@ -792,7 +971,7 @@ internal module TypedProofExport
       def scalars = parameters.Filter(p => Numeric(p.Type.Fix()).IsSome);
       def references = parameters.Filter(p => Numeric(p.Type.Fix()).IsNone);
       // (several arrays: an exclusive one is no other argument's array, which the ownership checker ensures at each call)
-      def arrayMethod = arrays.Length >= 1 && references.Length == arrays.Length;
+      def arrayMethod = arrays.Length + variants.Length >= 1 && references.Length == arrays.Length + variants.Length;
       def resultShape = Numeric(method.ReturnType.Fix());
       def bits = match (resultShape) { | Some((ty, _, _)) when ty.Equals(longType) => 64 | _ => 32 };
       wide = bits == 64;
@@ -812,7 +991,7 @@ internal module TypedProofExport
           {
             | Some(p) => "parameter `" + p.Name + "' is " + p.Type.ToString() + " and the result " + baseType.ToString() + ": one integer width per method"
             | _ =>
-              match (references.Find(p => !IsArray(p)))
+              match (references.Find(p => !IsArray(p) && !IsVariant(p)))
               {
                 | Some(p) => "parameter `" + p.Name + "' has type " + p.Type.ToString() + ": -prove reasons about integers and integer arrays"
                 | _ =>
@@ -856,6 +1035,9 @@ internal module TypedProofExport
         ",\"resultRange\":" + RangeJson(method.ReturnType.Fix()) +
         ",\"returnsValue\":" + (if (fieldMethod) "false" else "true") +
         ",\"arrays\":[" + Strings(arrays.Map(p => p.Name)) + "]" +
+        ",\"variants\":[" + string.Join(",", variants.Map(p => "[" + Stringify(p.Name) + ",["
+          + string.Join(",", VariantOptions(p.Type.Fix()).Map((option, fields) => "[" + Stringify(option.Name) + ",[" + Strings(fields) + "]]").ToArray()) + "]]").ToArray()) + "]" +
+        ",\"lists\":[" + Strings(arrays.Filter(p => IsList(p.Type.Fix())).Map(p => p.Name)) + "]" +
         ",\"references\":[" + Strings(references.Map(p => p.Name)) + "]" +
         ",\"referenceModes\":[" + Strings(references.Map(p => Mode(p.Name))) + "]" +
         ",\"placeholders\":[" + Strings(placeholders.Rev()) + "]" +

@@ -62,11 +62,13 @@ sealed class Bindings
 {
   public Keys : SCG.List[string] = SCG.List();
   map : SCG.Dictionary[string, string] = SCG.Dictionary();
+  options : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
 
   public Copy() : Bindings
   {
     def copy = Bindings();
     foreach (key in Keys) copy.Set(key, map[key]);
+    foreach (pair in options) copy.SetOptions(pair.Key, pair.Value);
     copy
   }
   public Item[key : string] : string
@@ -74,6 +76,14 @@ sealed class Bindings
     get { mutable v; if (map.TryGetValue(key, out v)) v else throw ProofError("unknown proof name " + Show(key)) }
   }
   public Contains(key : string) : bool { map.ContainsKey(key) }
+  /// A variant's option names, in index order (kept with the bindings so that facts can name the options).
+  public OptionNames(name : string) : SCG.List[string]
+  {
+    mutable r;
+    unless (options.TryGetValue(name, out r)) throw ProofError("unknown variant " + name);
+    r
+  }
+  public SetOptions(name : string, names : SCG.List[string]) : void { options[name] = names }
   public Set(key : string, value : string) : void { unless (map.ContainsKey(key)) Keys.Add(key); map[key] = value }
   public With(key : string, value : string) : Bindings { def copy = Copy(); copy.Set(key, value); copy }
   public Values : SCG.List[string] { get { def r = SCG.List(); foreach (key in Keys) r.Add(map[key]); r } }
@@ -185,6 +195,28 @@ internal module ProofEngine
             }
             if (head == "forall") "(Every " + length + " (fun " + index + " => " + body + "))"
             else "(¬ (Every " + length + " (fun " + index + " => ¬ (" + body + "))))"
+          // (a match on a variant, as a fact: the arm of the option it is; option names come with the bindings)
+          | "vmatch" =>
+            def name = node[1].GetString();
+            def tag = bindings[Bindings.K("tag", name)];
+            def options = bindings.OptionNames(name);
+            def parts = SCG.List();
+            def covered = SCG.List();
+            foreach (arm in Items(node[2]))
+            {
+              def index = arm[0].GetInt32();
+              covered.Add(index.ToString());
+              def b = bindings.Copy();
+              foreach (pair in Items(arm[1]))
+                b.Set(pair[1].GetString(), bindings[Bindings.K("vfield", name + "." + options[index] + "." + pair[0].GetString())]);
+              parts.Add("(" + tag + " = " + index.ToString() + " ∧ " + Encode(arm[2], b, arithmetic, accesses, guards + [tag + " = " + index.ToString()]) + ")");
+            }
+            when (node[3].ValueKind != JsonValueKind.Null)
+            {
+              def outside = string.Join(" ∧ ", covered.ConvertAll(i => "¬ (" + tag + " = " + i + ")"));
+              parts.Add("(" + (if (covered.Count == 0) "True" else outside) + " ∧ " + Encode(node[3], bindings, arithmetic, accesses, guards) + ")");
+            }
+            "(" + string.Join(" ∨ ", parts) + ")"
           // (an `if' that is a fact, as in a combinator's function: either branch under its condition)
           | "if" when IsFact(node[2]) && IsFact(node[3]) =>
             def condition = Encode(node[1], bindings, arithmetic, accesses, guards);
@@ -214,7 +246,7 @@ internal module ProofEngine
       | JsonValueKind.Array when node.GetArrayLength() > 0 && node[0].ValueKind == JsonValueKind.String =>
         match (Head(node))
         {
-          | "<" | "<=" | ">" | ">=" | "==" | "!=" | "&&" | "||" | "!" | "forall" | "exists" | "prefix" => true
+          | "<" | "<=" | ">" | ">=" | "==" | "!=" | "&&" | "||" | "!" | "forall" | "exists" | "prefix" | "vmatch" => true
           | "if" => IsFact(node[2]) && IsFact(node[3])
           | _ => false
         }
@@ -504,6 +536,18 @@ sealed class Collector
       bindings.Set(Bindings.K("array", arrayNames[i]), "array_data" + i.ToString());
       bindings.Set(Bindings.K("length", arrayNames[i]), "array_length" + i.ToString());
     }
+    // (a variant: which option it is, a number from 0, and each option's integer fields)
+    foreach (shape in ProofEngine.Items(if (method.Has("variants")) method["variants"] else JsonDocument.Parse("[]").RootElement))
+    {
+      def name = shape[0].GetString();
+      bindings.Set(Bindings.K("tag", name), "tag_" + name);
+      def optionNames = SCG.List();
+      foreach (option in ProofEngine.Items(shape[1])) optionNames.Add(option[0].GetString());
+      bindings.SetOptions(name, optionNames);
+      foreach (option in ProofEngine.Items(shape[1]))
+        foreach (field in ProofEngine.Items(option[1]))
+          bindings.Set(Bindings.K("vfield", name + "." + option[0].GetString() + "." + field.GetString()), name + "_" + option[0].GetString() + "_" + field.GetString());
+    }
     entryParameters = bindings.Values;
     foreach (path in paths) bindings.Set(Bindings.K("old_field", path), bindings[Bindings.K("field", path)]);
     foreach (name in arrayNames) bindings.Set(Bindings.K("old_array", name), bindings[Bindings.K("array", name)]);
@@ -605,7 +649,21 @@ sealed class Collector
       assumptions.Add(Inside(name, lo, hi));
     }
     foreach (name in arrayNames) assumptions.Add("0 ≤ " + bindings[Bindings.K("length", name)]);
+    foreach (shape in ProofEngine.Items(if (method.Has("variants")) method["variants"] else JsonDocument.Parse("[]").RootElement))
+    {
+      def name = shape[0].GetString();
+      def count = shape[1].GetArrayLength();
+      assumptions.Add("0 ≤ tag_" + name + " ∧ tag_" + name + " ≤ " + (count - 1).ToString());
+      foreach (option in ProofEngine.Items(shape[1]))
+        foreach (field in ProofEngine.Items(option[1]))
+          assumptions.Add(Fits(name + "_" + option[0].GetString() + "_" + field.GetString()));
+    }
+    // (a list's length is an int, as an array's is: at most its largest value)
+    foreach (name in method.Strings("lists")) assumptions.Add(Fits(bindings[Bindings.K("length", name)]));
     Trace.Add(method.Text("name") + " at " + method.Text("source"));
+    foreach (shape in ProofEngine.Items(if (method.Has("variants")) method["variants"] else JsonDocument.Parse("[]").RootElement))
+      Trace.Add("fact   " + shape[0].GetString() + " is one of its " + shape[1].GetArrayLength().ToString() + " options: tag_"
+                + shape[0].GetString() + " from 0 to " + (shape[1].GetArrayLength() - 1).ToString());
     foreach (source in bindings.Keys)
     {
       def formal = bindings[source];
@@ -777,10 +835,11 @@ sealed class Collector
       | "local_init" | "local_set" =>
         def name = step[1].GetString();
         when (current.Contains(name) != (ProofEngine.Head(step) == "local_set")) throw ProofError("invalid lifetime for proof local " + name);
-        def value = CheckedExpression(step[2], current, facts, names, "local_overflow");
+        def (expression, bound, known, named) = Hoist(step[2], current, facts, names);
+        def value = CheckedExpression(expression, bound, known, named, "local_overflow");
         current.Set(name, value);
         Trace.Add("bind   " + name + " = " + value);
-        (current, facts, names)
+        (current, known, named)
       // (the law of Map: a new array of the same length, each element the function of the matching one)
       | "array_init" =>
         def name = step[1].GetString();
@@ -1286,6 +1345,143 @@ sealed class Collector
     r
   }
 
+  /// An expression with each call to a method with a contract replaced by its result: the call's arguments and
+  /// precondition are checked where it is made, and its result is known by its type and postcondition. A call that
+  /// is evaluated only under a condition (the right of `&&' or `||', an `if' arm) stays outside this fragment.
+  Hoist(node : JsonElement, current : Bindings, start : SCG.List[string], startNames : SCG.List[string]) : JsonElement * Bindings * SCG.List[string] * SCG.List[string]
+  {
+    mutable facts = start;
+    mutable names = startNames;
+    def bound = current.Copy();
+    mutable calls = 0;
+    def rewrite(n : JsonElement, conditional : bool, writer : Utf8JsonWriter) : void
+    {
+      match (ProofEngine.Head(n))
+      {
+        | "call" =>
+          when (conditional) throw ProofError("a call evaluated only under a condition is outside this proof fragment");
+          // (its arguments first, each with its own calls)
+          def arguments = SCG.List();
+          foreach (argument in ProofEngine.Items(n[2]))
+          {
+            def stream = System.IO.MemoryStream();
+            def inner = Utf8JsonWriter(stream);
+            rewrite(argument, false, inner); inner.Flush();
+            arguments.Add(JsonDocument.Parse(stream.ToArray()).RootElement);
+          }
+          def (value, known, named) = ValueCall(n[1].GetString(), arguments, bound, facts, names);
+          facts = known; names = named;
+          calls++;
+          def slot = "\u00a7call" + nextResult.ToString() + "_" + calls.ToString();
+          bound.Set(slot, value);
+          writer.WriteStringValue(slot)
+        | null => n.WriteTo(writer)
+        | head =>
+          writer.WriteStartArray();
+          def items = ProofEngine.Items(n);
+          for (mutable i = 0; i < items.Count; i++)
+            if (i == 0) items[i].WriteTo(writer)
+            else rewrite(items[i], conditional || head == "if" || ((head == "&&" || head == "||") && i == 2)
+                                   || head == "forall" || head == "exists", writer);
+          writer.WriteEndArray()
+      }
+    }
+    def stream = System.IO.MemoryStream();
+    def writer = Utf8JsonWriter(stream);
+    rewrite(node, false, writer);
+    writer.Flush();
+    (JsonDocument.Parse(stream.ToArray()).RootElement, bound, facts, names)
+  }
+
+  /// A call to a value method with a contract: its integer arguments and the arrays or lists it is given, checked
+  /// against its parameter types and precondition; its result is a new name with its result type and postcondition.
+  ValueCall(calleeName : string, arguments : SCG.List[JsonElement], current : Bindings, start : SCG.List[string], startNames : SCG.List[string])
+    : string * SCG.List[string] * SCG.List[string]
+  {
+    mutable facts = start;
+    mutable names = startNames;
+    def key = ProofEngine.Key(method.Text("owner"), calleeName);
+    mutable callee;
+    unless (methods.TryGetValue(key, out callee)) throw ProofError(calleeName + " must have an exported contract in this proof run");
+    when (callee.Bits != bits) throw ProofError(calleeName + " uses a different integer width");
+    unless (callee.ReturnsValue) throw ProofError(calleeName + " returns nothing: it is called as a statement");
+    _ = Dependencies.Add(key);
+    def order = callee.Strings("argumentOrder");
+    def arrays = callee.Strings("arrays");
+    def scalars = callee.Strings("parameters");
+    def calleeVariants = SCG.List();
+    when (callee.Has("variants")) foreach (v in callee["variants"].EnumerateArray()) calleeVariants.Add(v[0].GetString());
+    unless (order.Count == arguments.Count) throw ProofError("zip() arguments have different lengths");
+    def entry = Bindings();
+    def scalarValues = SCG.List();
+    def lengths = SCG.List();
+    for (mutable i = 0; i < order.Count; i++)
+    {
+      def name = order[i];
+      if (arrays.Contains(name))
+      {
+        unless (arguments[i].ValueKind == JsonValueKind.String) throw ProofError("an array or list argument must name one");
+        def actual = arguments[i].GetString();
+        entry.Set(Bindings.K("array", name), current[Bindings.K("array", actual)]);
+        entry.Set(Bindings.K("old_array", name), current[Bindings.K("array", actual)]);
+        entry.Set(Bindings.K("length", name), current[Bindings.K("length", actual)]);
+        lengths.Add(current[Bindings.K("length", actual)]);
+      }
+      else if (calleeVariants.Contains(name))
+      {
+        // (a variant argument: the callee sees the same option and the same fields)
+        unless (arguments[i].ValueKind == JsonValueKind.String) throw ProofError("a variant argument must name one");
+        def actual = arguments[i].GetString() ?? "";
+        entry.Set(Bindings.K("tag", name), current[Bindings.K("tag", actual)]);
+        entry.SetOptions(name, current.OptionNames(actual));
+        foreach (k in current.Keys)
+          when (Bindings.IsPair(k) && Bindings.Kind(k) == "vfield" && Bindings.Name(k).StartsWith(actual + "."))
+            entry.Set(Bindings.K("vfield", name + Bindings.Name(k).Substring(actual.Length)), current[k]);
+      }
+      else when (scalars.Contains(name))
+      {
+        def value = CheckedExpression(arguments[i], current, facts, names, "argument_overflow");
+        entry.Set(name, value);
+        scalarValues.Add(value);
+      }
+    }
+    def ranges = ProofEngine.Items(callee["parameterRanges"]);
+    for (mutable i = 0; i < System.Math.Min(scalarValues.Count, ranges.Count); i++)
+      when (ranges[i].ValueKind != JsonValueKind.Null && !Full(ranges[i]))
+      {
+        def (lo, hi) = RangeOf(ranges[i]);
+        def condition = Inside(scalarValues[i], lo, hi);
+        AddCheck("call_subtype", facts, condition, names);
+        facts = Plus(facts, condition);
+      }
+    foreach (requirement in callee["requires"].EnumerateArray())
+      foreach (clause in ProofEngine.Clauses(requirement))
+      {
+        def condition = CheckedExpression(clause, entry, facts, names, "call_precondition_expression");
+        AddCheck("call_precondition", facts, condition, names);
+        facts = Plus(facts, condition);
+      }
+    CallMeasure(key, scalarValues, facts, lengths);
+    nextResult++;
+    def value = "call_result" + nextResult.ToString();
+    names = Plus(names, value);
+    def (lo, hi) = RangeOf(callee["resultRange"]);
+    def post = ProofEngine.Encode(callee["ensures"], entry.With("value", value), SCG.List(), SCG.List(), []);
+    facts = Plus(Plus(facts, Inside(value, lo, hi)), post);
+    Trace.Add("bind   " + value + " = " + calleeName + "(...) on normal return");
+    Trace.Add("fact   " + post + " (postcondition from " + calleeName + ")");
+    (value, facts, names)
+  }
+
+  /// The option names of a variant parameter, by index.
+  OptionNames(name : string) : SCG.List[string]
+  {
+    def r = SCG.List();
+    foreach (shape in ProofEngine.Items(method["variants"]))
+      when (shape[0].GetString() == name) foreach (option in ProofEngine.Items(shape[1])) r.Add(option[0].GetString());
+    r
+  }
+
   static Leaves(head : string) : bool { head == "break" || head == "return" || head == "return_value" }
 
   /// Whether a loop distance (its shown form, then the two sides: up - down) is smaller after a pass than at the head.
@@ -1301,17 +1497,22 @@ sealed class Collector
   }
 
   /// A call with a contract: which argument positions are smaller (or larger) than this method's own parameter there.
-  CallMeasure(callee : string, actuals : SCG.List[string], facts : SCG.List[string]) : void
+  CallMeasure(callee : string, actuals : SCG.List[string], facts : SCG.List[string], lengths : SCG.List[string] = null) : void
   {
     def own = method.Strings("parameters");
     def found = SCG.List();
-    for (mutable i = 0; i < System.Math.Min(own.Count, actuals.Count); i++)
+    // (positions: the integer parameters in order, then the lengths of the arrays and lists, from 1000)
+    def pairs = SCG.List();
+    for (mutable i = 0; i < System.Math.Min(own.Count, actuals.Count); i++) pairs.Add((i, bindings[own[i]], actuals[i]));
+    when (lengths != null)
+      for (mutable i = 0; i < System.Math.Min(arrayNames.Count, lengths.Count); i++)
+        pairs.Add((1000 + i, bindings[Bindings.K("length", arrayNames[i])], lengths[i]));
+    foreach ((i, formal, actual) in pairs)
     {
-      def formal = bindings[own[i]];
-      if (Holds(facts, actuals[i] + " < " + formal)) { found.Add(i.ToString() + " down"); found.Add(i.ToString() + " down-or-same") }
-      else when (Holds(facts, actuals[i] + " ≤ " + formal)) found.Add(i.ToString() + " down-or-same");
-      if (Holds(facts, formal + " < " + actuals[i])) { found.Add(i.ToString() + " up"); found.Add(i.ToString() + " up-or-same") }
-      else when (Holds(facts, formal + " ≤ " + actuals[i])) found.Add(i.ToString() + " up-or-same");
+      if (Holds(facts, actual + " < " + formal)) { found.Add(i.ToString() + " down"); found.Add(i.ToString() + " down-or-same") }
+      else when (Holds(facts, actual + " ≤ " + formal)) found.Add(i.ToString() + " down-or-same");
+      if (Holds(facts, formal + " < " + actual)) { found.Add(i.ToString() + " up"); found.Add(i.ToString() + " up-or-same") }
+      else when (Holds(facts, formal + " ≤ " + actual)) found.Add(i.ToString() + " up-or-same");
     }
     mutable calls;
     unless (CallMeasures.TryGetValue(callee, out calls)) { calls = SCG.List(); CallMeasures[callee] = calls }
@@ -1342,9 +1543,70 @@ sealed class Collector
             | "steps" => following.AddRange(Execute(ProofEngine.From(step, 1), [PathState(state.Current, state.Facts, state.Names, state.Path, "next")]))
             | "loop" => following.AddRange(CheckLoop(step, state.Current, state.Facts, state.Names, state.Path))
             | "return_value" =>
-              def result = CheckedExpression(step[1], state.Current, state.Facts, state.Names, "return_overflow");
+              def (expression, bound, facts, names) = Hoist(step[1], state.Current, state.Facts, state.Names);
+              def result = CheckedExpression(expression, bound, facts, names, "return_overflow");
               Trace.Add("bind   result = " + result);
-              following.Add(PathState(state.Current.With("value", result), state.Facts, state.Names, state.Path + " / return", "return"))
+              following.Add(PathState(state.Current.With("value", result), facts, names, state.Path + " / return", "return"))
+            // (one arm per option matched, knowing which option it is and with its fields; a wildcard for the rest)
+            | "variant_match" =>
+              def name = step[1].GetString();
+              def tag = state.Current[Bindings.K("tag", name)];
+              def options = OptionNames(name);
+              def covered = SCG.List();
+              foreach (arm in ProofEngine.Items(step[2]))
+              {
+                def index = arm[0].GetInt32();
+                covered.Add(index);
+                def b = state.Current.Copy();
+                foreach (pair in ProofEngine.Items(arm[1]))
+                  b.Set(pair[1].GetString(), state.Current[Bindings.K("vfield", name + "." + options[index] + "." + pair[0].GetString())]);
+                def armPath = state.Path + " / " + name + " is " + options[index];
+                Trace.Add("branch " + tag + " = " + index.ToString() + " [" + armPath + "]");
+                following.AddRange(Execute(ProofEngine.Items(arm[2]), [PathState(b, Plus(state.Facts, tag + " = " + index.ToString()), state.Names, armPath, "next")]));
+              }
+              when (step[3].ValueKind != JsonValueKind.Null)
+              {
+                mutable facts = state.Facts;
+                foreach (index in covered) facts = Plus(facts, "¬ (" + tag + " = " + index.ToString() + ")");
+                def otherPath = state.Path + " / " + name + " is another option";
+                Trace.Add("branch " + tag + " is none of " + string.Join(", ", covered.ConvertAll(i => i.ToString())) + " [" + otherPath + "]");
+                following.AddRange(Execute(ProofEngine.Items(step[3]), [PathState(state.Current, facts, state.Names, otherPath, "next")]))
+              }
+            // (a list is empty, or it is a head and a tail one element shorter, whose elements are the rest in order)
+            | "list_match" =>
+              def name = step[1].GetString();
+              def data = state.Current[Bindings.K("array", name)];
+              def length = state.Current[Bindings.K("length", name)];
+              def emptyPath = state.Path + " / " + name + " is []";
+              Trace.Add("branch " + length + " = 0 [" + emptyPath + "]");
+              following.AddRange(Execute(ProofEngine.Items(step[2]), [PathState(state.Current, Plus(state.Facts, length + " = 0"), state.Names, emptyPath, "next")]));
+              def consPath = state.Path + " / " + name + " is a head and a tail";
+              mutable b = state.Current.Copy();
+              mutable facts = Plus(state.Facts, "1 ≤ " + length);
+              mutable names = state.Names;
+              Trace.Add("branch 1 ≤ " + length + " [" + consPath + "]");
+              when (step[3].ValueKind == JsonValueKind.String)
+              {
+                def head = step[3].GetString();
+                b.Set(head, "(" + data + " 0)");
+                facts = Plus(facts, Fits("(" + data + " 0)"));
+                Trace.Add("bind   " + head + " = (" + data + " 0), the first element of " + name);
+              }
+              when (step[4].ValueKind == JsonValueKind.String)
+              {
+                def tail = step[4].GetString();
+                nextResult++;
+                def rest = "array_data_tail" + nextResult.ToString();
+                def k = "k_tail" + nextResult.ToString();
+                b.Set(Bindings.K("array", tail), rest);
+                b.Set(Bindings.K("old_array", tail), rest);
+                b.Set(Bindings.K("length", tail), "(" + length + " - 1)");
+                names = Plus(names, rest);
+                def shifted = "(Every (" + length + " - 1) (fun " + k + " => (" + rest + " " + k + ") = (" + data + " (" + k + " + 1))))";
+                facts = Plus(facts, shifted);
+                Trace.Add("bind   " + tail + " = the rest of " + name + ": " + (length + " - 1") + " elements, " + shifted);
+              }
+              following.AddRange(Execute(ProofEngine.Items(step[5]), [PathState(b, facts, names, consPath, "next")]))
             | "break" | "continue" | "return" =>
               def destination = ProofEngine.Head(step);
               def route = state.Path + " / " + destination;
