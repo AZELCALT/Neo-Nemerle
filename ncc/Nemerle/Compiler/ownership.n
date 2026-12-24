@@ -562,6 +562,61 @@ internal sealed class ResultLoanUses
   }
 }
 
+/// What a handler clause does to a binding of the method around it: read (1), write (2) or move (3), and where.
+public sealed class ClauseAccess
+{
+  public Local : LocalValue;
+  public mutable Kind : int;
+  public mutable Location : Location;
+  /// After the clause's first `resume': it runs once the computation is done.
+  public mutable After : bool;
+  public this(local : LocalValue, kind : int, location : Location) { Local=local; Kind=kind; Location=location; }
+}
+
+/// A handler clause runs where what it answers is performed, before the computation goes on: as a call made there.
+/// The ownership checker says what each clause does to the method's bindings and, at each call in a `handle''s body,
+/// what those bindings are; EffectLowering, once it knows which calls perform what, checks each clause against the
+/// calls it may run at (and, for what follows its `resume', against the body's end).
+public module HandlerClauses
+{
+  public Accesses : System.Runtime.CompilerServices.ConditionalWeakTable[TFunHeader,SCG.List[ClauseAccess]]=System.Runtime.CompilerServices.ConditionalWeakTable();
+  public Ends : System.Runtime.CompilerServices.ConditionalWeakTable[TFunHeader,SCG.List[LocalValue * int]]=System.Runtime.CompilerServices.ConditionalWeakTable();
+  // flags of a binding at a point
+  public Moved : int=2;
+  public Shared : int=4;
+  public Exclusive : int=8;
+  public PlainShared : int=16;
+  public PlainExclusive : int=32;
+
+  /// Why `access' cannot happen where a binding has `flags', or null.
+  public Conflict(access : ClauseAccess, flags : int) : string
+  {
+    def name="`"+access.Local.Name+"'";
+    if(flags %&& Moved) name+" may be moved there"
+    else if(access.Kind>=2 && flags %&& (Shared | PlainShared)) name+" is borrowed there"
+    else if(flags %&& (Exclusive | PlainExclusive)) name+" is borrowed exclusively there"
+    else null
+  }
+}
+
+/// A binding live across a call that may perform an effect, watched while the rest of the computation runs: a handler
+/// may resume it again. Replaying it is safe unless, after the call, the binding is moved or dropped (an owner), used
+/// (a counted rule), or what it borrows is written or moved (a shared borrow) or reached another way (an exclusive one):
+/// the same reasoning as a loop, whose body runs again.
+internal sealed class ReplayWatch
+{
+  public Call : TExpr;
+  public Binding : LocalValue;
+  public Owner : bool;
+  public Exclusive : bool;
+  public Counted : bool;
+  public Sources : SCG.HashSet[LocalValue];
+  public Handles : list[TFunHeader];
+  public mutable Flagged : bool;
+  public this(call : TExpr, binding : LocalValue, owner : bool, exclusive : bool, counted : bool, sources : SCG.HashSet[LocalValue], handles : list[TFunHeader])
+  { Call=call; Binding=binding; Owner=owner; Exclusive=exclusive; Counted=counted; Sources=sources; Handles=handles; }
+}
+
 internal sealed class OwnershipState
 {
   public Policy : OwnershipBinding;
@@ -572,6 +627,8 @@ internal sealed class OwnershipState
   public mutable BorrowedCallable : bool;
   /// The ordinary variable this borrows: it cannot change type while the borrow is alive.
   public mutable Plain : LocalValue;
+  /// A borrow of an ordinary variable whose last use has passed (it has no loan to give back: see ReleaseBorrow).
+  public mutable PlainEnded : bool;
   public mutable Unique : bool;
   public mutable ContentsUnique : bool;
   public FreshConstructors : SCG.HashSet[IMethod]=SCG.HashSet();
@@ -590,6 +647,7 @@ internal sealed class OwnershipState
     result.Origins=Origins;
     result.BorrowedCallable=BorrowedCallable;
     result.Plain=Plain;
+    result.PlainEnded=PlainEnded;
     result.ContentsUnique=ContentsUnique;
     result.FreshConstructors.UnionWith(FreshConstructors);
     result.Availability = Availability;
@@ -1041,6 +1099,7 @@ internal sealed class OwnershipChecker
         entry.Value.Availability = entry.Value.Availability | other.Availability;
         entry.Value.Unique = entry.Value.Unique && other.Unique;
         entry.Value.ContentsUnique=entry.Value.ContentsUnique && other.ContentsUnique;
+        entry.Value.PlainEnded=entry.Value.PlainEnded && other.PlainEnded;
         // Either branch may supply the value. Every conditional constructor
         // proof must hold before a later borrow can claim exclusive storage.
         entry.Value.FreshConstructors.UnionWith(other.FreshConstructors);
@@ -1188,6 +1247,7 @@ internal sealed class OwnershipChecker
 
   Access(local : LocalValue, location : Location, write : bool, whole : bool = true, path : list[string] = null, moving : bool = false) : void
   {
+    when(local!=null && replayIndex.Count>0) Replay(local,write,moving,false);
     unless(moving) RuleAllows(local,location,if(write) "write" else "read");
     mutable state;
     when (local != null && facts.TryGetValue(local, out state))
@@ -1691,6 +1751,7 @@ internal sealed class OwnershipChecker
       def plain=if(policy.Initialized && !known) PlainSource(local,value) else null;
       if(plain!=null)
       {
+        when(plainFlow!=null && policy.Mode=="exclusive") PlainGuard(value,true,value.Location);
         facts[local]=OwnershipState(policy,null,false);
         facts[local].Plain=plain;
         if(plain.Flow!=null && plain.Flow.Storage) pathAliases[local]=value else aliases[local]=plain;
@@ -1740,6 +1801,19 @@ internal sealed class OwnershipChecker
   /// A borrow ends at its last use (Rust's non-lexical lifetimes): before the statement after the last one that names
   /// it, its loans on what it borrows are given back, when nothing borrows from it then and no closure holds it.
   releaseBefore : SCG.Dictionary[object,list[LocalValue]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
+  // (what each value may be, when the body borrows an ordinary variable: PlainGuard)
+  mutable plainFlow : Nemerle.Compiler.alias_origins.AliasFlow;
+  // (the ordinary variables a function value of this body names: calling one may change them)
+  plainCaptured : SCG.HashSet[LocalValue]=SCG.HashSet();
+  replayWatches : SCG.List[ReplayWatch]=SCG.List();
+  replayIndex : SCG.Dictionary[LocalValue,SCG.List[ReplayWatch]]=SCG.Dictionary();
+  // (the `handle's around what is being checked, innermost first: their first clauses)
+  mutable handleScopes : list[TFunHeader]=[];
+  // (the method's bindings its handler clauses name: what a call in a `handle''s body records of them)
+  clauseTouched : SCG.HashSet[LocalValue]=SCG.HashSet();
+  clauseHeaders : SCG.HashSet[TFunHeader]=SCG.HashSet();
+  // (a clause's checker: the method's bindings it names, available to it)
+  mutable outerBindings : list[LocalValue * OwnershipState]=[];
   // (an `if' or `match' whose test is a borrow's last use: the borrow ends once the test is done, before the branch)
   releaseAfterTest : SCG.Dictionary[object,list[LocalValue]]=SCG.Dictionary(SCG.ReferenceEqualityComparer.Instance);
   /// Borrows whose last use has passed while something still held them: released with their last holder.
@@ -1787,11 +1861,285 @@ internal sealed class OwnershipChecker
     found
   }
 
+  /// The flags of `local' here (HandlerClauses).
+  ClauseFlags(local : LocalValue) : int
+  {
+    mutable flags=0;
+    mutable state;
+    when(facts.TryGetValue(local,out state))
+    {
+      when(state.Availability!=1) flags|=HandlerClauses.Moved;
+      when(state.Readers.Count>0) flags|=HandlerClauses.Shared;
+      when(state.Writers.Count>0) flags|=HandlerClauses.Exclusive;
+    }
+    foreach((_,loan) in PlainLoans())
+      when(loan.Plain.Equals(local)) flags|=if(loan.Policy.Mode=="exclusive") HandlerClauses.PlainExclusive else HandlerClauses.PlainShared;
+    flags
+  }
+
+  ClauseFacts() : list[LocalValue * int]
+  {
+    mutable result=[];
+    foreach(local in clauseTouched) result ::= (local,ClauseFlags(local));
+    result
+  }
+
+  /// What `clause' does to the bindings around it, and whether it resumes.
+  ClassifyClause(header : TFunHeader) : SCG.List[ClauseAccess] * bool
+  {
+    def inner=SCG.HashSet([header]);
+    def found=SCG.Dictionary.[LocalValue,ClauseAccess]();
+    mutable resumes=false;
+    def resume=header.Parameters.Last.Declaration;
+    def note(value : TExpr, kind : int) : void
+    {
+      def local=Root(value);
+      when(local!=null && !inner.Contains(local.DefinedIn) && (policies.ContainsKey(local) || !Ownership.ScalarType(local.Type)))
+      {
+        mutable known;
+        if(found.TryGetValue(local,out known)) { when(kind>known.Kind) { known.Kind=kind; known.Location=value.Location } }
+        else found[local]=ClauseAccess(local,kind,value.Location);
+      }
+    }
+    _=header.TypedBody.Walk(node=>
+    {
+      match(node)
+      {
+        | TExpr.DefFunctionsIn(functions,_) => inner.UnionWith(functions)
+        | TExpr.LocalRef => note(node,1)
+        | TExpr.Assign(target,value) =>
+          note(target,2);
+          mutable state;
+          when(Root(value)!=null && policies.TryGetValue(Root(value),out state) && state.Mode=="owned" && Ownership.IdentitySource(value)!=null) note(value,3)
+        | TExpr.DefValIn(local,value,_) when Ownership.Policy(local,value)!=null =>
+          match(Ownership.Policy(local,value).Mode) { | "owned" => note(value,3) | "exclusive" => note(value,2) | _ => note(value,1) }
+        | TExpr.Call(func,arguments,_) =>
+          def method=if(contracts==null) null else contracts.CalledMethod(func);
+          def looks=LooksOnly(func,method);
+          match(Ownership.Strip(func))
+          {
+            | TExpr.LocalRef(local) when local.Equals(resume) => resumes=true
+            | TExpr.MethodRef(receiver,callee,_,_) =>
+              note(receiver,if(looks || BorrowCallable(callee,"shared",receiver) || Ownership.ImmutableType(receiver.Type)) 1 else 2)
+            | _ => ()
+          }
+          mutable rules=if(method!=null && contracts!=null) contracts.CallPolicies(method) else [];
+          foreach(argument in arguments)
+          {
+            def rule=match(rules) { | first :: rest => rules=rest; first | [] => null };
+            unless(Ownership.Scalar(argument.expr))
+              note(argument.expr,
+                if(argument.kind!=ParmKind.Normal) 2
+                else if(rule!=null) match(rule.Mode) { | "owned" => 3 | "exclusive" => 2 | _ => 1 }
+                else if(looks || Ownership.ImmutableType(argument.expr.Type)) 1
+                else match(Ownership.Strip(func)) { | TExpr.LocalRef(local) when local.Equals(resume) => 3 | _ => 2 })
+          }
+        | _ => ()
+      }
+      null
+    });
+    // (the first `resume' in the text: what comes after it runs when the computation is done)
+    mutable first : Location=Location.Default;
+    _=header.TypedBody.Walk(node=>
+    {
+      match(node)
+      {
+        | TExpr.Call(func,_,_) when (match(Ownership.Strip(func)) { | TExpr.LocalRef(local) => local.Equals(resume) | _ => false })
+            && (first==Location.Default || node.Location.Line<first.Line || node.Location.Line==first.Line && node.Location.Column<first.Column) =>
+          first=node.Location
+        | _ => ()
+      }
+      null
+    });
+    foreach(access in found.Values)
+      access.After=first!=Location.Default && (access.Location.Line>first.Line || access.Location.Line==first.Line && access.Location.Column>first.EndColumn);
+    (SCG.List(found.Values),resumes)
+  }
+
+  /// The live borrows of ordinary variables: (the borrow, its state).
+  PlainLoans() : list[LocalValue * OwnershipState]
+  {
+    mutable result=[];
+    foreach(entry in facts) when(entry.Value.Plain!=null && !entry.Value.PlainEnded && entry.Value.Availability %&& 1) result ::= (entry.Key,entry.Value);
+    result
+  }
+
+  /// Whether `value' may be the object the ordinary variable `plain' holds (its local copies, fields it was stored in,
+  /// what a callee's summary says), or is `plain' itself.
+  MayBe(value : TExpr, plain : LocalValue) : bool
+  {
+    match(Ownership.Strip(value))
+    {
+      | TExpr.LocalRef(local) when local.Equals(plain) => true
+      | _ when plainFlow==null || plain.Type.Fix().IsValueType => false
+      | _ =>
+        def objects=plainFlow.Refers(TExpr.LocalRef(plain.Type,plain));
+        def candidate=plainFlow.Refers(value);
+        candidate.Overlaps(objects)
+    }
+  }
+
+  /// `value' reached (`write': changed) while ordinary variables are borrowed: not what a borrow of one forbids. A
+  /// shared borrow keeps its object from changing, an exclusive one keeps it from being reached any other way.
+  PlainGuard(value : TExpr, write : bool, location : Location) : void
+  {
+    def loans=PlainLoans();
+    when(loans.IsEmpty) return;
+    def root=Root(value);
+    def through=if(root==null) SCG.HashSet() else Ancestors(root);
+    when(root!=null) _=through.Add(root);
+    foreach((borrow,state) in loans)
+      when((write || state.Policy.Mode=="exclusive") && !through.Contains(borrow) && MayBe(value,state.Plain))
+        PlainError(borrow,state,write,location)
+  }
+
+  PlainError(borrow : LocalValue, state : OwnershipState, write : bool, location : Location) : void
+  {
+    when(reported.Add("plain:"+borrow.Id.ToString()+":"+location.ToString()))
+    {
+      if(state.Policy.Mode=="exclusive")
+        Message.Error(location,$"`$(state.Plain.Name)' is borrowed exclusively by `$(borrow.Name)': it cannot be reached another way until that borrow's last use")
+      else
+        Message.Error(location,$"`$(state.Plain.Name)' is borrowed by `$(borrow.Name)': it cannot change until that borrow's last use"
+          + (if(write) "" else ""));
+      Message.Hint(state.Policy.Location,$"`$(borrow.Name)' borrows it here");
+    }
+  }
+
+  /// A call: what it may change of what ordinary variables hold, while they are borrowed.
+  PlainCall(node : TExpr, func : TExpr, arguments : list[Parm], method : IMethod) : void
+  {
+    when(PlainLoans().IsEmpty) return;
+    def looks=LooksOnly(func,method);
+    match(Ownership.Strip(func))
+    {
+      | TExpr.MethodRef(receiver,callee,_,_) =>
+        def reads=looks || BorrowCallable(callee,"shared",receiver) || Ownership.ImmutableType(receiver.Type);
+        PlainGuard(receiver,!reads,receiver.Location)
+      | TExpr.LocalFunRef(local,_) =>
+        // (a local function that names a borrowed variable reaches it where it is called)
+        foreach((borrow,state) in PlainLoans())
+          when(Names(TExpr.LocalFunRef(local.Type,local,[]),state.Plain) && !Names(TExpr.LocalFunRef(local.Type,local,[]),borrow))
+            PlainError(borrow,state,true,node.Location)
+      | TExpr.LocalRef(local) =>
+        // (a function value: it may be one that changes a variable a function value of this body names)
+        foreach((borrow,state) in PlainLoans())
+          when(plainCaptured.Contains(state.Plain) && !local.Equals(borrow))
+            PlainError(borrow,state,true,node.Location)
+      | _ => ()
+    }
+    // (an ordinary parameter may change what it is given; one with a rule says what it does)
+    mutable rules=if(method!=null && contracts!=null) contracts.CallPolicies(method) else [];
+    foreach(argument in arguments)
+    {
+      def ruled=match(rules) { | first :: rest => rules=rest; first!=null | [] => false };
+      unless(Ownership.Scalar(argument.expr) || Ownership.ImmutableType(argument.expr.Type))
+        PlainGuard(argument.expr,!looks && !ruled || argument.kind!=ParmKind.Normal,argument.expr.Location)
+    }
+  }
+
+  /// The bindings `local' borrows from, all the way to their owners.
+  Ancestors(local : LocalValue) : SCG.HashSet[LocalValue]
+  {
+    def found=SCG.HashSet();
+    def climb(binding : LocalValue) : void
+    {
+      mutable state;
+      when(binding!=null && facts.TryGetValue(binding,out state))
+      {
+        when(state.Source!=null && found.Add(state.Source)) climb(state.Source);
+        foreach(origin in state.Origins) when(found.Add(origin)) climb(origin);
+      }
+    }
+    climb(local);
+    found
+  }
+
+  /// `local', live across `call', is watched for what would make running the rest again unsafe (ReplayWatch).
+  Watch(call : TExpr, local : LocalValue, state : OwnershipState) : void
+  {
+    def owner=state.Policy.Mode=="owned";
+    def shape=Nemerle.Compiler.ownership_rules.OwnershipRuleShapes.Of(state.Policy.Rule);
+    def counted=shape!=null && shape.Count!="many";
+    def sources=if(owner) SCG.HashSet() else Ancestors(local);
+    unless(owner)
+    {
+      // (a borrow whose last use has passed: nothing after the call reads it, so running that again cannot either)
+      mutable lent=state.Source==null && state.Origins.IsEmpty;
+      foreach(source in sources)
+      {
+        mutable held;
+        when(facts.TryGetValue(source,out held) && (held.Readers.Contains(local) || held.Writers.Contains(local))) lent=true;
+      }
+      unless(lent) return;
+      // (a borrowed parameter: what it reads is the caller's, which nothing here but itself reaches)
+      when(sources.Count==0 && !counted) return;
+    }
+    def watch=ReplayWatch(call,local,owner,state.Policy.Mode=="exclusive",counted,sources,handleScopes);
+    replayWatches.Add(watch);
+    def index(key : LocalValue) : void
+    {
+      mutable list;
+      unless(replayIndex.TryGetValue(key,out list)) { list=SCG.List(); replayIndex[key]=list; }
+      list.Add(watch);
+    }
+    index(local);
+    foreach(source in sources) index(source);
+  }
+
+  /// An access of `local' (or its end, `dropped') after the calls watched: what it makes unsafe to run again.
+  Replay(local : LocalValue, write : bool, moving : bool, dropped : bool) : void
+  {
+    def chain=Ancestors(local);
+    _=chain.Add(local);
+    foreach(key in chain)
+    {
+      mutable list;
+      when(replayIndex.TryGetValue(key,out list))
+        foreach(watch in list)
+          unless(watch.Flagged)
+          {
+            def mine=watch.Binding.Equals(local);
+            if(mine)
+              watch.Flagged=watch.Owner && (moving || dropped) || watch.Counted && !dropped
+            // (through the watched borrow itself, or what borrows from it)
+            else when(!chain.Contains(watch.Binding) && !watch.Owner)
+              when(watch.Sources.Contains(key) && (write || moving || watch.Exclusive || dropped && key.Equals(local)))
+                watch.Flagged=true;
+          }
+    }
+  }
+
+  /// Each call watched since `start': what it holds when the `handle' `scope' answers what it performs.
+  ResolveHandle(scope : TFunHeader, start : int) : void
+  {
+    def held=SCG.Dictionary.[TExpr,list[LocalValue]](SCG.ReferenceEqualityComparer.Instance);
+    for(mutable i=start; i<replayWatches.Count; i++)
+    {
+      def watch=replayWatches[i];
+      when(watch.Handles.Contains(scope))
+      {
+        mutable bindings;
+        unless(held.TryGetValue(watch.Call,out bindings)) bindings=[];
+        held[watch.Call]=if(watch.Flagged) watch.Binding :: bindings else bindings;
+      }
+    }
+    foreach(pair in held) pair.Key.SourceHandleHeld ::= (scope,pair.Value);
+  }
+
+  /// Each call watched: what it holds when what it performs leaves the method, whose end drops every owner.
+  ResolveMethod() : void
+  {
+    foreach(watch in replayWatches)
+      when((watch.Flagged || watch.Owner) && !watch.Call.SourceAffineBindings.Contains(watch.Binding))
+        watch.Call.SourceAffineBindings ::= watch.Binding;
+  }
+
   /// Registers where a borrow bound over `rest' ends.
   PlanRelease(local : LocalValue, rest : TExpr) : void
   {
     mutable state;
-    unless (facts.TryGetValue(local, out state) && state.Source != null && state.Policy != null
+    unless (facts.TryGetValue(local, out state) && (state.Source != null || state.Plain != null) && state.Policy != null
             && (state.Policy.Mode == "shared" || state.Policy.Mode == "exclusive")) return;
     // (a borrow is in no closure value, which the checker refuses; in an async or iterator body every local is the
     // state machine's, and a local function that uses it uses it where it is named: see Names)
@@ -1891,6 +2239,7 @@ internal sealed class OwnershipChecker
       if (state.Readers.Count == 0 && state.Writers.Count == 0 && !slotHolders.Contains(local))
       {
         _ = waitingRelease.Remove(local);
+        when (state.Plain != null) state.PlainEnded = true;
         mutable owner;
         when (state.Source != null && facts.TryGetValue(state.Source, out owner))
         { _ = owner.Readers.Remove(local); _ = owner.Writers.Remove(local); }
@@ -1900,7 +2249,7 @@ internal sealed class OwnershipChecker
         when (state.Source != null && waitingRelease.Contains(state.Source)) ReleaseBorrow(state.Source);
         foreach(origin in state.Origins) when (waitingRelease.Contains(origin)) ReleaseBorrow(origin);
       }
-      else when (state.Source != null) _ = waitingRelease.Add(local);
+      else when (state.Source != null || state.Plain != null) _ = waitingRelease.Add(local);
   }
 
   /// `def g = () => r.Read(1)': the closure borrows what its captured borrows borrow, in the strongest of their modes,
@@ -1990,6 +2339,7 @@ internal sealed class OwnershipChecker
 
   EndBinding(local : LocalValue) : void
   {
+    when(replayIndex.Count>0) Replay(local,false,false,true);
     _=pendingResultLoans.Remove(local);
     mutable state;
     when (facts.TryGetValue(local, out state))
@@ -2069,6 +2419,15 @@ internal sealed class OwnershipChecker
         return node;
       }
       when(reachable) ReleaseResultLoans(node);
+      when(reachable && plainFlow!=null)
+        match(node)
+        {
+          | TExpr.LocalRef => PlainGuard(node,false,node.Location)
+          // (a field or element read reaches its object, whose own name the place's visit may not pass through here)
+          | TExpr.FieldMember(receiver,_) | TExpr.ArrayIndexer(receiver,_) | TExpr.TupleIndexer(receiver,_,_) | TExpr.PropertyMember(receiver,_) =>
+            PlainGuard(receiver,false,node.Location)
+          | _ => ()
+        }
       when(acceptedResults.Contains(node) || borrowedResultLeaves.Contains(node))
       {
         def borrowed=borrowedResultLeaves.Contains(node);
@@ -2136,8 +2495,46 @@ internal sealed class OwnershipChecker
       match (node)
       {
         | TExpr.HandleEffect(body,clauses) =>
-          Visit(body,acceptOwnedResult,ownAggregate);
+          // (what this `handle' answers is continued up to its end: what is held across a call in it, for it, see Resolve)
+          def scope=match(clauses) { | first :: _ => first.Header | [] => null };
+          def start=replayWatches.Count;
+          def outer=handleScopes;
+          when(scope!=null) handleScopes=scope :: handleScopes;
+          try Visit(body,acceptOwnedResult,ownAggregate) finally handleScopes=outer;
+          when(scope!=null) ResolveHandle(scope,start);
+          // (what follows a clause's `resume' runs once the body is done: the body's end is where it runs)
+          when(scope!=null && reachable)
+          {
+            def ends=SCG.List();
+            foreach(item in ClauseFacts()) ends.Add(item);
+            HandlerClauses.Ends.AddOrUpdate(scope,ends);
+          }
+          mutable aborted : list[LocalValue]=[];
+          foreach(clause in clauses)
+          {
+            def header=clause.Header;
+            when(header!=null && header.TypedBody!=null)
+            {
+              def (accesses,resumes)=ClassifyClause(header);
+              HandlerClauses.Accesses.AddOrUpdate(header,accesses);
+              foreach(access in accesses)
+                when(access.Kind==3)
+                {
+                  mutable state;
+                  when(policies.TryGetValue(access.Local,out state) && state.Mode=="owned")
+                    if(resumes)
+                      Error(access.Local,access.Location,"a handler clause that resumes cannot move this: the computation goes on and may still use it (move it in a clause that does not resume)")
+                    else aborted ::= access.Local;
+                }
+            }
+          }
           foreach(clause in clauses) Visit(clause.Function);
+          // (a clause that does not resume ends the `handle' there: what it moved may be moved after it)
+          foreach(local in aborted)
+          {
+            mutable state;
+            when(facts.TryGetValue(local,out state)) state.Availability|=2;
+          }
           node
 
         // `using (f) body' over an owner: the `using' disposes it, so it takes over the owner's cleanup; the owner stays
@@ -2255,6 +2652,16 @@ internal sealed class OwnershipChecker
           when(ownAggregate) node.IsOwnedAggregate=true;
           node
         | TExpr.Assign(target, value) =>
+          when(reachable && plainFlow!=null)
+            match(Ownership.Strip(target))
+            {
+              // (`g = ...' while `g' is borrowed: the borrow is another name of the variable, which keeps its value)
+              | TExpr.LocalRef(variable) =>
+                foreach((borrow,state) in PlainLoans()) when(state.Plain.Equals(variable)) PlainError(borrow,state,true,target.Location)
+              | TExpr.FieldMember(receiver,_) | TExpr.ArrayIndexer(receiver,_) | TExpr.TupleIndexer(receiver,_,_) =>
+                PlainGuard(receiver,true,target.Location)
+              | _ => ()
+            }
           CheckFieldWrite(target,initialize=true);
           def local = Root(target);
           mutable state : OwnershipState=null;
@@ -2412,11 +2819,9 @@ internal sealed class OwnershipChecker
           node
         | TExpr.Call(func, arguments, _) =>
           node.SourceAffineBindings=[];
-          foreach(binding in facts)
-            when(binding.Value.Availability %&& 1 && ["owned","exclusive","shared"].Contains(binding.Value.Policy.Mode)
-                 && Affine(binding.Key,binding.Value.Policy))
-              node.SourceAffineBindings ::= binding.Key;
+          node.SourceHandleHeld=[];
           def method=if(contracts==null) null else contracts.CalledMethod(func);
+          when(reachable && plainFlow!=null) PlainCall(node,func,arguments,method);
           when(method!=null && contracts.CallReturnsOwned(method))
           {
             when(!contracts.CanTransfer(method) || System.String.IsNullOrEmpty(contracts.TransferId(method)))
@@ -2626,6 +3031,13 @@ internal sealed class OwnershipChecker
               Escape(argument.expr, true, true);
             }
           }
+          when(reachable && !handleScopes.IsEmpty && clauseTouched.Count>0) node.SourceClauseFacts=ClauseFacts();
+          // (what is live once the arguments are given: the call may perform, and a handler may resume what follows)
+          when(reachable)
+            foreach(binding in SCG.List(facts))
+              when(!loans.Contains(binding.Key) && binding.Value.Availability %&& 1
+                   && ["owned","exclusive","shared"].Contains(binding.Value.Policy.Mode) && Affine(binding.Key,binding.Value.Policy))
+                Watch(node,binding.Key,binding.Value);
           foreach(loan in loans) EndBinding(loan);
           match (Ownership.Strip(func))
           {
@@ -2653,6 +3065,8 @@ internal sealed class OwnershipChecker
                 mutable borrowCaptures : list[LocalValue]=[];
                 def bound=bindingClosure!=null && System.Object.ReferenceEquals(Ownership.Strip(bindingClosure),node);
                 mutable captures=function.OwnershipCaptures;
+                // (a handler clause runs where what it answers is performed, as a call there: HandlerClauses checks it)
+                unless(clauseHeaders.Contains(function))
                 _ = child.Walk(inner =>
                 {
                   match (inner)
@@ -2706,6 +3120,19 @@ internal sealed class OwnershipChecker
                 }
                 def nested=OwnershipChecker(contracts);
                 nested.typeChanges=typeChanges;nested.escapedChanges=escapedChanges;
+                // (a handler clause reaches the method's bindings where it runs: what they are there is checked at each
+                // such place, HandlerClauses; in the clause they are as they were given to it)
+                when(clauseHeaders.Contains(function))
+                  foreach(local in clauseTouched)
+                  {
+                    mutable state;
+                    when(facts.TryGetValue(local,out state))
+                    {
+                      def given=state.Copy();
+                      given.Readers.Clear(); given.Writers.Clear(); given.Availability=1; given.MovedPaths.Clear();
+                      nested.outerBindings ::= (local,given);
+                    }
+                  }
                 mutable lent=[];
                 when(function.OwnershipPolicies!=null)
                 {
@@ -2917,12 +3344,40 @@ internal sealed class OwnershipChecker
         body.Type,LocalValue.Kind.Plain(),false);
     foreach(parameter in parameters ?? []) policies[parameter]=parameter.BindingOwnership;
     mutable hasResultLoans=false;
+    mutable hasPlainBorrows=false;
     ExprWalker().Walk(body,info =>
       match(info.Node)
       {
         | _ is PExpr => info.Skip();
+        | TExpr.DefFunctionsIn(functions,_) =>
+          foreach(function in functions)
+            when(function.TypedBody!=null)
+              _=function.TypedBody.Walk(inner=>{ match(inner) { | TExpr.LocalRef(local) => _=plainCaptured.Add(local) | _ => () } null });
+        | TExpr.HandleEffect(_,clauses) =>
+          foreach(clause in clauses)
+          {
+            def header=clause.Header;
+            when(header!=null && header.TypedBody!=null)
+            {
+              _=clauseHeaders.Add(header);
+              def inner=SCG.HashSet([header]);
+              _=header.TypedBody.Walk(item=>
+              {
+                match(item)
+                {
+                  | TExpr.DefFunctionsIn(functions,_) => inner.UnionWith(functions)
+                  | TExpr.LocalRef(local) when !inner.Contains(local.DefinedIn) && !Ownership.ScalarType(local.Type) => _=clauseTouched.Add(local)
+                  | _ => ()
+                }
+                null
+              });
+            }
+          }
         | TExpr.DefValIn(local, value, _) when Ownership.Policy(local, value) != null =>
           policies[local] = Ownership.Policy(local, value);
+          when(["shared","exclusive"].Contains(policies[local].Mode))
+            match(Ownership.WithoutThrowingConversion(value))
+            { | TExpr.LocalRef(source) when source.BindingOwnership==null && Ownership.Ordinary(source) => hasPlainBorrows=true | _ => () }
           when(!hasResultLoans && policies[local].Mode=="shared" && contracts!=null)
             hasResultLoans = Ownership.WithoutThrowingConversion(value) is TExpr.Tuple ||
               Ownership.ClosureHeader(value)!=null ||
@@ -2933,14 +3388,18 @@ internal sealed class OwnershipChecker
         | _ => ();
       });
     when(hasResultLoans) resultLoanUses=ResultLoanUses(body);
+    when(hasPlainBorrows && contracts!=null)
+      plainFlow=Nemerle.Compiler.borrow_holders.BorrowHolders.For(Nemerle.Compiler.manager_class.ManagerClass.Instance).FlowOf(body);
     flowChanged = true;
     while (flowChanged)
     {
       flowChanged = false;
       pendingResultLoans.Clear();
+      replayWatches.Clear(); replayIndex.Clear();
       facts.Clear(); aliases.Clear(); pathAliases.Clear(); jumps.Clear(); labels.Clear(); labelScopes.Clear();
       foreach(parameter in parameters ?? [])
         facts[parameter]=OwnershipState(parameter.BindingOwnership,null,parameter.BindingOwnership.Mode=="exclusive" || Ownership.ScalarType(parameter.Type));
+      foreach((local,given) in outerBindings) { policies[local]=given.Policy; facts[local]=given.Copy(); }
       when(borrowedReturnLoan!=null)
       {
         mutable loan=OwnershipState(borrowedResultSource.BindingOwnership,borrowedResultSource,false);
@@ -2954,6 +3413,7 @@ internal sealed class OwnershipChecker
       when(reachable) EscapeResult(body);
       foreach(parameter in parameters ?? []) Unspent(parameter,parameter.Location);
     }
+    ResolveMethod();
     foreach(access in exclusiveAccesses) access.Key.IsExclusiveStorageAccess=access.Value;
     foreach(selection in selections.Values)
       foreach(access in selection.Accesses)

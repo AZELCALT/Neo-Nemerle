@@ -64,7 +64,8 @@ CASES = [
     ('local-function','C():int { def g():int { '+F+'def n=perform One.one(); file.Read(n) } g()+g() } W(handle {C()} with {One.one(resume[Owner])=>resume(2)});','a read|a closed|a read|a closed|4'),
     ('local-function-plain','C():int { def g():int { '+F+'def n=perform One.one(); file.Read(n) } g()+g() } W(handle {C()} with {One.one(resume)=>resume(2)});','!plain `resume'),
     ('borrow-parameter-once','Read(x[Reader]:array[int]):int { def n=perform One.one(); x[0]+n } W(handle {Read(array[40])} with {One.one(resume[Owner])=>resume(2)});','42'),
-    ('borrow-parameter-plain','Read(x[Reader]:array[int]):int { def n=perform One.one(); x[0]+n } W(handle {Read(array[40])} with {One.one(resume)=>resume(1)+resume(2)});','!plain `resume'),
+    # (running the rest again only reads the borrowed array again, and nothing changes it: a plain `resume' is fine)
+    ('borrow-parameter-plain','Read(x[Reader]:array[int]):int { def n=perform One.one(); x[0]+n } W(handle {Read(array[40])} with {One.one(resume)=>resume(1)+resume(2)});','83'),
     ('wrong-policy','W(handle {Work()} with {One.one(resume[Reader])=>resume(1)});','!owned or plain'),
     ('not-a-rule','W(handle {Work()} with {One.one(resume[int])=>resume(1)});','!ownership rule'),
     ('arguments','C():int { '+F+'perform Ask.tell(7); def n=perform Ask.ask(); file.Read(n) } W(handle {C()} with {Ask.ask(resume[Owner])=>resume(4); Ask.tell(n,resume[Owner])=>{W(n); resume()}});','7|a read|a closed|4'),

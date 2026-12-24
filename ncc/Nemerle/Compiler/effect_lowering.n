@@ -32,8 +32,10 @@ internal sealed class EffectCallSite
   public Header : TFunHeader;
   public Handled : SCG.HashSet[string];
   public ResultType : TypeVar;
-  /// The affine binding live across the call, else null.
+  /// The affine binding live across the call, else null: what it performs leaving the method.
   public mutable Holder : string;
+  /// For what a `handle' of this method answers: the binding live across the call up to that `handle''s end, or null.
+  public Answered : SCG.Dictionary[string,string]=SCG.Dictionary();
   public mutable Location : Location;
   public this(method : IMethod, handled : SCG.HashSet[string], resultType : TypeVar = null)
   {Method=method;Header=method.Header;Handled=SCG.HashSet(handled);ResultType=resultType;}
@@ -152,6 +154,96 @@ internal sealed class EffectLowering
 
   static ShortName(effect : string) : string {effect.Split('|').:First().Split('.').:Last()}
 
+  /// Whether `call' may perform `effect', from what the effects are now known to be (a function value: it may).
+  MayPerform(call : TExpr.Call, effect : string) : bool
+  {
+    when(call.SourceEffectOperation!=null) return call.SourceEffectOperation.EffectIdentity==effect;
+    def contains(set : SCG.HashSet[string]) : bool { set!=null && (set.Contains(effect) || set.Contains(Held(effect))) }
+    def ofMethod(method : IMethod) : bool
+    {
+      mutable plan;
+      mutable foreign;
+      if(methods.TryGetValue(method.Header,out plan)) contains(plan.Effects)
+      else contains(SlotEffects(method)) || ForeignEntry(method)!=null && foreignEffects.TryGetValue(method,out foreign) && contains(foreign)
+    }
+    match(Ownership.Strip(call.func))
+    {
+      | TExpr.MethodRef(_,method,_,_) => ofMethod(method)
+      | TExpr.StaticRef(_,member,_) when member is IMethod => ofMethod(member :> IMethod)
+      | TExpr.Base(method) => ofMethod(method)
+      | TExpr.LocalFunRef(local,_) =>
+        match(local.ValKind)
+        {
+          | LocalValue.Kind.Function(header,_) => mutable scope; scopes.TryGetValue(header,out scope) && contains(scope.Effects)
+          | _ => true
+        }
+      | TExpr.OpCode | TExpr.ConstantObjectRef => false
+      | _ => true
+    }
+  }
+
+  reportedClauses : SCG.HashSet[string]=SCG.HashSet();
+
+  /// Each `handle' of `body': its clauses against the calls they may run at (HandlerClauses).
+  CheckClauses(body : TExpr) : void
+  {
+    _=body.Walk(node=>
+    {
+      match(node)
+      {
+        | TExpr.HandleEffect(inside,clauses) => foreach(clause in clauses) CheckClause(inside,clauses,clause); null
+        | _ => null
+      }
+    });
+  }
+
+  CheckClause(inside : TExpr, clauses : list[Nemerle.Compiler.effect_handlers.EffectHandlerClause], clause : Nemerle.Compiler.effect_handlers.EffectHandlerClause) : void
+  {
+    def header=clause.Header;
+    mutable accesses;
+    when(header!=null && Nemerle.Compiler.ownership.HandlerClauses.Accesses.TryGetValue(header,out accesses) && accesses.Count>0)
+    {
+      def effect=clause.Operation.EffectIdentity;
+      // (a plain `resume' may be called again after the clause has gone on: it re-enters where it was performed)
+      ClauseSites(inside,effect,accesses,!clause.Owned);
+      mutable ends;
+      when(Nemerle.Compiler.ownership.HandlerClauses.Ends.TryGetValue(clauses.Head.Header,out ends))
+      {
+        def facts=Nemerle.Collections.NList.FromArray(ends.ToArray());
+        foreach(access in accesses) when(access.After) ReportClause(effect,access,facts,inside.Location,"after its `resume'");
+      }
+    }
+  }
+
+  ClauseSites(expression : TExpr, effect : string, accesses : SCG.List[Nemerle.Compiler.ownership.ClauseAccess], again : bool) : void
+  {
+    _=expression.Walk(item=>
+      match(item)
+      {
+        // (one that answers it itself: what is performed inside goes there)
+        | TExpr.HandleEffect(_,inner) when inner.Exists(other=>other.Operation.EffectIdentity==effect) => item
+        | TExpr.DefFunctionsIn(_,rest) => ClauseSites(rest,effect,accesses,again); item
+        | call is TExpr.Call =>
+          when(call.SourceClauseFacts!=null && MayPerform(call,effect))
+            foreach(access in accesses) unless(access.After && !again) ReportClause(effect,access,call.SourceClauseFacts,call.Location,"where it runs");
+          null
+        | _ => null
+      });
+  }
+
+  ReportClause(effect : string, access : Nemerle.Compiler.ownership.ClauseAccess, facts : list[LocalValue * int], at : Location, place : string) : void
+  {
+    def flags=match(facts.Find((local,_)=>local.Equals(access.Local))) { | Some((_,value)) => value | None => 0 };
+    def reason=Nemerle.Compiler.ownership.HandlerClauses.Conflict(access,flags);
+    when(reason!=null && reportedClauses.Add(access.Location.ToString()+"|"+at.ToString()))
+    {
+      def verb=match(access.Kind) { | 3 => "moves" | 2 => "changes" | _ => "reads" };
+      Message.Error(access.Location,$"the handler of `$(ShortName(effect))' $verb `$(access.Local.Name)' $place: $reason");
+      Message.Hint(at,if(place=="after its `resume'") "the computation ends here" else $"`$(ShortName(effect))' may be performed here");
+    }
+  }
+
+
   static NotOwned(location : Location, effect : string, holder : string) : void
   {
     def name=ShortName(effect);
@@ -242,15 +334,35 @@ internal sealed class EffectLowering
         plan.Method.Header.body=FunBody.Typed(plan.Body);
         plan.IsCoroutineBody=true;
       }
-      def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan, around : LocalValue = null) : void
+      def scan(body : TExpr, handled : SCG.HashSet[string], scope : EffectScopePlan, around : LocalValue = null,
+               answers : SCG.Dictionary[string,TFunHeader] = null) : void
       {
-        // the affine binding live across a call: here, or where the computation it belongs to is resumed
+        // the affine binding live across a call: here, or where the computation it belongs to is resumed. What a
+        // `handle' of this method answers is continued up to that `handle''s end only: what is held up to there
         def holder(call : TExpr) : LocalValue {match(call.SourceAffineBindings) {| first :: _ => first | [] => around}}
+        def heldFor(call : TExpr, effect : string) : LocalValue
+        {
+          mutable key : TFunHeader=null;
+          if(answers!=null && answers.TryGetValue(effect,out key))
+            match(call.SourceHandleHeld.Find((scope,_)=>scope.Equals(key)))
+            {
+              | Some((_,first :: _)) => first
+              | Some((_,[])) => around
+              | None => holder(call)
+            }
+          else holder(call)
+        }
         def site(call : TExpr, found : EffectCallSite) : void
         {
           def held=holder(call);
           found.Location=call.Location;
           when(held!=null) {found.Holder="`"+held.Name+"'";}
+          when(answers!=null)
+            foreach(answer in answers)
+            {
+              def local=heldFor(call,answer.Key);
+              found.Answered[answer.Key]=if(local==null) null else "`"+local.Name+"'";
+            }
           scope.Sites.Add(found);
         }
         _=body.Walk(node=>
@@ -260,6 +372,8 @@ internal sealed class EffectLowering
             | TExpr.HandleEffect(body,clauses) =>
               scope.HasHandlers=true;
               def nested=SCG.HashSet(handled);
+              def nestedAnswers=if(answers==null) SCG.Dictionary() else SCG.Dictionary(answers);
+              foreach(clause in clauses) nestedAnswers[clause.Operation.EffectIdentity]=clauses.Head.Header;
               foreach(clause in clauses)
               {
                 _=nested.Add(clause.Operation.EffectIdentity);
@@ -269,7 +383,7 @@ internal sealed class EffectLowering
               foreach(clause in clauses)
                 when(clause.Owned && clauses.ForAll(other=>other.Owned || other.Operation.EffectIdentity!=clause.Operation.EffectIdentity))
                   _=nested.Add(Held(clause.Operation.EffectIdentity));
-              scan(body,nested,scope,around);
+              scan(body,nested,scope,around,nestedAnswers);
               mutable resumedHolding : LocalValue=null;
               // A clause executes under the enclosing handlers.
               foreach(clause in clauses)
@@ -280,7 +394,7 @@ internal sealed class EffectLowering
                 def resume=clause.Header.Parameters.Last.Declaration;
                 def added=resumptions.Add(resume);
                 when(clause.Owned) CheckOwnedResume(clause);
-                try {scan(clause.Header.TypedBody,handled,scope,around);}
+                try {scan(clause.Header.TypedBody,handled,scope,around,answers);}
                 finally {when(added) _=resumptions.Remove(resume);}
                 // What the resumed body performs, the clause waits for with what it holds itself.
                 _=clause.Header.TypedBody.Walk(node=>
@@ -300,7 +414,7 @@ internal sealed class EffectLowering
                 // (what this handler answers itself is continued up to here only, without the clause)
                 def own=SCG.HashSet(nested);
                 foreach(clause in clauses) _=own.Add(Held(clause.Operation.EffectIdentity));
-                scan(body,own,scope,resumedHolding);
+                scan(body,own,scope,resumedHolding,nestedAnswers);
               }
               return node;
             | TExpr.DefFunctionsIn(functions,rest) =>
@@ -321,7 +435,7 @@ internal sealed class EffectLowering
                 scope.Children.Add(child);
               }
               // Creating a function value does not execute its body.
-              scan(rest,handled,scope);
+              scan(rest,handled,scope,null,answers);
               return node;
             | TExpr.DefValIn(local,value,_) when !local.IsMutable && FunctionOf(value)!=null =>
               boundFunctions[local]=FunctionOf(value);
@@ -338,11 +452,11 @@ internal sealed class EffectLowering
               }
               when(call.SourceEffectOperation!=null && !handled.Contains(call.SourceEffectOperation.EffectIdentity))
                 _=scope.Effects.Add(call.SourceEffectOperation.EffectIdentity);
-              when(call.SourceEffectOperation!=null && holder(call)!=null)
+              when(call.SourceEffectOperation!=null && heldFor(call,call.SourceEffectOperation.EffectIdentity)!=null)
               {
                 def effect=call.SourceEffectOperation.EffectIdentity;
                 unless(handled.Contains(Held(effect)))
-                  if(handled.Contains(effect)) NotOwned(call.Location,effect,"`"+holder(call).Name+"'");
+                  if(handled.Contains(effect)) NotOwned(call.Location,effect,"`"+heldFor(call,effect).Name+"'");
                   else _=scope.Effects.Add(Held(effect));
               }
               match(Ownership.Strip(call.func))
@@ -740,7 +854,10 @@ internal sealed class EffectLowering
                   unless(plan.IsCoroutineBody && site.Method!=null)
                   {
                     when(!site.Handled.Contains(effect) && plan.Effects.Add(effect)) changed=true;
-                    when(site.Holder!=null) carry(Held(effect),site.Holder);
+                    // (answered here: what is held up to the answering `handle''s end; else what is held to the method's end)
+                    mutable answered : string=null;
+                    def local=if(site.Handled.Contains(effect) && site.Answered.TryGetValue(effect,out answered)) answered else site.Holder;
+                    when(local!=null) carry(Held(effect),local);
                   }
                 }
               }
@@ -805,6 +922,13 @@ internal sealed class EffectLowering
           Declare(plan);
       }
       when(Message.SeenError) return;
+      // (a handler clause runs where what it answers is performed, as a call made there: checked against each call of
+      // its `handle''s body that may perform it, with what the ownership checker found there)
+      foreach(plan in SCG.List(scopes.Values))
+      {
+        def body=match(plan) { | method is EffectMethodPlan => method.Body | _ => if(plan.Header==null) null else plan.Header.TypedBody };
+        when(body!=null) CheckClauses(body);
+      }
       foreach(plan in plans)
         when(plan.Entry!=null)
           foreach((owner,contract) in plan.Method.ImplementedMethods)
