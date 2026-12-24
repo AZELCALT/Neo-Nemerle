@@ -535,7 +535,9 @@ def library(name, source):
 tick = library('proof_tick', modules / 'proof_tick.n')
 code, out, directory = ncc('proof_bump', [modules / 'proof_bump.n'], '-verified-library:' + tick)
 words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
-check('a caller uses the pinned summary', code == 0 and 'using the verified summary from pinned DLL' in words, out[-2000:])
+check('a caller uses the pinned summary, and the library says its method ends',
+      code == 0 and 'using the verified summary from pinned DLL' in words and re.search(r'Tick, which ends', words) is not None
+      and re.search(r"Trusted, not proved here: .*Tick's contract, from the pinned DLL", words) is not None, out[-2000:] + words[-2000:])
 wrong = tick.rsplit('=', 1)[0] + '=' + '0' * 64
 code, out, directory = ncc('proof_bump_wrong', [modules / 'proof_bump.n'], '-verified-library:' + wrong)
 check('a wrong pin is refused', code != 0 and 'verified library digest mismatch' in out, out[-2000:])
@@ -599,6 +601,82 @@ check('a library\'s unchanging methods and guarded effects reach callers in othe
       + (', Lean agrees' if rejected == set() else ''),
       code == 0 and 'helpers.Report changes no field or element' in words and "the effects of `Twice' are counted" in out
       and not rejected, out[-2000:] + ('\nLean rejects: ' + ' '.join(sorted(rejected)) if rejected else ''))
+
+# termination: loops end when a distance in their condition goes down on every pass; calls of a method to itself, or
+# around a cycle of methods, end when a parameter position goes down (never up) around every cycle; callees must end
+source = work / 'ending.n'
+source.write_text('''rule WriteCounter { exclusive; }
+
+sealed class Counter
+{
+  public mutable Count : int;
+}
+
+Spin(counter[WriteCounter] : Counter, limit : int) : void \\ {IO, State, Throw}
+  [requires 0 <= counter.Count && counter.Count <= limit, writes counter.Count, ensures counter.Count == limit]
+{
+  while (counter.Count < limit)
+    [invariant 0 <= counter.Count && counter.Count <= limit]
+  {
+    counter.Count = counter.Count;
+  }
+}
+
+CountDown(n : int, acc : int) : int
+  [requires n >= 0 && n <= 1000 && acc >= 0 && acc + n <= 2000, ensures value == acc + n]
+{
+  if (n == 0) acc else CountDown(n - 1, acc + 1)
+}
+
+Forever(n : int) : int
+  [requires n >= 0 && n <= 10, ensures value >= 0]
+{
+  if (n == 0) 0 else Forever(n)
+}
+
+UsesCount(n : int) : int
+  [requires n >= 0 && n <= 1000, ensures value == n]
+{
+  CountDown(n, 0)
+}
+
+Even(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= 0]
+{
+  if (n == 0) 1 else Odd(n - 1)
+}
+
+Odd(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= 0]
+{
+  if (n == 0) 0 else Even(n - 1)
+}
+
+UsesEven(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= 0]
+{
+  Even(n)
+}
+
+Ping(n : int) : int
+  [requires n >= 0 && n <= 100, ensures value >= 0]
+{
+  if (n == 0) 0 else Pong(n)
+}
+
+Pong(n : int) : int
+  [requires n >= 1 && n <= 100, ensures value >= 0]
+{
+  Ping(n - 1)
+}
+''', encoding='utf-8')
+code, out, directory = ncc('ending', [source])
+words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
+ends = dict(re.findall(r'^(\w+) at .*?\n(?:.*\n)*?  Terminates: (yes|not shown)', words, re.M))
+check('termination: loop distances, recursion, cycles and callees (' + ', '.join(f'{k} {v}' for k, v in sorted(ends.items())) + ')',
+      code == 0 and ends == {'Spin': 'not shown', 'CountDown': 'yes', 'Forever': 'not shown', 'UsesCount': 'yes', 'Even': 'yes',
+                             'Odd': 'yes', 'UsesEven': 'yes', 'Ping': 'yes', 'Pong': 'yes'}
+      and "`limit - counter.Count' goes down" not in words.split('Spin at')[1].split('\n\n')[0], out[-2000:] + '\n' + words[-3000:])
 
 if failures:
     raise SystemExit(f'{len(failures)} proof check(s) failed: ' + ', '.join(failures))

@@ -22,6 +22,8 @@ internal sealed class ProofRun
   public mutable Total : int;
   /// The methods of this compilation whose every obligation is proved (`Owner.Name').
   public FullyProved : SCG.HashSet[string] = SCG.HashSet();
+  /// Methods shown to end on every input that meets their precondition (dotted names).
+  public Terminating : SCG.HashSet[string] = SCG.HashSet();
   /// The contracts each method's proof uses (`Owner.Name' of its callees).
   public Uses : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
   /// Whether the calls of a method with placeholder parameters give different objects, and the evidence in words.
@@ -127,7 +129,115 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
   }
 
   /// The order Python's `graphlib.TopologicalSorter(graph).static_order()' gives (callees before callers).
-  static Order(graph : SCG.List[string * SCG.List[string]]) : SCG.List[string]
+  /// Whether a method ends, and why: its loops' distances, what goes down at its calls to itself, and its callees;
+  /// and what it trusts without a proof in this run (summaries from pinned DLLs, callees whose proofs failed).
+  Termination(key : string, method : ProofRecord, collector : Collector, collected : SCG.Dictionary[string, Collector],
+              byName : SCG.Dictionary[string, ProofRecord], cyclic : SCG.HashSet[string], proved : bool) : bool * SCG.List[string] * SCG.List[string]
+  {
+    def notes = SCG.List();
+    def trusts = SCG.List();
+    mutable ends = proved;
+    unless (proved) notes.Add("its obligations above are not all proved, and the distances rest on them");
+    unless (collector.LoopsEnd) ends = false;
+    notes.AddRange(collector.LoopNotes);
+    // (the methods it calls itself through, and a parameter position that goes down, or up, at every call among them)
+    def members = SCG.List();
+    when (collector.CallMeasures.ContainsKey(key) || cyclic.Contains(key))
+      foreach (other in ProofEngine.Sorted(collected.Keys))
+        when (other == key || (cyclic.Contains(key) && Calls(collected, key, other) && Calls(collected, other, key))) members.Add(other);
+    when (members.Count > 0)
+    {
+      // (a position that never goes the other way at a call among them, and goes strictly at least once around every
+      // cycle: the calls where it only stays the same must not form a cycle of their own)
+      mutable chosen : option[int * string] = None();
+      def positions = method.Strings("parameters").Count;
+      for (mutable i = 0; i < positions && chosen.IsNone; i++)
+        foreach (direction when chosen.IsNone in ["down", "up"])
+        {
+          mutable all = true;
+          def same = SCG.Dictionary();
+          foreach (m in members)
+          {
+            same[m] = SCG.List();
+            foreach (target in members)
+            {
+              mutable calls;
+              when (collected[m].CallMeasures.TryGetValue(target, out calls))
+                foreach (found in calls)
+                  if (!found.Contains(i.ToString() + " " + direction + "-or-same")) all = false
+                  else unless (found.Contains(i.ToString() + " " + direction)) same[m].Add(target)
+            }
+          }
+          when (all && !SameCycle(members, same)) chosen = Some((i, direction))
+        }
+      def around = if (members.Count == 1) "itself" else "itself through " + string.Join(", ", members.FindAll(m => m != key).ConvertAll(ProofEngine.Dotted));
+      if (chosen.IsNone) { ends = false; notes.Add("it calls " + around + ", and no parameter position goes down (or up) around every such cycle") }
+      else
+      {
+        def (position, direction) = chosen.Value;
+        def name = method.Strings("parameters")[position];
+        notes.Add("it calls " + around + ", and around every such cycle its " + (if (members.Count == 1) "" else "parameter number " + (position + 1).ToString() + ", ")
+                  + "`" + name + "' here, goes " + direction + " (never the other way): an integer of a bounded type cannot do that forever");
+      }
+    }
+    foreach (name in ProofEngine.Sorted(collector.PureCalls)) { ends = false; notes.Add("it calls " + name + ", which has no contract, so whether that ends is not known") }
+    foreach (d when d != key in ProofEngine.Sorted(collector.Dependencies))
+    {
+      def shown = ProofEngine.Dotted(d);
+      mutable callee;
+      def calleeEnds =
+        if (collected.ContainsKey(d)) Terminating.Contains(shown)
+        else byName.TryGetValue(d, out callee) && callee.Has("terminates") && callee["terminates"].ValueKind == JsonValueKind.True;
+      if (members.Contains(d)) ()
+      else if (calleeEnds) notes.Add("it calls " + shown + ", which ends")
+      else { ends = false; notes.Add("it calls " + shown + ", which is not shown to end") }
+      when (byName.TryGetValue(d, out callee) && callee.VerifiedAssembly != null)
+        trusts.Add(shown + "'s contract, from the pinned DLL " + callee.VerifiedAssembly);
+      when (collected.ContainsKey(d) && !members.Contains(d) && !FullyProved.Contains(shown))
+        trusts.Add(shown + "'s contract, which is not proved: its checks stay in that method's code");
+    }
+    when (notes.Count == 0) notes.Add("it has no loops and calls nothing that could go on forever");
+    (ends, notes, trusts)
+  }
+
+  /// Whether the calls where a position only stays the same form a cycle.
+  static SameCycle(members : SCG.List[string], same : SCG.Dictionary[string, SCG.List[string]]) : bool
+  {
+    def state = SCG.Dictionary();  // 1 visiting, 2 done
+    def visit(m : string) : bool
+    {
+      mutable at;
+      if (state.TryGetValue(m, out at)) at == 1
+      else
+      {
+        state[m] = 1;
+        mutable cycle = false;
+        foreach (next in same[m]) when (!cycle && visit(next)) cycle = true;
+        state[m] = 2;
+        cycle
+      }
+    }
+    members.Exists(visit)
+  }
+
+  /// Whether one method reaches another through calls with contracts.
+  static Calls(collected : SCG.Dictionary[string, Collector], from : string, target : string) : bool
+  {
+    def seen = SCG.HashSet();
+    def stack = SCG.Stack();
+    stack.Push(from);
+    mutable found = false;
+    while (!found && stack.Count > 0)
+    {
+      def next = stack.Pop();
+      mutable collector;
+      when (seen.Add(next) && collected.TryGetValue(next, out collector))
+        foreach (d in collector.Dependencies) if (d == target) found = true else stack.Push(d)
+    }
+    found
+  }
+
+  static Order(graph : SCG.List[string * SCG.List[string]], cyclic : SCG.HashSet[string]) : SCG.List[string]
   {
     def order = SCG.List();
     def waiting = SCG.Dictionary();
@@ -154,7 +264,37 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
           when (waiting[next] == 0) ready.Add(next);
         }
     }
-    when (result.Count != order.Count) throw ProofError("the contracts call each other in a cycle");
+    // (contracts that call each other in a cycle are proved each assuming the others for the calls that return, as a
+    // method calling itself is: what they return is right whenever they return; whether they end is not shown)
+    // (what is left is in a cycle or waits on one: each cycle's members go before what waits on them)
+    def reaches(from : string, target : string) : bool
+    {
+      def seen = SCG.HashSet();
+      def stack = SCG.Stack(successors[from]);
+      mutable found = false;
+      while (!found && stack.Count > 0)
+      {
+        def next = stack.Pop();
+        if (next == target) found = true
+        else when (seen.Add(next)) foreach (after in successors[next]) stack.Push(after)
+      }
+      found
+    }
+    def pending = SCG.List();
+    foreach (name in order) unless (result.Contains(name)) { pending.Add(name); when (reaches(name, name)) _ = cyclic.Add(name) }
+    def done = SCG.HashSet(result);
+    while (pending.Count > 0)
+    {
+      def ready(name : string) : bool
+      {
+        mutable ok = true;
+        foreach ((n, predecessors) when n == name in graph)
+          foreach (p in predecessors) unless (done.Contains(p) || (reaches(p, name) && reaches(name, p))) ok = false;
+        ok
+      }
+      def next = pending.Find(ready) ?? pending[0];
+      _ = pending.Remove(next); _ = done.Add(next); result.Add(next);
+    }
     result
   }
 
@@ -191,10 +331,11 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
     foreach (key when collected.ContainsKey(key) in keys)
     {
       def inside = SCG.List();
-      foreach (d when collected.ContainsKey(d) in collected[key].Dependencies) inside.Add(d);
+      foreach (d when collected.ContainsKey(d) && d != key in collected[key].Dependencies) inside.Add(d);
       graph.Add((key, ProofEngine.Sorted(inside)));
     }
-    def order = Order(graph);
+    def cyclic = SCG.HashSet();
+    def order = Order(graph, cyclic);
     for (mutable index = 1; index <= order.Count; index++)
     {
       def key = order[index - 1];
@@ -270,6 +411,17 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
         unless (separate) Failed.Add(reference);
       }
       when (Failed.Count == failedBefore) _ = FullyProved.Add(member);
+      def (ends, notes, trusts) = Termination(key, method, collector, collected, byName, cyclic, Failed.Count == failedBefore);
+      when (ends) _ = Terminating.Add(member);
+      def ending = (if (ends) "Terminates: yes, " else "Terminates: not shown, ") + string.Join("; ", notes);
+      Plain.Add("  " + ending);
+      Math.AddRange(["", ending]);
+      unless (trusts.Count == 0)
+      {
+        def trusted = "Trusted, not proved here: " + string.Join("; ", trusts);
+        Plain.Add("  " + trusted);
+        Math.AddRange(["", trusted]);
+      }
       Plain.Add("");
       Lean.Add("end " + ns); Lean.Add("");
     }
@@ -550,7 +702,7 @@ internal module ProofDriver
     try
     {
       def unchanging = Unchanging(manager);
-      def bytes = Manifest(run.Methods, pins, run.GuardedEffects, unchanging);
+      def bytes = Manifest(run.Methods, pins, run.GuardedEffects, unchanging, run.Terminating);
       manifests.AddOrUpdate(manager, bytes);
       def builders = SCG.Dictionary.[string, SCG.List[MethodBuilder]]();
       def visit(type : Nemerle.Compiler.type_builder.TypeBuilder) : void
@@ -607,7 +759,7 @@ internal module ProofDriver
 
   /// The summaries callers may use: the state contracts (methods that return nothing and have steps), each with the
   /// array updates a caller can replay.
-  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string], guardedEffects : SCG.Dictionary[string, string], unchanging : SCG.List[string]) : array[byte]
+  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string], guardedEffects : SCG.Dictionary[string, string], unchanging : SCG.List[string], terminating : SCG.HashSet[string]) : array[byte]
   {
     def stream = System.IO.MemoryStream();
     def writer = Utf8JsonWriter(stream);
@@ -625,7 +777,8 @@ internal module ProofDriver
       count++;
       writer.WriteStartObject();
       foreach (property in method.Data.EnumerateObject())
-        unless (property.Name == "result" || property.Name == "arrayReplay" || property.Name == "guardedEffects") property.WriteTo(writer);
+        unless (property.Name == "result" || property.Name == "arrayReplay" || property.Name == "guardedEffects" || property.Name == "terminates") property.WriteTo(writer);
+      writer.WriteBoolean("terminates", terminating.Contains(ProofEngine.Dotted(method.Key)));
       mutable effects;
       if (guardedEffects.TryGetValue(ProofEngine.Dotted(method.Key), out effects)) writer.WriteString("guardedEffects", effects)
       else writer.WriteNull("guardedEffects");

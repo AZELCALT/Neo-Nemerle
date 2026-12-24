@@ -222,6 +222,46 @@ internal module ProofEngine
     }
   }
 
+  /// The distances a loop condition gives (both ways for each comparison it requires): [shown, up, down].
+  internal Distances(node : JsonElement, into : SCG.List[JsonElement]) : void
+  {
+    match (Head(node))
+    {
+      | "&&" => Distances(node[1], into); Distances(node[2], into)
+      | "<" | "<=" | ">" | ">=" | "!=" =>
+        def l = Shown(node[1]); def r = Shown(node[2]);
+        def make(shown : string, up : JsonElement, down : JsonElement) : JsonElement
+        {
+          def stream = System.IO.MemoryStream();
+          def writer = Utf8JsonWriter(stream);
+          writer.WriteStartArray(); writer.WriteStringValue(shown); up.WriteTo(writer); down.WriteTo(writer); writer.WriteEndArray(); writer.Flush();
+          JsonDocument.Parse(stream.ToArray()).RootElement
+        }
+        def rising = make("`" + r + " - " + l + "'", node[2], node[1]);
+        def falling = make("`" + l + " - " + r + "'", node[1], node[2]);
+        if (Head(node) == "<" || Head(node) == "<=") { into.Add(rising); into.Add(falling) } else { into.Add(falling); into.Add(rising) }
+      | _ => ()
+    }
+  }
+
+  /// An expression as source-like text, for the termination notes.
+  internal Shown(node : JsonElement) : string
+  {
+    match (node.ValueKind)
+    {
+      | JsonValueKind.Number => node.GetRawText()
+      | JsonValueKind.String => node.GetString()
+      | _ =>
+        match (Head(node))
+        {
+          | "field" => node[1].GetString()
+          | "length" => node[1].GetString() + ".Length"
+          | op when op != null && node.GetArrayLength() == 3 => "(" + Shown(node[1]) + " " + op + " " + Shown(node[2]) + ")"
+          | _ => "…"
+        }
+    }
+  }
+
   internal Clauses(node : JsonElement) : SCG.List[JsonElement]
   {
     def r = SCG.List();
@@ -395,6 +435,14 @@ sealed class Collector
   public Checks : SCG.List[ProofCheck] = SCG.List();
   public Trace : SCG.List[string] = SCG.List();
   public Dependencies : SCG.HashSet[string] = SCG.HashSet();
+  // (termination evidence: whether every loop has a distance that goes down, the loops' notes, the methods called
+  // without a contract, and what goes down at every call of the method to itself)
+  public mutable LoopsEnd : bool = true;
+  public LoopNotes : SCG.List[string] = SCG.List();
+  public PureCalls : SCG.HashSet[string] = SCG.HashSet();
+  /// For each method called with a contract: at each call, which parameter positions get a smaller ("i down") or a
+  /// larger ("i up") value than this method's own parameter at that position.
+  public CallMeasures : SCG.Dictionary[string, SCG.List[SCG.List[string]]] = SCG.Dictionary();
   mutable mapped : int;
   mutable folded : int;
   mutable nextResult : int;
@@ -622,6 +670,7 @@ sealed class Collector
         foreach (term in arithmetic) AddCheck("argument_overflow", known, Fits(term), names);
         def calleeParameters = callee.Strings("parameters");
         unless (calleeParameters.Count == actuals.Count) throw ProofError("zip() arguments have different lengths");
+        CallMeasure(key, actuals, known);
         def actualBindings = Bindings();
         for (mutable i = 0; i < actuals.Count; i++) actualBindings.Set(calleeParameters[i], actuals[i]);
         def calleeRanges = ProofEngine.Items(callee["parameterRanges"]);
@@ -732,6 +781,7 @@ sealed class Collector
       // (the law of Fold: induction over the elements, with an invariant taken from the goal)
       | "fold_init" => FoldLaw(step, current, facts, names)
       | "pure_call" =>
+        _ = PureCalls.Add(step[1].GetString() ?? "a method");
         foreach (argument in ProofEngine.Items(step[2])) _ = CheckedExpression(argument, current, facts, names, "argument_overflow");
         Trace.Add("fact   " + (step[1].GetString() ?? "") + " changes no field or element (ownership: it writes nothing it is given)");
         (current, facts, names)
@@ -889,6 +939,7 @@ sealed class Collector
         facts = Plus(facts, condition);
       }
     }
+    CallMeasure(summary.Key, calleeParameters.ConvertAll(name => entry[name]), facts);
     foreach (requirement in callee["requires"].EnumerateArray())
       foreach (clause in ProofEngine.Clauses(requirement))
       {
@@ -1016,6 +1067,8 @@ sealed class Collector
     }
     def guard = CheckedExpression(predicate, head, known, names, "loop_condition_overflow");
     Trace.Add("branch " + guard + " [" + path + " / loop body]");
+    def measures = SCG.List();
+    ProofEngine.Distances(predicate, measures);
     def bodyStates = Execute(body, [PathState(head, Plus(known, guard), names, path + " / loop body", "next")]);
     def exits = SCG.List();
     def backEdge(state : PathState) : void
@@ -1026,15 +1079,50 @@ sealed class Collector
       {
         Trace.Add("  path   " + state.Path + " / back edge");
         CheckPredicate(invariant, state.Current, state.Facts, state.Names, "invariant_preserved");
+        foreach (measure in measures.ToArray()) unless (GoesDown(measure, head, state)) _ = measures.Remove(measure);
       }
     }
     foreach (state in bodyStates)
       if (state.Destination == "break" || state.Destination == "return") backEdge(state)
       else foreach (updated in Execute(update, [PathState(state.Current, state.Facts, state.Names, state.Path, "next")])) backEdge(updated);
+    // (every value here is an integer of its type, so a distance between two of them that goes down on every pass
+    // cannot go down forever)
+    if (measures.Count == 0) { LoopsEnd = false; LoopNotes.Add("the loop at " + path + " has no distance in its condition that goes down on every pass") }
+    else LoopNotes.Add("the loop at " + path + " ends: " + measures[0][0].GetString() + " goes down on every pass, and it is an integer of a bounded type");
     def exitGuard = "¬ (" + guard + ")";
     Trace.Add("branch " + exitGuard + " [" + path + " / loop exit]");
     exits.Add(PathState(head, Plus(known, exitGuard), names, path + " / loop exit", "next"));
     exits
+  }
+
+  /// Whether a loop distance (its shown form, then the two sides: up - down) is smaller after a pass than at the head.
+  GoesDown(measure : JsonElement, head : Bindings, state : PathState) : bool
+  {
+    try
+    {
+      def at(b : Bindings) : string
+      { "(" + ProofEngine.Encode(measure[1], b, SCG.List(), null, []) + " - " + ProofEngine.Encode(measure[2], b, SCG.List(), null, []) + ")" }
+      Holds(state.Facts, at(state.Current) + " < " + at(head))
+    }
+    catch { | _ is System.Exception => false }
+  }
+
+  /// A call with a contract: which argument positions are smaller (or larger) than this method's own parameter there.
+  CallMeasure(callee : string, actuals : SCG.List[string], facts : SCG.List[string]) : void
+  {
+    def own = method.Strings("parameters");
+    def found = SCG.List();
+    for (mutable i = 0; i < System.Math.Min(own.Count, actuals.Count); i++)
+    {
+      def formal = bindings[own[i]];
+      if (Holds(facts, actuals[i] + " < " + formal)) { found.Add(i.ToString() + " down"); found.Add(i.ToString() + " down-or-same") }
+      else when (Holds(facts, actuals[i] + " ≤ " + formal)) found.Add(i.ToString() + " down-or-same");
+      if (Holds(facts, formal + " < " + actuals[i])) { found.Add(i.ToString() + " up"); found.Add(i.ToString() + " up-or-same") }
+      else when (Holds(facts, formal + " ≤ " + actuals[i])) found.Add(i.ToString() + " up-or-same");
+    }
+    mutable calls;
+    unless (CallMeasures.TryGetValue(callee, out calls)) { calls = SCG.List(); CallMeasures[callee] = calls }
+    calls.Add(found);
   }
 
   Execute(block : SCG.IEnumerable[JsonElement], start : list[PathState]) : SCG.List[PathState]
