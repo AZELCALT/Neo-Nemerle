@@ -1,0 +1,1585 @@
+using System.Numerics;
+using System.Text.Json;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.proof_claims;
+using Nemerle.Compiler.proof_engine;
+using Nemerle.Compiler.proof_float;
+using Nemerle.Compiler.proof_solver;
+using Nemerle.Compiler.proof_typed;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.Utility;
+using Nemerle.Collections;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// `fact { e }' written in a class or a file: it holds for every object of the class (for the file's variables) whenever
+/// other code can see them. Every method of the compile that writes one of its fields is followed statement by
+/// statement, each value a term of the solver: the fact is known where the method starts, may be broken in between, and
+/// must hold again at each call, exit and anything that may throw. A constructor (a file's top-level code) starts from
+/// the default values and has until something else can see the object. What is not understood is a value nothing is
+/// known about, never an error by itself; a write it could not reach is one.
+internal module ProofFacts
+{
+  public Any(manager : ManagerClass) : bool { manager.UserData.Contains("Nemerle.PlaceFacts") }
+
+  /// (the parser saw a `fact' in a class or a file: every method's body is then needed)
+  public Use(manager : ManagerClass) : void { lock (manager.UserData) manager.UserData["Nemerle.PlaceFacts"] = true }
+
+  Bodies(manager : ManagerClass) : KeptBodies
+  {
+    lock (manager.UserData)
+      match (manager.UserData["Nemerle.PlaceFactBodies"])
+      {
+        | kept is KeptBodies => kept
+        | _ => def kept = KeptBodies(); manager.UserData["Nemerle.PlaceFactBodies"] = kept; kept
+      }
+  }
+
+  /// Keeps what a fact states.
+  public KeepFact(manager : ManagerClass, claim : Claim) : void
+  { def kept = Bodies(manager); lock (kept) unless (kept.Facts.ContainsKey(claim)) kept.Facts[claim] = TypedCopy().Of(claim.General) }
+
+  /// Keeps a typed body (and a class's field initializers), before it is lowered.
+  public Keep(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    when (Any(manager))
+    {
+      def kept = Bodies(manager);
+      // (lowering changes the typed tree itself, and what the solver resolved late goes with its state)
+      def copy = TypedCopy();
+      def body = copy.Of(body);
+      lock (kept)
+      {
+        // (kept again once its state is gone: the first is the whole one)
+        unless (copy.Unresolved && kept.Of.ContainsKey(method))
+        {
+          kept.Of[method] = body;
+          if (copy.Unresolved) _ = kept.Unread.Add(method) else _ = kept.Unread.Remove(method)
+        }
+        when (method.IsConstructor && !method.IsStatic && !kept.Initializers.ContainsKey(method.DeclaringType))
+          match (method.DeclaringType)
+          {
+            | tb is TypeBuilder => match (tb.init_list) { | [PExpr.Typed(e)] => kept.Initializers[tb] = TypedCopy().Of(e) | _ => () }
+            | _ => ()
+          }
+      }
+    }
+  }
+
+  /// Proves every class's and file's facts: an error at each write that may break one. The number proved.
+  public Prove(manager : ManagerClass) : int
+  {
+    mutable proved = 0;
+    when (Any(manager))
+    {
+      def kept = Bodies(manager);
+      def places = SCG.Dictionary();
+      def order = SCG.List();
+      foreach (claim when claim.Kind == "fact" && claim.General != null && kept.Facts.ContainsKey(claim) in SCG.List(ProofClaims.All(manager)))
+      {
+        def tb = claim.Method.DeclaringType;
+        unless (places.ContainsKey(tb)) { places[tb] = SCG.List.[Claim](); order.Add(tb) }
+        places[tb].Add(claim)
+      }
+      foreach (tb in order)
+      {
+        def (own, shared) = (SCG.List(), SCG.List());
+        foreach (claim in places[tb])
+          try
+          {
+            def condition = TypedProofExport.Condition(kept.Facts[claim]);
+            mutable self = false;
+            ExprWalker().Walk(condition, info => match (info.Node) { | _ is PExpr => info.Skip() | e is TExpr when Follower.IsSelf(e) => self = true | _ => () });
+            (if (self) own else shared).Add(PlaceFact(claim, condition))
+          }
+          catch { | error is System.NotSupportedException => Refuse(claim, error.Message) }
+        foreach ((facts, isStatic) in [(own, false), (shared, true)])
+          when (facts.Count > 0)
+          {
+            def errors = Message.ErrorCount;
+            Follower(manager, kept, tb, isStatic, facts).Run();
+            when (Message.ErrorCount == errors) proved += facts.Count
+          }
+      }
+    }
+    proved
+  }
+
+  Refuse(claim : Claim, why : string) : void { Message.Error(claim.At, "cannot prove the fact `" + claim.Text + "': " + why) }
+
+  sealed class KeptBodies
+  {
+    public Of : SCG.Dictionary[MethodBuilder, TExpr] = SCG.Dictionary();
+    /// Methods with a part whose type was never settled: nothing says what they write.
+    public Unread : SCG.HashSet[MethodBuilder] = SCG.HashSet();
+    public Facts : SCG.Dictionary[Claim, TExpr] = SCG.Dictionary();
+    public Initializers : SCG.Dictionary[TypeInfo, TExpr] = SCG.Dictionary();
+    public this() {}
+  }
+
+  /// A copy of a typed tree that later stages cannot change: every node, parameter, case and local function of its own,
+  /// a late resolution replaced by its result, types as they are now. (Locals and members are shared: they are names.)
+  sealed class TypedCopy
+  {
+    headers : SCG.Dictionary[TFunHeader, TFunHeader] = SCG.Dictionary.[TFunHeader, TFunHeader](SCG.ReferenceEqualityComparer.Instance);
+    static fields : System.Collections.Concurrent.ConcurrentDictionary[System.Type, array[System.Reflection.FieldInfo]] = System.Collections.Concurrent.ConcurrentDictionary();
+    static clone : System.Reflection.MethodInfo = typeof(object).GetMethod("MemberwiseClone", System.Reflection.BindingFlags.Instance %| System.Reflection.BindingFlags.NonPublic);
+    public this() {}
+
+    public mutable Unresolved : bool;
+    public Of(e : TExpr) : TExpr { Any(e) :> TExpr }
+
+    static FieldsOf(ty : System.Type) : array[System.Reflection.FieldInfo]
+    {
+      mutable known;
+      unless (fields.TryGetValue(ty, out known))
+      {
+        def all = SCG.List();
+        for (mutable t = ty; t != null; t = t.BaseType)
+          foreach (f in t.GetFields(System.Reflection.BindingFlags.Instance %| System.Reflection.BindingFlags.Public
+                                    %| System.Reflection.BindingFlags.NonPublic %| System.Reflection.BindingFlags.DeclaredOnly))
+            unless (f.FieldType.IsPrimitive || f.FieldType.IsEnum || f.FieldType.Equals(typeof(string))) all.Add(f);
+        known = all.ToArray();
+        fields[ty] = known
+      }
+      known
+    }
+
+    Any(o : object) : object
+    {
+      match (o)
+      {
+        | null => null
+        | TExpr.Delayed(d) => if (d.IsResolved) Any(d.ResolutionResult) else { Unresolved = true; o }
+        | header is TFunHeader =>
+          mutable copy;
+          unless (headers.TryGetValue(header, out copy))
+          {
+            copy = clone.Invoke(header, null) :> TFunHeader;
+            headers[header] = copy;
+            copy.body = Any(header.body) :> FunBody
+          }
+          copy
+        | ty is Nemerle.Compiler.type_var.TypeVar => ty.Fix()
+        | _ is TExpr | _ is Parm | _ is Match_case | _ is Try_case | _ is FunBody | _ is CacheDesc
+        | _ is Nemerle.Compiler.effect_handlers.EffectHandlerClause => Parts(o)
+        | _ =>
+          def ty = o.GetType();
+          def name = match (ty.FullName) { | null => "" | n => n.Replace('+', '.') }
+          // (lists and tuples of them)
+          if (ty.IsGenericType && ["Nemerle.Core.list", "Nemerle.Core.option", "System.Tuple`", "System.ValueTuple`", "Nemerle.Builtins.Tuple"].Exists(p => name.StartsWith(p, System.StringComparison.Ordinal))) Parts(o)
+          else o
+      }
+    }
+
+    Parts(o : object) : object
+    {
+      mutable copy = null;
+      foreach (f in FieldsOf(o.GetType()))
+      {
+        def old = f.GetValue(o);
+        def mine = Any(old);
+        unless (ReferenceEquals(old, mine))
+        {
+          when (copy == null) copy = clone.Invoke(o, null);
+          f.SetValue(copy, mine)
+        }
+      }
+      // (a node is copied even when nothing in it was: a later stage may put something else there)
+      if (copy != null) copy else if (o is TExpr || o is Parm || o is Match_case || o is Try_case) clone.Invoke(o, null) else o
+    }
+  }
+
+  [Record]
+  sealed class PlaceFact { public Claim : Claim; public Condition : TExpr; }
+
+  /// What a value is to the solver: a number, a condition, a reference (-1 for null; an array's or a string's length), or
+  /// something nothing is known about.
+  variant Value
+  {
+    | Num { text : string }
+    | Truth { text : string }
+    | Ref { text : string }
+    | Many { parts : list[Value] }
+    | Other
+
+    public Text : string { get { match (this) { | Num(t) | Truth(t) | Ref(t) => t | _ => null } } }
+  }
+
+  sealed class State
+  {
+    /// What is known, newest first.
+    public mutable Facts : list[string] = [];
+    public mutable Locals : SCG.Dictionary[LocalValue, Value] = SCG.Dictionary();
+    /// The one object whose fields may be between two states (`This', or the local that has it), and its fields.
+    public mutable Key : object;
+    public mutable Fields : SCG.Dictionary[string, Value] = SCG.Dictionary();
+    /// The fact may not hold for it: it was written, or is being made.
+    public mutable Dirty : bool;
+    public mutable Written : Location;
+    /// Nothing else can see it yet.
+    public mutable Building : bool;
+    public mutable Dead : bool;
+    /// Other objects of the class, whose fact holds: what was read of them.
+    public mutable Side : SCG.Dictionary[object, SCG.Dictionary[string, Value]] = SCG.Dictionary();
+    public this() {}
+    public Copy() : State
+    {
+      def s = State();
+      s.Facts = Facts; s.Locals = SCG.Dictionary(Locals); s.Key = Key; s.Fields = SCG.Dictionary(Fields); s.Dirty = Dirty;
+      s.Written = Written; s.Building = Building; s.Dead = Dead; s.Side = SCG.Dictionary(Side);
+      s
+    }
+  }
+
+  sealed class Follower
+  {
+    manager : ManagerClass;
+    kept : KeptBodies;
+    owner : TypeBuilder;
+    isStatic : bool;
+    facts : SCG.List[PlaceFact];
+    reader : TypedProofExport.Reader;
+    /// The fields the facts speak of.
+    fields : SCG.Dictionary[string, IField] = SCG.Dictionary();
+    /// What `This' is as a key, and the one key of a file's variables.
+    static This : object = object();
+    mutable now : State = State();
+    /// Reading a fact itself: what is not understood is then an error.
+    mutable reading : bool;
+    mutable counter : int;
+    sources : SCG.Dictionary[string, string] = SCG.Dictionary();
+    /// The blocks being followed: the states that leave each.
+    mutable leaving : SCG.Dictionary[LocalValue, SCG.List[State * Value]] = SCG.Dictionary();
+    blocks : SCG.HashSet[LocalValue] = SCG.HashSet();
+    /// Mutable locals that a local function uses, and the local functions that do not touch the object.
+    captured : SCG.HashSet[LocalValue] = SCG.HashSet();
+    clean : SCG.HashSet[LocalValue] = SCG.HashSet();
+    /// Locals that are another name of `this' or of another local.
+    aliases : SCG.Dictionary[LocalValue, object] = SCG.Dictionary();
+    visited : SCG.HashSet[object] = SCG.HashSet(SCG.ReferenceEqualityComparer.Instance);
+    told : SCG.HashSet[string] = SCG.HashSet();
+    /// The methods that may look at a file's variables, themselves or by what they call.
+    mutable reaching : SCG.HashSet[MethodBuilder];
+    /// The private setters followed where they are used.
+    inlined : SCG.HashSet[MethodBuilder] = SCG.HashSet();
+    mutable method : MethodBuilder;
+
+    public this(manager : ManagerClass, kept : KeptBodies, owner : TypeBuilder, isStatic : bool, facts : SCG.List[PlaceFact])
+    {
+      this.manager = manager; this.kept = kept; this.owner = owner; this.isStatic = isStatic; this.facts = facts;
+      reader = TypedProofExport.Reader(manager, null, []);
+      reader.Given = SCG.Dictionary.[TExpr, string](SCG.ReferenceEqualityComparer.Instance)
+    }
+
+    // ---- the facts themselves ----------------------------------------------------------------------------------
+
+    /// The fields a fact speaks of; false when it cannot be kept.
+    Collect(fact : PlaceFact) : bool
+    {
+      mutable why = null;
+      def refuse(reason : string) { when (why == null) why = reason }
+      when (owner.IsValueType) refuse("a struct is copied and made without its constructor; only a class can keep a fact");
+      when (owner.IsInterface) refuse("an interface has no fields");
+      def note(field : IField)
+      {
+        if (!field.DeclaringType.Equals(owner)) refuse("`" + field.Name + "' belongs to " + field.DeclaringType.FullName + ", and a fact is about the fields of the class or file it is in")
+        else if (field.IsStatic != isStatic) refuse("`" + field.Name + "' is shared by every object: give it a fact of its own")
+        else if (field.IsVolatile) refuse("`" + field.Name + "' is volatile: another thread may change it at any time")
+        else
+        {
+          fields[field.Name] = field;
+          match (field)
+          {
+            | builder is FieldBuilder when manager.Options.TargetIsLibrary && field.IsMutable && (builder.IsPublic || builder.IsProtected) && owner.IsExternallyAccessible =>
+              refuse("programs that use this library can write `" + field.Name + "' themselves: make it a property with a private setter, or not public")
+            | _ => ()
+          }
+        }
+      }
+      ExprWalker().Walk(fact.Condition, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.FieldMember(obj, field) when IsSelf(obj) => note(field)
+        | TExpr.StaticRef(_, field is IField, _) => unless (field.DeclaringType.FullName.StartsWith("System.")) note(field)
+        | TExpr.PropertyMember(obj, property) when IsSelf(obj) =>
+          match (Backing(property.GetGetter())) { | null => refuse("`" + property.Name + "' is a property whose getter does more than give a field") | field => note(field) }
+        | TExpr.StaticPropertyRef(_, property) =>
+          match (Backing(property.GetGetter())) { | null => refuse("`" + property.Name + "' is a property whose getter does more than give a field") | field => note(field) }
+        | _ => ()
+      });
+      when (why == null && fields.Count == 0) refuse("it speaks of no field; use `property { ... }' for a statement about every value");
+      when (why == null)
+        try
+        {
+          now = State();
+          now.Key = This;
+          foreach (pair in fields) now.Fields[pair.Key] = Default(pair.Value.GetMemType().Fix());
+          _ = Reads(fact, now.Fields)
+        }
+        catch { | error is System.NotSupportedException => refuse(error.Message) }
+      when (why != null) Refuse(fact.Claim, why);
+      why == null
+    }
+
+    /// The field a getter gives or a setter sets and nothing more, or null.
+    Backing(accessor : IMethod) : IField
+    {
+      def bare(e : TExpr) : TExpr { match (TypedProofExport.Plain(e)) { | TExpr.Block(_, inner) => bare(inner) | TExpr.TypeConversion(inner, to, _, _) when to.Fix().Equals(FixedType.Void()) => bare(inner) | e => e } }
+      def field(e : TExpr) : IField
+      {
+        match (bare(e))
+        {
+          | TExpr.FieldMember(obj, f) when IsSelf(obj) => f
+          | TExpr.StaticRef(_, f is IField, _) => f
+          | _ => null
+        }
+      }
+      match (accessor)
+      {
+        | builder is MethodBuilder when (builder.IsStatic || builder.IsFinal || !(builder.Attributes %&& (NemerleModifiers.Virtual %| NemerleModifiers.Override %| NemerleModifiers.Abstract))) && kept.Of.ContainsKey(builder) =>
+          match (bare(kept.Of[builder]))
+          {
+            | TExpr.Assign(target, source) => match (bare(source)) { | TExpr.LocalRef(l) when l.Name == "value" => field(target) | _ => null }
+            | e => field(e)
+          }
+        | _ => null
+      }
+    }
+
+    /// The fact as a statement about these values of its fields.
+    Reads(fact : PlaceFact, values : SCG.Dictionary[string, Value]) : string
+    {
+      def (outer, wasReading) = (now, reading);
+      now = State(); now.Key = This; now.Fields = values; reading = true;
+      try
+      {
+        match (Eval(fact.Condition))
+        {
+          | Value.Truth(t) => Both(now.Facts.Rev() + [t])
+          | _ => throw System.NotSupportedException("it is not a condition the prover can read")
+        }
+      }
+      finally { now = outer; reading = wasReading }
+    }
+
+    AllFacts(values : SCG.Dictionary[string, Value]) : string { Both(NList.FromArray(facts.ConvertAll(f => Reads(f, values)).ToArray())) }
+
+    // ---- conditions and names ----------------------------------------------------------------------------------
+
+    static Both(parts : list[string]) : string
+    {
+      match (parts.Filter(p => p != "True"))
+      {
+        | _ when parts.Contains("False") => "False"
+        | [] => "True"
+        | [one] => one
+        | some => "(" + string.Join(" ∧ ", some.ToArray()) + ")"
+      }
+    }
+    static Either(parts : list[string]) : string
+    {
+      match (parts.Filter(p => p != "False"))
+      {
+        | some when parts.Contains("True") || some.Exists(p => some.Contains(Not(p))) => "True"
+        | [] => "False"
+        | [one] => one
+        | some => "(" + string.Join(" ∨ ", some.ToArray()) + ")"
+      }
+    }
+    static Not(fact : string) : string { if (fact == "True") "False" else if (fact == "False") "True" else "(¬ (" + fact + "))" }
+
+    Assume(fact : string) : void
+    {
+      if (fact == "False") now.Dead = true
+      else unless (fact == "True") now.Facts ::= fact
+    }
+
+    static Words(text : string, into : SCG.HashSet[string]) : void
+    {
+      mutable i = 0;
+      while (i < text.Length)
+        if (text[i] == 'x' && i + 1 < text.Length && System.Char.IsDigit(text[i + 1]))
+        {
+          def start = i;
+          i++;
+          while (i < text.Length && System.Char.IsDigit(text[i])) i++;
+          _ = into.Add(text.Substring(start, i - start))
+        }
+        else i++
+    }
+    /// The names a fact speaks of.
+    names : SCG.Dictionary[string, SCG.HashSet[string]] = SCG.Dictionary();
+    NamesOf(fact : string) : SCG.HashSet[string]
+    {
+      mutable found;
+      unless (names.TryGetValue(fact, out found)) { found = SCG.HashSet(); Words(fact, found); names[fact] = found }
+      found
+    }
+
+    /// The facts that say something about these names, by any number of steps, in their order.
+    About(facts : list[string], roots : SCG.HashSet[string]) : list[string]
+    {
+      def about = SCG.HashSet(roots);
+      def near = SCG.HashSet();
+      mutable more = true;
+      while (more)
+      {
+        more = false;
+        foreach (f in facts)
+          when (!near.Contains(f) && (NamesOf(f).Count == 0 || NamesOf(f).Overlaps(about))) { _ = near.Add(f); about.UnionWith(NamesOf(f)); more = true }
+      }
+      if (near.Count == facts.Length) facts else facts.Filter(f => near.Contains(f))
+    }
+
+    /// The names of the values a state still has.
+    static Live(s : State, into : SCG.HashSet[string]) : void
+    {
+      def add(v : Value) : void { match (v) { | Value.Many(parts) => foreach (p in parts) add(p) | _ => when (v.Text != null) Words(v.Text, into) } }
+      foreach (v in s.Locals.Values) add(v);
+      foreach (v in s.Fields.Values) add(v);
+      foreach (side in s.Side.Values) foreach (v in side.Values) add(v)
+    }
+
+    Name(source : string) : string
+    {
+      counter++;
+      def name = "x" + counter.ToString();
+      when (source != null) sources[name] = source;
+      name
+    }
+
+    /// A value of a type that nothing more is known about.
+    Fresh(ty : FixedType, source : string = null) : Value
+    {
+      match (TypedProofExport.Reader.ScalarRange(ty))
+      {
+        | Some((lo, hi)) =>
+          def v = Name(source);
+          Assume("(" + Digits(lo) + " ≤ " + v + " ∧ " + v + " ≤ " + Digits(hi) + ")");
+          Value.Num(v)
+        | None when ty.Equals(manager.InternalType.Boolean) => Unknown(source)
+        | None when IsReference(ty) =>
+          def v = Name(source);
+          Assume("(-1) ≤ " + v);
+          Value.Ref(v)
+        | _ => Value.Other()
+      }
+    }
+    Unknown(source : string = null) : Value
+    {
+      def v = Name(source);
+      Assume("(0 ≤ " + v + " ∧ " + v + " ≤ 1)");
+      Value.Truth("(" + v + " = 1)")
+    }
+    /// A fact about numbers that are all known is true or false.
+    Settled(fact : string) : string
+    {
+      if (NamesOf(fact).Count > 0) fact
+      else match (ProofSolver.Settled(ProofText.Parse(fact))) { | Some(true) => "True" | Some(false) => "False" | _ => fact }
+    }
+    static Digits(n : BigInteger) : string { if (n.Sign < 0) "(" + n.ToString() + ")" else n.ToString() }
+
+    static IsReference(ty : FixedType) : bool
+    {
+      match (ty)
+      {
+        | FixedType.Array => true
+        | FixedType.Class(info, _) => !info.IsValueType && info.FullName != "System.Void"
+        | _ => false
+      }
+    }
+    static HasLength(ty : FixedType) : bool
+    { match (ty) { | FixedType.Array(_, 1) => true | FixedType.Class(info, _) => info.FullName == "System.String" | _ => false } }
+
+    Default(ty : FixedType) : Value
+    {
+      if (TypedProofExport.Reader.ScalarRange(ty).IsSome) Value.Num("0")
+      else if (ty.Equals(manager.InternalType.Boolean)) Value.Truth("False")
+      else if (IsReference(ty)) Value.Ref("(-1)")
+      else Value.Other()
+    }
+
+    Proof(goal : string) : ProofOutcome
+    {
+      def prove(given : list[string], effort : long) { ProofSolver.Prove(given.Map(f => ("known", ProofText.Parse(f))), ProofText.Parse(goal), effort) }
+      // (first with the short facts near the goal, then with every fact that speaks of the same values)
+      def all = About(now.Facts.Rev(), NamesOf(goal));
+      def near = SCG.HashSet(NamesOf(goal));
+      repeat (2) foreach (f when f.Length < 400 && NamesOf(f).Overlaps(near) in all) near.UnionWith(NamesOf(f));
+      def first = all.Filter(f => f.Length < 400 && NamesOf(f).IsSubsetOf(near));
+      def outcome = prove(first, 20000);
+      if (outcome.Proved || first.Length == all.Length) outcome else prove(all, 400000)
+    }
+
+    // ---- the fact of the object being followed -----------------------------------------------------------------
+
+    /// The fact must hold here (or, for what only stops the program sometimes, whenever it does: `safe' is when not).
+    Check(moment : string, at : Location, safe : string = null) : void
+    {
+      when (now.Dirty && !now.Dead && !now.Building)
+      {
+        mutable all = true;
+        foreach (fact in facts)
+        {
+          def text = Reads(fact, now.Fields);
+          def goal = if (safe == null) text else Either([safe, text]);
+          unless (goal == "True")
+          {
+            def outcome = Proof(goal);
+            if (outcome.Proved) when (safe == null) Assume(text)
+            else
+            {
+              all = false;
+              Report(fact, outcome, moment, at);
+            }
+          }
+        }
+        // (told once: what follows is read as if it held)
+        when (safe == null || !all) { now.Dirty = false; unless (all) Open(now.Key) }
+      }
+    }
+
+    Report(fact : PlaceFact, outcome : ProofOutcome, moment : string, at : Location) : void
+    {
+      def place = if (now.Written.IsSourceAvailable) now.Written else if (at.IsSourceAvailable) at else fact.Claim.At;
+      when (told.Add(place.ToString() + fact.Claim.Text + fact.Claim.At.ToString()))
+      {
+        def shown = SCG.List();
+        when (outcome.HasExample)
+          foreach (part in outcome.Example.Split(array[", "], System.StringSplitOptions.None))
+          {
+            def cut = part.IndexOf(" = ");
+            mutable source;
+            when (cut > 0 && sources.TryGetValue(part.Substring(0, cut), out source))
+            {
+              def entry = source + part.Substring(cut);
+              unless (shown.Contains(entry)) shown.Add(entry)
+            }
+          }
+        def line = if (at.IsSourceAvailable && at.Line != place.Line) " (line " + at.Line.ToString() + ")" else "";
+        Message.Error(place, "this may break the fact `" + fact.Claim.Text + "' (line " + fact.Claim.At.Line.ToString() + "): it is not proved " + moment + line
+          + (if (shown.Count > 0) "; it could not rule out " + string.Join(", ", shown) else ""))
+      }
+    }
+
+    /// The object at `key' becomes the one followed, its fact holding.
+    Open(key : object) : void
+    {
+      def before = now.Fields;
+      def same = now.Key != null && now.Key.Equals(key);
+      now.Key = key;
+      now.Dirty = false;
+      now.Fields = Rested(if (same) before else null)
+    }
+
+    /// The fields of an object whose fact holds (those that never change once it is made, as they were).
+    Rested(before : SCG.Dictionary[string, Value]) : SCG.Dictionary[string, Value]
+    {
+      def values = SCG.Dictionary();
+      foreach (pair in fields)
+        values[pair.Key] = if (before != null && !pair.Value.IsMutable && before.ContainsKey(pair.Key)) before[pair.Key]
+                           else Fresh(pair.Value.GetMemType().Fix(), FieldName(pair.Key));
+      Assume(AllFacts(values));
+      values
+    }
+    static FieldName(name : string) : string { if (name.StartsWith("_N_")) { def parts = name.Substring(3).Split('_'); parts[0] } else name }
+
+    /// Something else ran: the fields have any values the fact allows, and so has what local functions write.
+    Ran() : void
+    {
+      now.Side.Clear();
+      foreach (local in SCG.List(now.Locals.Keys)) when (captured.Contains(local)) _ = now.Locals.Remove(local);
+      when (now.Key != null && !now.Building) Open(now.Key)
+    }
+
+    Beside(key : object) : SCG.Dictionary[string, Value]
+    {
+      mutable values;
+      if (now.Side.TryGetValue(key, out values)) values
+      else { def rested = Rested(null); now.Side[key] = rested; rested }
+    }
+
+    Read(key : object, name : string, at : Location) : Value
+    {
+      if (now.Key != null && now.Key.Equals(key)) now.Fields[name]
+      // (it may be the same object: that one's fact must hold before this one's is used)
+      else { Check("before this one of the same class is read", at); Beside(key)[name] }
+    }
+
+    Write(key : object, name : string, value : Value, at : Location) : void
+    {
+      if (now.Key != null && now.Key.Equals(key))
+      {
+        unless (now.Building) now.Side.Clear();
+        now.Fields[name] = value
+      }
+      else if (now.Building)
+      {
+        // (another object, while this one is made: checked by itself, at once)
+        def values = SCG.Dictionary(Beside(key));
+        values[name] = value;
+        def (mine, dirty, written, k) = (now.Fields, now.Dirty, now.Written, now.Key);
+        now.Fields = values; now.Dirty = true; now.Written = at; now.Building = false; now.Key = key;
+        Check("right after it", at);
+        now.Side.Clear();
+        now.Side[key] = now.Fields;
+        now.Fields = mine; now.Dirty = dirty; now.Written = written; now.Building = true; now.Key = k
+      }
+      else
+      {
+        Check("before another object of the class is written", at);
+        def values = SCG.Dictionary(Beside(key));
+        now.Side.Clear();
+        now.Key = key; now.Fields = values; now.Fields[name] = value
+      }
+      unless (now.Building && !now.Key.Equals(key)) { now.Dirty = true; now.Written = at }
+    }
+
+    /// Something that may stop here with an exception, unless `safe' holds; what follows then knows it.
+    MayStop(safe : string, at : Location) : void
+    {
+      if (reading) if (safe == null) throw System.NotSupportedException("it holds something the prover cannot read") else Assume(safe)
+      else unless (safe == "True")
+      {
+        Check("where the program may stop with an exception", at, safe);
+        when (safe != null) Assume(safe)
+      }
+    }
+
+    /// A call: the callee may look at every object, and change them.
+    Called(callee : IMethod, at : Location, arguments : list[TExpr]) : void
+    {
+      if (reading) throw System.NotSupportedException("it calls " + (if (callee == null) "a function" else "`" + callee.Name + "'") + ": a fact is about the fields and what is computed from them")
+      // (the automatic locks: they run no code of the program)
+      else if (callee != null && !(callee is MethodBuilder) && callee.DeclaringType.FullName.StartsWith("Nemerle.synchronization_runtime")) ()
+      else if (callee != null && !(callee is MethodBuilder) && ["System.Math", "System.MathF", "System.String", "System.Convert"].Contains(callee.DeclaringType.FullName))
+        MayStop(null, at)
+      else if (now.Building && !(isStatic && Sees(callee, arguments))) Ran()
+      else
+      {
+        now.Building = false;
+        Check(if (callee == null) "where a function is called" else if (callee.IsConstructor) "where a new " + callee.DeclaringType.Name + " is made" else "where `" + callee.Name + "' is called", at);
+        Ran()
+      }
+    }
+
+    /// Whether a call made while a file's variables get their first values may look at them.
+    Sees(callee : IMethod, arguments : list[TExpr]) : bool
+    {
+      def starts(ty : TypeInfo) : bool { SCG.List(reaching).Exists(m => m.Name == ".cctor" && m.DeclaringType.Equals(ty)) }
+      match (callee)
+      {
+        | null => true
+        | builder is MethodBuilder => SCG.List(reaching).Exists(m => m.Name == builder.Name) || starts(builder.DeclaringType)
+        | _ =>
+          mutable found = false;
+          foreach (a in arguments)
+            ExprWalker().Walk(a, info => match (info.Node)
+            {
+              | _ is PExpr => info.Skip()
+              | TExpr.TypeOf(ty) => match (ty.Fix()) { | FixedType.Class(t, _) => when (starts(t)) found = true | _ => () }
+              | _ => ()
+            });
+          found
+      }
+    }
+
+    /// The methods whose code looks at the fields, and everything that may call them (by name, so that whichever
+    /// override runs is among them).
+    Reach() : SCG.HashSet[MethodBuilder]
+    {
+      def mentions = SCG.Dictionary();
+      def found = SCG.HashSet();
+      def names = SCG.HashSet();
+      foreach (pair in kept.Of)
+      {
+        def named = SCG.HashSet();
+        mutable direct = false;
+        ExprWalker().Walk(pair.Value, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | TExpr.StaticRef(_, f is IField, _) when Tracked(f) => direct = true
+          | TExpr.StaticRef(_, m, _) => _ = named.Add(m.Name); when (m.DeclaringType != null) _ = named.Add(m.DeclaringType.FullName + "..cctor")
+          | TExpr.MethodRef(_, m, _, _) => _ = named.Add(m.Name)
+          | TExpr.PropertyMember(_, p) | TExpr.StaticPropertyRef(_, p) => _ = named.Add("get_" + p.Name); _ = named.Add("set_" + p.Name)
+          | TExpr.TypeOf(ty) => match (ty.Fix()) { | FixedType.Class(t, _) => _ = named.Add(t.FullName + "..cctor") | _ => () }
+          | _ => ()
+        });
+        mentions[pair.Key] = named;
+        when (direct) _ = found.Add(pair.Key)
+      }
+      def callName(m : MethodBuilder) { if (m.Name == ".cctor") m.DeclaringType.FullName + "..cctor" else m.Name }
+      foreach (m in found) _ = names.Add(callName(m));
+      mutable more = true;
+      while (more)
+      {
+        more = false;
+        foreach (pair in mentions)
+          when (!found.Contains(pair.Key) && pair.Value.Overlaps(names)) { _ = found.Add(pair.Key); _ = names.Add(callName(pair.Key)); more = true }
+      }
+      found
+    }
+
+    Tracked(field : IField) : bool
+    { field != null && field.IsStatic == isStatic && fields.ContainsKey(field.Name) && field.DeclaringType != null && field.DeclaringType.Equals(owner) }
+
+    // ---- which methods matter ----------------------------------------------------------------------------------
+
+    /// The tracked field a place is (a field, or a property that is nothing more), or null.
+    Place(target : TExpr, setting : bool) : IField
+    {
+      def through(property : IProperty)
+      {
+        match (if (setting) property.GetSetter() else property.GetGetter())
+        {
+          | builder is MethodBuilder when !setting || inlined.Contains(builder) => match (Backing(builder)) { | f when Tracked(f) => f | _ => null }
+          | _ => null
+        }
+      }
+      match (TypedProofExport.Plain(target))
+      {
+        | TExpr.FieldMember(_, f) when Tracked(f) => f
+        | TExpr.StaticRef(_, f is IField, _) when Tracked(f) => f
+        | TExpr.PropertyMember(_, p) => through(p)
+        | TExpr.StaticPropertyRef(_, p) => through(p)
+        | _ => null
+      }
+    }
+
+    Writes(body : TExpr) : SCG.List[TExpr * TExpr]
+    {
+      def found = SCG.List();
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.Assign(target, _) as write when Place(target, true) != null => found.Add((TypedProofExport.Plain(target), write))
+        | p is Parm when p.kind != ParmKind.Normal && Place(p.expr, true) != null => found.Add((TypedProofExport.Plain(p.expr), p.expr))
+        | _ => ()
+      });
+      found
+    }
+
+    public Run() : void
+    {
+      _ = facts.RemoveAll(f => !Collect(f));
+      when (facts.Count > 0)
+      {
+        foreach (m in kept.Of.Keys)
+          when (m.IsPrivate && m.Name.StartsWith("set_") && Tracked(Backing(m))) _ = inlined.Add(m);
+        reaching = if (isStatic) Reach() else SCG.HashSet();
+        foreach (m in kept.Unread)
+          Message.Error(m.Location, "the prover cannot read `" + m.Name + "', which may break the fact `" + facts[0].Claim.Text + "' (line " + facts[0].Claim.At.Line.ToString() + ")");
+        def starts = SCG.HashSet();
+        if (isStatic)
+        {
+          def named(name : string) { foreach (m in kept.Of.Keys) when (m.Name == name && m.IsStatic && m.DeclaringType.Equals(owner)) _ = starts.Add(m) }
+          named(".cctor");
+          when (starts.Count == 0) named("_N_top_level");
+          when (starts.Count == 0) named("Main")
+        }
+        else foreach (m in kept.Of.Keys) when (m.IsConstructor && !m.IsStatic && m.DeclaringType.Equals(owner)) _ = starts.Add(m);
+        // (nothing gives the fields a first value: they start as they are by default)
+        when (starts.Count == 0)
+        {
+          now = State();
+          Begin(null);
+          now.Building = false;
+          Check(if (isStatic) "for the values the variables start with" else "for a new " + owner.Name, facts[0].Claim.At)
+        }
+        def order = SCG.List(kept.Of.Keys);
+        order.Sort((a, b) => { def c = a.Location.CompareTo(b.Location); if (c != 0) c else string.CompareOrdinal(a.Name, b.Name) });
+        foreach (m in order)
+        {
+          def writes = Writes(kept.Of[m]);
+          when (starts.Contains(m) || writes.Count > 0 && !inlined.Contains(m))
+          {
+            Follow(m, starts.Contains(m));
+            foreach ((target, write) in writes)
+              unless (visited.Contains(target))
+                Message.Error(if (write.Location.IsSourceAvailable) write.Location else m.Location,
+                  "the prover cannot follow this write, which may break the fact `" + facts[0].Claim.Text + "' (line " + facts[0].Claim.At.Line.ToString() + ")")
+          }
+        }
+      }
+    }
+
+    /// The default values, before anything else can see them.
+    Begin(m : MethodBuilder) : void
+    {
+      now.Key = This;
+      foreach (pair in fields) now.Fields[pair.Key] = Default(pair.Value.GetMemType().Fix());
+      now.Dirty = true;
+      now.Building = true;
+      now.Written = if (m == null) Location.Default else m.Location
+    }
+
+    Follow(m : MethodBuilder, starts : bool) : void
+    {
+      method = m;
+      now = State();
+      sources.Clear();
+      captured.Clear(); clean.Clear(); blocks.Clear(); aliases.Clear();
+      leaving = SCG.Dictionary();
+      def body = kept.Of[m];
+      Survey(body);
+      if (starts)
+      {
+        Begin(m);
+        mutable first;
+        when (!isStatic && kept.Initializers.TryGetValue(owner, out first)) { Survey(first); _ = Eval(first) }
+      }
+      else when (isStatic || !m.IsStatic && InClass(m.DeclaringType)) Open(This);
+      _ = Eval(body);
+      now.Building = false;
+      Check(if (starts) (if (isStatic) "when the variables have their first values" else "when the constructor ends") else "when `" + m.Name + "' ends", m.Location)
+    }
+
+    InClass(ty : TypeInfo) : bool { ty != null && (ty.Equals(owner) || InClass(match (ty.SuperClass()) { | Some(s) => s | _ => null })) }
+
+    /// What the local functions of a body use.
+    Survey(body : TExpr) : void
+    {
+      def inside(header : TFunHeader) : void
+      {
+        mutable touches = false;
+        match (header.body)
+        {
+          | FunBody.Typed(e) =>
+            ExprWalker().Walk(e, info => match (info.Node)
+            {
+              | _ is PExpr => info.Skip()
+              | TExpr.LocalRef(l) => when (l.IsMutable && (l.DefinedIn == null || l.DefinedIn.id != header.id)) _ = captured.Add(l)
+              | TExpr.FieldMember(obj, f) when IsSelf(obj) => when (Tracked(f)) touches = true; info.Skip()
+              | e is TExpr when IsSelf(e) => touches = true
+              | TExpr.StaticRef(_, f is IField, _) => when (Tracked(f)) touches = true
+              | TExpr.StaticRef | TExpr.MethodRef | TExpr.StaticPropertyRef => when (isStatic) touches = true
+              | TExpr.Assign(target, _) => when (Place(target, true) != null) touches = true
+              | _ => ()
+            })
+          | _ => touches = true
+        }
+        unless (touches) _ = clean.Add(header.Declaration)
+      }
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.DefFunctionsIn(functions, _) => foreach (f in functions) inside(f)
+        | TExpr.Block(exit, _) => _ = blocks.Add(exit)
+        | _ => ()
+      })
+    }
+
+    // ---- code --------------------------------------------------------------------------------------------------
+
+    /// A value where it is stored: one of a small type loses the bits that do not fit (TypedProofExport.Reader.Uncut).
+    Stored(node : TExpr, ty : FixedType) : Value
+    {
+      def value = Eval(node);
+      def cut = match (value)
+      {
+        | Value.Num(t) when TypedProofExport.Reader.Uncut(node) =>
+          def (lo, hi) = TypedProofExport.Reader.ScalarRange(TypedProofExport.Plain(node).Type.Fix()).Value;
+          Value.Num("(wrapTo " + (hi - lo + BigInteger.One).ToString() + " " + (-lo).ToString() + " " + t + ")")
+        | _ => value
+      }
+      match (cut)
+      {
+        | Value.Other => if (reading) cut else Fresh(ty)
+        // (a long one gets a name)
+        | Value.Num(t) when t.Length > 400 && !reading => def v = Name(null); Assume("(" + v + " = " + t + ")"); Value.Num(v)
+        | Value.Truth(t) when t.Length > 1500 && !reading => Unknown()
+        | _ => cut
+      }
+    }
+
+    static Same(a : Value, b : Value) : bool { ReferenceEquals(a, b) || a.Text != null && a.Text == b.Text && a.GetType().Equals(b.GetType()) }
+
+    /// Goes on from whichever of these happened. `conditions' (when known) says when each does.
+    Join(since : list[string], arms : list[State * Value * string], ty : FixedType) : Value
+    {
+      def rest(facts : list[string]) : list[string]
+      {
+        def go(f, done) { if (f.IsEmpty || ReferenceEquals(f, since)) done else go(f.Tail, f.Head :: done) }
+        go(facts, [])
+      }
+      match (arms.Filter((s, _, _) => !s.Dead))
+      {
+        | [] =>
+          def (s, _, _) = arms.Head;
+          now = s;
+          Value.Other()
+        | [(s, v, _)] => now = s; v
+        | live =>
+          // (one object is followed after them all)
+          def keys = live.Map((s, _, _) => s.Key);
+          def together = keys.ForAll(k => k == null && keys.Head == null || k != null && k.Equals(keys.Head));
+          unless (together)
+            foreach ((s, _, _) in live)
+            {
+              now = s;
+              now.Building = false;
+              Check("where the ways through the code meet", now.Written);
+              now.Key = null; now.Fields = SCG.Dictionary(); now.Dirty = false
+            }
+          def joined = State();
+          def (first, value0, _) = live.Head;
+          def equal = live.Map(_ => SCG.List.[string]());
+          def one(values : list[Value], source : string) : Value
+          {
+            if (values.Tail.ForAll(v => Same(v, values.Head))) values.Head
+            else if (values.ForAll(v => v is Value.Truth))
+            {
+              def name = Name(source);
+              joined.Facts ::= "(0 ≤ " + name + " ∧ " + name + " ≤ 1)";
+              foreach ((v, into) in values.Zip(equal))
+                into.Add(match (v.Text) { | "True" => "(" + name + " = 1)" | "False" => "(" + name + " = 0)"
+                                          | t => "((" + t + " ∧ " + name + " = 1) ∨ ((¬ (" + t + ")) ∧ " + name + " = 0))" });
+              Value.Truth("(" + name + " = 1)")
+            }
+            else if (values.ForAll(v => v is Value.Num) || values.ForAll(v => v is Value.Ref))
+            {
+              def name = Name(source);
+              foreach ((v, into) in values.Zip(equal)) into.Add("(" + name + " = " + v.Text + ")");
+              if (values.Head is Value.Num) Value.Num(name) else Value.Ref(name)
+            }
+            else Value.Other()
+          }
+          foreach (local in first.Locals.Keys)
+            when (live.ForAll((s, _, _) => s.Locals.ContainsKey(local)))
+              match (one(live.Map((s, _, _) => s.Locals[local]), local.Name)) { | Value.Other => () | v => joined.Locals[local] = v }
+          when (together)
+          {
+            joined.Key = first.Key;
+            foreach (name in first.Fields.Keys) joined.Fields[name] = one(live.Map((s, _, _) => s.Fields[name]), FieldName(name));
+            joined.Building = live.ForAll((s, _, _) => s.Building);
+            joined.Dirty = live.Exists((s, _, _) => s.Dirty);
+            joined.Written = match (live.Filter((s, _, _) => s.Dirty)) { | [] => first.Written | dirty => def (s, _, _) = dirty.Last; s.Written }
+          }
+          def value = match (live)
+          {
+            | _ when value0 is Value.Truth && live.ForAll((_, v, c) => v is Value.Truth && c != null) => Value.Truth(Either(live.Map((_, v, c) => Both([c, v.Text]))))
+            | _ => one(live.Map((_, v, _) => v), null)
+          }
+          // (what a way learned about values that are gone by now is dropped)
+          def before = SCG.HashSet();
+          foreach (f in since) before.UnionWith(NamesOf(f));
+          def ways = live.Zip(equal).Map(((s, v, _), more) =>
+          {
+            def roots = SCG.HashSet(before);
+            Live(s, roots);
+            when (v.Text != null) Words(v.Text, roots);
+            foreach (m in more) roots.UnionWith(NamesOf(m));
+            Both(About(rest(s.Facts), roots) + NList.FromArray(more.ToArray()))
+          });
+          joined.Facts = joined.Facts + since;
+          now = joined;
+          Assume(Either(ways));
+          if (value is Value.Other && !reading) Fresh(ty) else value
+      }
+    }
+
+    Two(condition : string, yes : void -> Value, no : void -> Value, ty : FixedType) : Value
+    {
+      def since = now.Facts;
+      def other = now.Copy();
+      Assume(condition);
+      def a = yes();
+      def left = now;
+      now = other;
+      Assume(Not(condition));
+      def b = no();
+      when (reading && !(a is Value.Truth && b is Value.Truth) && !left.Dead && !now.Dead) throw System.NotSupportedException("it chooses between two numbers; write it as a condition with `&&' and `||'");
+      Join(since, [(left, a, condition), (now, b, Not(condition))], ty)
+    }
+
+    Condition(node : TExpr) : string
+    {
+      match (Eval(node))
+      {
+        | Value.Truth(t) when t.Length <= 1500 || reading => t
+        | _ => Unknown().Text
+      }
+    }
+
+    /// An operator or a cast on numbers, by the reader the contracts use, each operand already a value.
+    Computed(node : TExpr, operands : list[TExpr]) : Value
+    {
+      def values = operands.Map(Eval);
+      def plain = TypedProofExport.Plain(node);
+      def ty = plain.Type.Fix();
+      def arithmetic = SCG.List();
+      def text = if (!values.ForAll(v => v is Value.Num)) null else
+        try
+        {
+          def bindings = Bindings();
+          foreach ((operand, value) in operands.Zip(values))
+          {
+            def key = "v" + bindings.Keys.Count.ToString();
+            bindings.Set(key, value.Text);
+            reader.Given[TypedProofExport.Plain(operand)] = key
+          }
+          ProofEngine.Encode(JsonDocument.Parse(reader.Loaded(plain, false)).RootElement, bindings, arithmetic, null, [])
+        }
+        catch { | _ is System.NotSupportedException => null | _ is ProofError => null }
+        finally reader.Given.Clear();
+      if (text == null)
+      {
+        when (reading) throw System.NotSupportedException("the prover cannot read `" + plain.ToString() + "' [" + string.Join(",", values.Map(v => v.ToString() + ":" + v.Text).ToArray()) + "]");
+        MayStop(null, node.Location);
+        Fresh(ty)
+      }
+      else
+      {
+        foreach (fits in arithmetic) MayStop(Settled("(" + fits + ")"), node.Location);
+        if (ty.Equals(manager.InternalType.Boolean)) Value.Truth(Settled(text))
+        // (a number that is known is written as that number)
+        else match (if (NamesOf(text).Count == 0) ProofText.Parse("(" + text + " = 0)") else null)
+        {
+          | ProofFact.Compare(_, left, _) when left.Constant.IsSome => Value.Num(Digits(left.Constant.Value))
+          | _ => Value.Num(text)
+        }
+      }
+    }
+
+    /// `this', or the local the compiler keeps it in.
+    public static IsSelf(e : TExpr) : bool
+    {
+      match (TypedProofExport.Plain(e))
+      {
+        | TExpr.This => true
+        | TExpr.LocalRef(l) => l.ValueKind is LocalValue.Kind.ClosurisedThisPointer || l.Name == "_N_closurised_this_ptr"
+        | _ => false
+      }
+    }
+
+    KeyOf(obj : TExpr) : object
+    {
+      match (TypedProofExport.Plain(obj))
+      {
+        | _ when IsSelf(obj) => This
+        | TExpr.LocalRef(l) when aliases.ContainsKey(l) => aliases[l]
+        | TExpr.LocalRef(l) when !captured.Contains(l) => l
+        | _ => object()
+      }
+    }
+
+    /// An object whose member is used: evaluated, and the program stops if it is null.
+    Object(obj : TExpr) : void
+    {
+      match (TypedProofExport.Plain(obj))
+      {
+        | TExpr.This | TExpr.Base => ()
+        | _ when IsSelf(obj) => ()
+        | _ => match (Eval(obj)) { | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", obj.Location) | _ => () }
+      }
+    }
+
+    LengthOf(obj : TExpr, at : Location) : Value
+    {
+      match (Eval(obj))
+      {
+        | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", at); Value.Num(t)
+        | _ => MayStop(null, at); Fresh(manager.InternalType.Int32)
+      }
+    }
+
+    Getter(node : TExpr, obj : TExpr, getter : IMethod, ty : FixedType) : Value
+    {
+      def field = Backing(getter);
+      if (Tracked(field)) { if (obj != null) Object(obj) else (); Read(if (isStatic) This else KeyOf(obj), field.Name, node.Location) }
+      else
+      {
+        when (obj != null) Object(obj);
+        unless (field != null) Called(getter, node.Location, []);
+        if (reading) throw System.NotSupportedException("it reads `" + getter.Name + "'") else Fresh(ty)
+      }
+    }
+
+    Assign(node : TExpr, target : TExpr, source : TExpr) : void
+    {
+      def plain = TypedProofExport.Plain(target);
+      def ty = plain.Type.Fix();
+      match (Place(plain, true))
+      {
+        | null =>
+          match (plain)
+          {
+            | TExpr.LocalRef(l) =>
+              def value = Stored(source, ty);
+              when (now.Key != null && now.Key.Equals(l))
+              {
+                Check("before `" + l.Name + "' becomes another object", node.Location);
+                now.Key = null; now.Fields = SCG.Dictionary(); now.Dirty = false
+              }
+              _ = now.Side.Remove(l);
+              now.Locals[l] = value
+            | TExpr.PropertyMember(obj, p) => Object(obj); _ = Eval(source); Called(p.GetSetter(), node.Location, [])
+            | TExpr.StaticPropertyRef(_, p) => _ = Eval(source); Called(p.GetSetter(), node.Location, [])
+            | TExpr.StaticRef => _ = Eval(source)
+            | TExpr.FieldMember(obj, _) => Object(obj); _ = Eval(source)
+            | TExpr.ArrayIndexer(obj, args) =>
+              Object(obj); foreach (a in args) _ = Eval(a);
+              _ = Eval(source);
+              MayStop(null, node.Location)
+            | _ => foreach (c in TypedProofExport.Children(plain)) when (c != null) _ = Eval(c); _ = Eval(source); Called(null, node.Location, [])
+          }
+        | field =>
+          def obj = match (plain) { | TExpr.FieldMember(obj, _) | TExpr.PropertyMember(obj, _) => obj | _ => null };
+          when (obj != null) Object(obj);
+          def value = Stored(source, field.GetMemType().Fix());
+          _ = visited.Add(plain);
+          unless (now.Dead) Write(if (obj == null) This else KeyOf(obj), field.Name, value, Shown(node, target))
+      }
+    }
+    Shown(node : TExpr, target : TExpr) : Location
+    { if (node.Location.IsSourceAvailable) node.Location else if (target.Location.IsSourceAvailable) target.Location else method.Location }
+
+    /// The arguments of a call; what is passed by reference may have any value after it.
+    Arguments(parms : list[Parm]) : void { foreach (p in parms) if (p.kind == ParmKind.Out) () else _ = Eval(p.expr) }
+    After(parms : list[Parm], at : Location) : void
+    {
+      foreach (p when p.kind != ParmKind.Normal in parms)
+      {
+        def plain = TypedProofExport.Plain(p.expr);
+        match (Place(plain, true))
+        {
+          | null => match (plain) { | TExpr.LocalRef(l) => _ = now.Locals.Remove(l); when (now.Key != null && now.Key.Equals(l)) { now.Key = null; now.Fields = SCG.Dictionary() } | _ => () }
+          | field =>
+            _ = visited.Add(plain);
+            def obj = match (plain) { | TExpr.FieldMember(obj, _) | TExpr.PropertyMember(obj, _) => obj | _ => null };
+            unless (now.Dead)
+            {
+              Write(if (obj == null) This else KeyOf(obj), field.Name, Fresh(field.GetMemType().Fix(), FieldName(field.Name)), at);
+              Check("when it is passed by reference: the callee may give it any value", at)
+            }
+        }
+      }
+    }
+
+    Call(node : TExpr, func : TExpr, parms : list[Parm]) : Value
+    {
+      def ty = node.Type.Fix();
+      def plain = TypedProofExport.Plain(func);
+      def operands = parms.Map(p => p.expr);
+      def op = TypedProofExport.Reader.Operator(func);
+      match (plain)
+      {
+        | _ when op != null =>
+          match (operands)
+          {
+            | [a] when op == "bool.!" => Value.Truth(Not(Condition(a)))
+            | [a, b] when (op.StartsWith("==") || op.StartsWith("!=")) && TypedProofExport.Reader.ScalarRange(TypedProofExport.Plain(a).Type.Fix()).IsNone =>
+              def (x, y) = (Eval(a), Eval(b));
+              def equal = match ((x, y))
+              {
+                | (Value.Truth(s), Value.Truth(t)) => Either([Both([s, t]), Both([Not(s), Not(t)])])
+                | (Value.Ref(s), Value.Ref(t)) when s == "(-1)" || t == "(-1)" => "(" + s + " = " + t + ")"
+                | _ when reading => throw System.NotSupportedException("it compares values that are not numbers, conditions or null")
+                | _ => Unknown().Text
+              }
+              Value.Truth(if (op.StartsWith("==")) equal else Not(equal))
+            | _ => Computed(node, operands)
+          }
+        // (leaving a block)
+        | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) when blocks.Contains(l) =>
+          def value = match (operands) { | [a] => Stored(a, TypedProofExport.Plain(a).Type.Fix()) | _ => foreach (a in operands) _ = Eval(a); Value.Other() }
+          if (leaving.ContainsKey(l)) { unless (now.Dead) leaving[l].Add((now.Copy(), value)) }
+          else Check("where the code leaves the loop or function", node.Location);
+          now.Dead = true;
+          Value.Other()
+        | TExpr.LocalFunRef(l, _) =>
+          Arguments(parms);
+          if (reading) throw System.NotSupportedException("it calls a function")
+          else if (now.Building && clean.Contains(l)) Ran()
+          else { now.Building = false; Check("where a loop or a local function runs", node.Location); Ran() }
+          After(parms, node.Location);
+          Fresh(ty)
+        | TExpr.MethodRef(obj, getter, _, _) when getter.Name == "get_Length" && operands.IsEmpty && HasLength(TypedProofExport.Plain(obj).Type.Fix()) => LengthOf(obj, node.Location)
+        | TExpr.MethodRef(obj, m, _, _) =>
+          def own = IsSelf(obj) || TypedProofExport.Plain(obj) is TExpr.Base;
+          when (own && !isStatic) now.Building = false;
+          Object(obj);
+          Arguments(parms);
+          Called(m, node.Location, operands);
+          After(parms, node.Location);
+          Fresh(ty)
+        | TExpr.Base(ctor) =>
+          Arguments(parms);
+          when (!isStatic && now.Building)
+          {
+            if (ctor.DeclaringType.Equals(owner)) { now.Building = false; now.Dirty = false; now.Side.Clear(); Open(This) }
+            else unless (ctor.DeclaringType.FullName == "System.Object" || ctor.DeclaringType.FullName == "System.ValueType")
+            {
+              // (a base constructor may call what this class overrides, and may keep the object)
+              when (SCG.List(kept.Of.Keys).Exists(m => m.DeclaringType.Equals(owner) && !m.IsStatic && m.Attributes %&& NemerleModifiers.Override))
+              { now.Building = false; Check("where the base class's constructor runs, which may call this class's overrides", node.Location) }
+              now.Building = false;
+              now.Dirty = true
+            }
+          }
+          Value.Other()
+        // (`==' and `!=' that a type declares, as String does: only the comparison with null is read)
+        | TExpr.StaticRef(_, m is IMethod, _) when (m.Name == "op_Equality" || m.Name == "op_Inequality") && m.DeclaringType.FullName == "System.String" && operands.Length == 2 =>
+          def (x, y) = match (operands) { | [a, b] => (Eval(a), Eval(b)) | _ => (Value.Other(), Value.Other()) }
+          def equal = match ((x, y))
+          {
+            | (Value.Ref(s), Value.Ref(t)) when s == "(-1)" || t == "(-1)" => "(" + s + " = " + t + ")"
+            | _ when reading => throw System.NotSupportedException("it compares two strings: only the comparison with null is read")
+            | _ => Unknown().Text
+          }
+          Value.Truth(if (m.Name == "op_Equality") equal else Not(equal))
+        | TExpr.StaticRef(_, m is IMethod, _) =>
+          Arguments(parms);
+          Called(m, node.Location, operands);
+          After(parms, node.Location);
+          if (m.IsConstructor) { def v = Name(null); Assume("0 ≤ " + v); Value.Ref(v) } else Fresh(ty)
+        | _ =>
+          _ = Eval(func);
+          Arguments(parms);
+          Called(null, node.Location, operands);
+          After(parms, node.Location);
+          Fresh(ty)
+      }
+    }
+
+    /// When a pattern matches this value; its names get theirs.
+    Matches(pattern : Pattern, value : Value) : string
+    {
+      match ((pattern, value))
+      {
+      | (Pattern.Wildcard, _) => "True"
+      | (Pattern.As(inner, l), _) =>
+        def when_ = Matches(inner, value);
+        unless (value is Value.Other) now.Locals[l] = value;
+        when_
+      | (Pattern.Literal(Literal.Integer(n, negative, _)), Value.Num(t)) => "(" + t + " = " + (if (negative) "(-" + n.ToString() + ")" else n.ToString()) + ")"
+      | (Pattern.Literal(Literal.Bool(b)), Value.Truth(t)) => if (b) t else Not(t)
+      | (Pattern.Tuple(patterns), Value.Many(parts)) when patterns.Length == parts.Length => Both(patterns.Zip(parts).Map((p, v) => Matches(p, v)))
+      | (Pattern.Literal(Literal.Null), Value.Ref(t)) => "(" + t + " = (-1))"
+      | (Pattern.HasType, Value.Ref(t)) => Both([Unknown().Text, "(0 ≤ " + t + ")"])
+      | _ => Unknown().Text
+      }
+    }
+
+    /// Whether some case always applies (a last case for everything, or every option of a variant).
+    static Complete(scrutinee : TExpr, cases : list[Match_case]) : bool
+    {
+      def anything(p : Pattern) : bool { | Pattern.Wildcard => true | Pattern.As(inner, _) => anything(inner) | Pattern.Tuple(parts) => parts.ForAll(anything) | Pattern.Record(parts) => parts.ForAll((_, p) => anything(p)) | _ => false }
+      def bare(p : Pattern) : Pattern { | Pattern.As(inner, _) => bare(inner) | p => p }
+      def always = cases.FoldRight([], (c, rest) => c.patterns.Filter((_, guard, _) => TypedProofExport.IsTrue(guard)).Map((p, _, _) => bare(p)) + rest);
+      always.Exists(anything) || match (TypedProofExport.Plain(scrutinee).Type.Fix())
+      {
+        | FixedType.Class(info, _) =>
+          match (info.GetTydecl())
+          {
+            | TypeDeclaration.Variant(options) =>
+              options.ForAll(o => always.Exists(p => match (p) { | Pattern.Application(name, arg) => name.Equals(o) && anything(arg) | _ => false }))
+            | _ => info.FullName == "System.Boolean" && [true, false].ForAll(b => always.Exists(p => match (p) { | Pattern.Literal(Literal.Bool(x)) => x == b | _ => false }))
+          }
+        | _ => false
+      }
+    }
+
+    Cases(node : TExpr, scrutinee : TExpr, cases : list[Match_case]) : Value
+    {
+      def ty = node.Type.Fix();
+      def value = Eval(scrutinee);
+      def since = now.Facts;
+      mutable arms = [];
+      // (when the code comes to the case at hand)
+      mutable coming = "True";
+      foreach (case in cases)
+      {
+        mutable ways = [];
+        foreach ((pattern, guard, assigns) in case.patterns)
+        {
+          def before = now.Copy();
+          def fits_ = Matches(pattern, value);
+          def facts = now.Facts;
+          def next = before;
+          next.Facts = facts;
+          Assume(fits_);
+          foreach ((l, e) in assigns) now.Locals[l] = Stored(e, l.Type.Fix());
+          def applies = if (TypedProofExport.IsTrue(guard)) fits_
+            else
+            {
+              def g = Condition(guard);
+              def failed = now.Copy();
+              Assume(g);
+              def matched = now;
+              // (the next case is tried after the guard too)
+              now = failed; Assume(Not(g)); def failed = now;
+              now = next; Assume(Not(fits_)); def skipped = now;
+              _ = Join(facts, [(skipped, Value.Other(), null), (failed, Value.Other(), null)], FixedType.Void());
+              ways ::= (matched, Both([coming, fits_, g]));
+              null
+            }
+          if (applies != null)
+          {
+            ways ::= (now, Both([coming, fits_]));
+            coming = Both([coming, Not(fits_)]);
+            now = next;
+            Assume(Not(fits_))
+          }
+          else { def (_, when_) = ways.Head; coming = Both([coming, Not(when_)]) }
+        }
+        def rest = now;
+        match (ways)
+        {
+          | [(s, when_)] => now = s; def v = Stored(case.body, ty); arms ::= (now, v, when_)
+          | _ =>
+            _ = Join(since, ways.Map((s, _) => (s, Value.Other(), null)), FixedType.Void());
+            def v = Stored(case.body, ty);
+            arms ::= (now, v, Either(ways.Map((_, w) => w)))
+        }
+        now = rest
+      }
+      unless (Complete(scrutinee, cases) || now.Dead) MayStop(null, node.Location);
+      def conditions = arms.ForAll((_, _, c) => c.Length < 1500);
+      Join(since, arms.Rev().Map((s, v, c) => (s, v, if (conditions) c else null)), ty)
+    }
+
+    /// Where an exception may have come from anywhere in the code before: the fact held there.
+    Handler(before : State) : State
+    {
+      def s = before.Copy();
+      foreach (l in SCG.List(s.Locals.Keys)) when (l.IsMutable) _ = s.Locals.Remove(l);
+      def current = now;
+      now = s;
+      now.Side.Clear();
+      when (now.Key != null)
+        if (now.Building)
+        {
+          def values = SCG.Dictionary();
+          foreach (pair in fields) values[pair.Key] = Fresh(pair.Value.GetMemType().Fix(), FieldName(pair.Key));
+          now.Fields = values;
+          now.Dirty = true
+        }
+        else if (now.Key is LocalValue) { now.Key = null; now.Fields = SCG.Dictionary(); now.Dirty = false }
+        else Open(now.Key);
+      now = current;
+      s
+    }
+
+    /// A local function's code: run at some later time, from a state where every fact holds.
+    Function(header : TFunHeader) : void
+    {
+      match (header.body)
+      {
+        | FunBody.Typed(e) =>
+          def (outer, outerLeaving) = (now, leaving);
+          def s = State();
+          s.Facts = outer.Facts;
+          s.Dead = outer.Dead;
+          foreach (pair in outer.Locals) unless (pair.Key.IsMutable) s.Locals[pair.Key] = pair.Value;
+          def mine = outer.Building && clean.Contains(header.Declaration);
+          now = s;
+          leaving = SCG.Dictionary();
+          when (isStatic || !method.IsStatic && InClass(method.DeclaringType)) Open(This);
+          when (mine) { now.Building = true; now.Dirty = true }
+          _ = Eval(e);
+          Check("where the loop or local function ends", e.Location);
+          now = outer; leaving = outerLeaving;
+          // (from here on it may run whenever something else does)
+          unless (mine || clean.Contains(header.Declaration)) now.Building = false
+        | _ => now.Building = false
+      }
+    }
+
+    Eval(node : TExpr) : Value
+    {
+      def plain = TypedProofExport.Plain(node);
+      match (plain)
+      {
+        | null => Value.Other()
+        | _ when TypedProofExport.Tag(plain) != null => Eval(TypedProofExport.Inside(plain))
+        | TExpr.Literal(Literal.Bool(b)) => Value.Truth(if (b) "True" else "False")
+        | TExpr.Literal(Literal.Null) => Value.Ref("(-1)")
+        | TExpr.Literal(Literal.String(s)) => Value.Ref(s.Length.ToString())
+        | TExpr.Literal(Literal.Void) => Value.Other()
+        | TExpr.Literal(Literal.Integer) | TExpr.Literal(Literal.Float) | TExpr.Literal(Literal.Double)
+          when TypedProofExport.Reader.ScalarRange(plain.Type.Fix()).IsSome => Computed(plain, [])
+        | TExpr.Literal => if (reading) Value.Other() else Fresh(plain.Type.Fix())
+        | TExpr.DefaultValue | TExpr.ImplicitValueTypeCtor => Default(plain.Type.Fix())
+        | e when IsSelf(e) =>
+          when (!isStatic) now.Building = false;
+          def v = Name(null); Assume("0 ≤ " + v); Value.Ref(v)
+        | TExpr.LocalRef(l) =>
+          mutable value;
+          if (now.Locals.TryGetValue(l, out value)) value
+          else if (reading) throw System.NotSupportedException("it uses `" + l.Name + "'")
+          else { def unknown = Fresh(l.Type.Fix(), if (l.Name.StartsWith("_N_")) null else l.Name); now.Locals[l] = unknown; unknown }
+        | TExpr.LocalFunRef | TExpr.TypeOf | TExpr.OpCode | TExpr.MethodOf | TExpr.CtorOf | TExpr.FieldOf => Value.Other()
+        | TExpr.FieldMember(obj, f) when Tracked(f) => Object(obj); Read(KeyOf(obj), f.Name, node.Location)
+        | TExpr.FieldMember(obj, _) =>
+          when (reading) throw System.NotSupportedException("it looks into another object");
+          Object(obj); Fresh(plain.Type.Fix())
+        | TExpr.StaticRef(_, f is IField, _) when Tracked(f) => Read(This, f.Name, node.Location)
+        | TExpr.StaticRef(_, _ is IField, _) | TExpr.ConstantObjectRef when TypedProofExport.Reader.ScalarRange(plain.Type.Fix()).IsSome && Known(plain) => Computed(plain, [])
+        | TExpr.StaticRef | TExpr.ConstantObjectRef => if (reading) throw System.NotSupportedException("it uses something other than the fields") else Fresh(plain.Type.Fix())
+        | TExpr.MethodRef(obj, _, _, _) => _ = Eval(obj); Value.Other()
+        | TExpr.PropertyMember(obj, p) when p.Name == "Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix()) => LengthOf(obj, node.Location)
+        | TExpr.PropertyMember(obj, p) => Getter(node, obj, p.GetGetter(), plain.Type.Fix())
+        | TExpr.StaticPropertyRef(_, p) => Getter(node, null, p.GetGetter(), plain.Type.Fix())
+        | TExpr.Call(func, parms, _) => Call(plain, func, parms)
+        | TExpr.Assign(target, source) => Assign(node, target, source); Value.Other()
+        | TExpr.MultipleAssign(assigns) =>
+          def values = assigns.Map((l, e) => (l, Stored(e, l.Type.Fix())));
+          foreach ((l, v) in values) now.Locals[l] = v;
+          Value.Other()
+        | TExpr.DefValIn(l, value, body) =>
+          // (another name of the same object, for as long as it lives)
+          when (!l.IsMutable)
+            match (KeyOf(value))
+            {
+              | known is LocalValue => when (!known.IsMutable) aliases[l] = known
+              | known => when (ReferenceEquals(known, This)) aliases[l] = This
+            }
+          now.Locals[l] = Stored(value, l.Type.Fix());
+          Eval(body)
+        | TExpr.Sequence(first, second) => _ = Eval(first); Eval(second)
+        | TExpr.DefFunctionsIn(functions, body) => foreach (f in functions) Function(f); Eval(body)
+        | TExpr.If(condition, yes, no, _, _) => def ty = plain.Type.Fix(); Two(Condition(condition), () => Stored(yes, ty), () => Stored(no, ty), ty)
+        | TExpr.Match(scrutinee, cases) =>
+          match (TypedProofExport.Branch(plain))
+          {
+            | Some((condition, yes, no)) => def ty = plain.Type.Fix(); Two(Condition(condition), () => Stored(yes, ty), () => Stored(no, ty), ty)
+            | _ when reading => throw System.NotSupportedException("it holds a `match'")
+            | _ => Cases(plain, scrutinee, cases)
+          }
+        | TExpr.Block(exit, body) =>
+          def ty = plain.Type.Fix();
+          def since = now.Facts;
+          def exits = SCG.List();
+          leaving[exit] = exits;
+          def before = now.Copy();
+          def value = Stored(body, ty);
+          _ = leaving.Remove(exit);
+          mutable arms = [(now, value, null)];
+          foreach ((s, v) in exits) arms ::= (s, v, null);
+          // (a loop's body may leave it too)
+          when (LeftFromInside(exit, body)) { def s = Handler(before); arms ::= (s, Value.Other(), null) }
+          Join(since, arms.Rev(), ty)
+        | TExpr.Throw(e) =>
+          when (e != null) _ = Eval(e);
+          Check("where this exception is thrown", node.Location);
+          now.Dead = true;
+          Value.Other()
+        | TExpr.Try(body, cases) =>
+          def ty = plain.Type.Fix();
+          def since = now.Facts;
+          def before = now.Copy();
+          def value = Stored(body, ty);
+          mutable arms = [(now, value, null)];
+          foreach (case in cases)
+          {
+            now = before.Copy();
+            now = Handler(now);
+            def handler = match (case) { | Try_case.Fault(h) => h | Try_case.Catch(_, h) => h | Try_case.Filter(_, f, h) => _ = Eval(f); h }
+            def v = Stored(handler, ty);
+            when (case is Try_case.Fault) now.Dead = true;
+            arms ::= (now, v, null)
+          }
+          Join(since, arms.Rev(), ty)
+        | TExpr.TryFinally(body, last) =>
+          def before = now.Copy();
+          def value = Stored(body, plain.Type.Fix());
+          def after = now;
+          now = Handler(before);
+          _ = Eval(last);
+          Check("where the `finally' ends", last.Location);
+          now = after;
+          _ = Eval(last);
+          value
+        | TExpr.TypeConversion(inner, target, kind, _) =>
+          def (from, to) = (TypedProofExport.Plain(inner).Type.Fix(), target.Fix());
+          def isNumber(t) { TypedProofExport.Reader.ScalarRange(t).IsSome }
+          if (to.Equals(FixedType.Void())) { _ = Eval(inner); Value.Other() }
+          else if (isNumber(from) && isNumber(to)) Computed(plain, [inner])
+          else match (kind)
+          {
+            | ConversionKind.MethodCall(StaticRef(_, m, _)) => _ = Eval(inner); Called(match (m) { | m is IMethod => m | _ => null }, node.Location, []); Fresh(to)
+            | _ =>
+              def value = Eval(inner);
+              if (from.Equals(to)) value
+              else match (value)
+              {
+                | Value.Ref when IsReference(from) && IsReference(to) => unless (kind is ConversionKind.UpCast || kind is ConversionKind.Nop) MayStop(null, node.Location); value
+                | _ when reading => throw System.NotSupportedException("it converts a value the prover cannot read")
+                | _ => unless (kind is ConversionKind.UpCast || kind is ConversionKind.Boxing) MayStop(null, node.Location); Fresh(to)
+              }
+          }
+        | TExpr.HasType(e, _) => _ = Eval(e); if (reading) throw System.NotSupportedException("it asks for a type") else Unknown()
+        | TExpr.Tuple(parts) => Value.Many(parts.Map(p => Stored(p, TypedProofExport.Plain(p).Type.Fix())))
+        | TExpr.TupleIndexer(obj, at, _) =>
+          match (Eval(obj))
+          {
+            | Value.Many(parts) when at < parts.Length => match (parts.Nth(at)) { | Value.Other => Fresh(plain.Type.Fix()) | part => part }
+            | _ => if (reading) Value.Other() else Fresh(plain.Type.Fix())
+          }
+        | TExpr.Array(items, dimensions) =>
+          foreach (i in items) _ = Eval(i);
+          match (dimensions.Map(Eval))
+          {
+            | [Value.Num(t)] => MayStop("(0 ≤ " + t + ")", node.Location); Value.Ref(t)
+            | _ => MayStop(null, node.Location); def v = Name(null); Assume("0 ≤ " + v); Value.Ref(v)
+          }
+        | TExpr.ArrayIndexer(obj, [index]) =>
+          def items = Eval(obj);
+          def at = Eval(index);
+          match ((items, at))
+          {
+            | (Value.Ref(n), Value.Num(i)) => MayStop("(0 ≤ " + i + " ∧ " + i + " < " + n + ")", node.Location)
+            | _ => MayStop(null, node.Location)
+          }
+          if (reading) throw System.NotSupportedException("it reads an element of an array, which can change without the field") else Fresh(plain.Type.Fix())
+        | _ when reading => throw System.NotSupportedException("the prover cannot read `" + plain.ToString() + "'")
+        | _ =>
+          // (anything else: its parts in order, then as a call of unknown code)
+          foreach (c in TypedProofExport.Children(plain)) when (c != null) _ = Eval(c);
+          Called(null, node.Location, []);
+          Fresh(plain.Type.Fix())
+      }
+    }
+
+    static Known(node : TExpr) : bool
+    {
+      match (node)
+      {
+        | TExpr.StaticRef(_, f is IField, _) | TExpr.ConstantObjectRef(_, f) => TypedProofExport.Reader.FloatConstant(f).IsSome
+        | _ => false
+      }
+    }
+
+    static LeftFromInside(exit : LocalValue, body : TExpr) : bool
+    {
+      mutable found = false;
+      def inside(e : TExpr) : void
+      {
+        ExprWalker().Walk(e, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) => when (l.Equals(exit)) found = true
+          | _ => ()
+        })
+      }
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.DefFunctionsIn(functions, _) => foreach (f in functions) match (f.body) { | FunBody.Typed(e) => inside(e) | _ => found = true }
+        | _ => ()
+      });
+      found
+    }
+  }
+}

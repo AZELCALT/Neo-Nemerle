@@ -1592,13 +1592,46 @@ Clamp(n : int) : int
 System.Console.WriteLine(Clamp(-5));
 ```
 
+In a class, a `fact` is about the fields of every object of it. It holds whenever other
+code can look at the object: a constructor must establish it, and a method may break it
+only until its next call, its end or a point where it can stop with an exception:
+
+```nemerle
+public class Tank
+{
+  mutable level : int;
+  size : int;
+  fact { 0 <= level && level <= size }
+
+  public this(size : int) { this.size = if (size < 0) 0 else size }
+  public Fill(n : int) : void { when (n >= 0 && n <= size - level) level = level + n }
+  public Level : int { get { level } }
+}
+
+def tank = Tank(10);
+tank.Fill(7);
+tank.Fill(7);
+System.Console.WriteLine(tank.Level);
+```
+
+```text
+7
+```
+
+Without the test in `Fill`, the assignment is an error that names values which break the
+fact. The whole program is read for this, so it does not matter which file a write is in.
+A library must not let its users write such a field: give it a property with a private
+setter.
+
+At the top level of a file, a `fact` is about the file's variables in the same way, from
+the values they start with.
+
 An `assume` is a claim to test. One that some input breaks is an error; one that is
 neither broken nor proved is kept as a check when the program runs, and the report
 of every proof that uses it says `Proved, assuming`.
 
 A statement the prover cannot read, such as one inside a lambda, is an error, never
-skipped. A `property` or an `assume` may stand in a method, in a class or in a file;
-a `fact` stands in a method. `fact`, `property` and `assume` stay ordinary names
+skipped. Each of the three may stand in a method, in a class or in a file. `fact`, `property` and `assume` stay ordinary names
 everywhere else: `fact(5)` is a call.
 
 ## Values of several types

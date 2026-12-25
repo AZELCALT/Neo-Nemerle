@@ -13,6 +13,7 @@ import tempfile
 p = argparse.ArgumentParser()
 p.add_argument('--toolchain', type=pathlib.Path, required=True)
 p.add_argument('--lean', help='a Lean 4 executable: cross-check the reports (optional)')
+p.add_argument('--only', help='run only the cases whose names start with these (with commas)')
 a = p.parse_args()
 tc = a.toolchain.resolve()
 work = pathlib.Path(tempfile.mkdtemp(prefix='nemerle-claims-'))
@@ -21,6 +22,39 @@ failed = []
 
 SUM = 'Sum(n : int) : int { if (n <= 0) 0 else n + Sum(n - 1) }\n'
 DOUBLE = 'Double(x : int) : int { x + x }\nHalf(x : int) : int { x / 2 }\n'
+STACK = '''public class Stack
+{
+  items : array[int];
+  mutable count : int;
+  fact { items != null && 0 <= count && count <= items.Length }
+  public this(size : int) { items = array(if (size < 0) 0 else size) }
+  public Push(x : int) : bool { if (count < items.Length) { items[count] = x; count++; true } else false }
+  public Pop() : int { if (count > 0) { count--; items[count] } else 0 }
+}
+Run() : void { def s = Stack(2); _ = s.Push(4); _ = s.Push(5); System.Console.WriteLine(if (!s.Push(6) && s.Pop() == 5) "ran" else "no") }
+Run();
+'''
+PAIR = '''public class P
+{
+  mutable lo : int; mutable hi : int; mutable other : P;
+  fact { lo <= hi }
+  public Set(a : int, b : int) : void { when (a <= b) { %s } }
+  static Look(p : P) : void { System.Console.WriteLine(p.lo) }%s
+  public Other(p : P) : void { other = p }
+}
+Run() : void { System.Console.WriteLine("ran") }
+Run();
+'''
+BOX = '''using Nemerle.Imperative;
+using System.Collections.Generic;
+public class A
+{
+  public mutable lo : int; public mutable hi : int;
+  fact { lo <= hi }
+  Look() : void { System.Console.WriteLine(lo) }
+  %s
+}
+%s'''
 RUN = 'Run() : void { System.Console.WriteLine("ran") }\nRun();\n'
 
 # (name, source, expected): None compiles and runs; a list must all be in the error
@@ -117,7 +151,97 @@ CASES = [
     ('float-array', 'F(a : array[float], i : int) : float { if (i >= 0 && i < a.Length) { def v = a[i]; if (v >= 0.0f && v <= 1.0f) { fact { v + 1.0f <= 2.0f } v } else 0.0f } else 0.0f }\n' + RUN, None),
     ('unchecked-long', 'using Nemerle.Imperative;\nW(n : long) : long { unchecked { n + 1L } }\nproperty { W(x) > x || x == 9223372036854775807L }\n' + RUN, None),
     ('no-effects', 'public mutable c : int = 0;\nNext() : int { c = c + 1; c }\nproperty { Next() == Next() }\n' + RUN, ['main.n:3:', 'cannot look into']),
-    ('no-class-fact-yet', 'public class A { public mutable B : int; fact { B >= 0 } }\n' + RUN, ['whole class or file is not supported yet']),
+    # fact in a class: every object keeps it, whenever other code can see it
+    ('class-fact', STACK, None),
+    ('class-default', 'public class A { mutable b : int; fact { b >= 0 }\n public Up() : void { when (b < 100) b = b + 1 } }\n' + RUN, None),
+    ('class-default-false', 'public class A { mutable b : int; fact { b > 0 }\n public Get() : int { b } }\n' + RUN, ['main.n:1:', 'may break the fact `b > 0']),
+    ('class-initializer', 'public class A { mutable b : int = 3; fact { b > 0 }\n public Up() : void { when (b < 100) b++ } }\n' + RUN, None),
+    ('class-initializer-false', 'public class A { mutable b : int = 0 - 3; fact { b > 0 }\n public Get() : int { b } }\n' + RUN, ['may break the fact']),
+    ('class-write', 'public class A { mutable b : int; fact { b >= 0 }\n public Set(n : int) : void {\n  b = n\n } }\n' + RUN, ['main.n:3:', 'may break the fact `b >= 0', 'n = -1']),
+    ('class-write-guarded', 'public class A { mutable b : int; fact { b >= 0 }\n public Set(n : int) : void { if (n < 0) b = 0 else b = n } }\n' + RUN, None),
+    ('class-between', PAIR % ('lo = a; hi = b', ''), None),
+    ('class-call-between', PAIR % ('lo = a; Look(this); hi = b', ''), ['may break the fact', '`Look\' is called']),
+    ('class-throw-between', PAIR % ('lo = a; when (b == 7) throw System.Exception("no"); hi = b', ''), ['may break the fact `lo <= hi']),
+    ('class-stop-between', PAIR % ('lo = a; hi = a + (b - a)', ''), ['may break the fact', 'may stop']),
+    ('class-return-between', 'using Nemerle.Imperative;\n' + PAIR % ('lo = a; when (b == 7) return; hi = b', ''), ['may break the fact']),
+    ('class-caught', PAIR % ('try { lo = a; hi = b / (a - 3) } catch { | _ is System.Exception => () }', ''), ['may break the fact']),
+    ('class-finally', PAIR % ('try { Look(this) } finally { lo = a; hi = b }', ''), None),
+    ('class-loop', 'public class A { mutable b : int; fact { b >= 0 && b <= 100 }\n public Up(n : int) : void { mutable i = 0; while (i < n) { when (b < 100) b++; i++ } } }\n' + RUN, None),
+    ('class-loop-false', 'public class A { mutable b : int; fact { b >= 0 && b <= 100 }\n public Up(n : int) : void { mutable i = 0; while (i < n) { b++; i++ } } }\n' + RUN, ['may break the fact']),
+    ('class-lambda', 'public class A { mutable b : int; fact { b >= 0 }\n public Up(n : int) : void -> void { () => { b = n } } }\n' + RUN, ['may break the fact']),
+    ('class-outside', 'public class A { public mutable B : int; fact { B >= 0 } }\nPoke(a : A, n : int) : void {\n  a.B = n\n}\n' + RUN, ['main.n:3:', 'may break the fact']),
+    ('class-outside-guarded', 'public class A { public mutable B : int; fact { B >= 0 } }\nPoke(a : A, n : int) : void { when (n >= 0) a.B = n }\nDrop(a : A) : void { when (a.B > 0) a.B = a.B - 1 }\n' + RUN, None),
+    ('class-two-objects', PAIR % ('def o = other; lo = a; o.lo = 0 - 5; hi = b', ''), ['may break the fact']),
+    ('class-same-object', 'public class A { public mutable Lo : int; public mutable Hi : int; fact { Lo <= Hi } }\nF(a : A, b : A) : void {\n  def h = b.Hi;\n  a.Hi = a.Lo;\n  b.Lo = h;\n}\n' + RUN, ['main.n:5:', 'may break the fact']),
+    ('class-ref', 'public class A { mutable b : int; fact { b >= 0 }\n static Set(x : ref int) : void { x = 0 - 1 }\n public Go() : void { Set(ref b) } }\n' + RUN, ['main.n:3:', 'by reference']),
+    ('class-private-setter', 'public class A { public B : int { get; private set; }\n fact { B >= 0 }\n public Set(n : int) : void { when (n > 0) B = n } }\n' + RUN, None),
+    ('class-private-setter-false', 'public class A { public B : int { get; private set; }\n fact { B >= 0 }\n public Set(n : int) : void { B = n } }\n' + RUN, ['main.n:3:', 'may break the fact']),
+    ('class-public-setter', 'public class A { public B : int { get; set; }\n fact { B >= 0 }\n}\n' + RUN, ['may break the fact']),
+    ('class-subclass', 'public class A { protected mutable b : int; fact { b >= 0 } }\npublic class C : A { public Set(n : int) : void {\n  b = n\n} }\n' + RUN, ['main.n:3:', 'may break the fact']),
+    ('class-constructor-escape', 'public class A { mutable b : int; fact { b > 0 }\n public this() { Look(this); b = 1 }\n static Look(a : A) : void { System.Console.WriteLine(a.b) } }\n' + RUN, ['may break the fact', '`Look\' is called']),
+    ('class-constructor-loop', 'public class A { mutable b : int; fact { b > 0 }\n public this(n : int) { mutable s = 0; foreach (i in [1, 2, n]) s = if (i > s) i else s; b = if (s > 0) s else 1 } }\n' + RUN, None),
+    ('class-two-constructors', 'public class A { mutable b : int; fact { b > 0 }\n public this(n : int) { b = if (n > 0) n else 1 }\n public this() { this(4) }\n public Up() : void { when (b < 9) b++ } }\n' + RUN, None),
+    ('class-null', 'public class A { mutable s : string; fact { s != null }\n public this(t : string) { s = if (t == null) "" else t }\n public Size() : int { s.Length } }\n' + RUN, None),
+    ('class-null-false', 'public class A { mutable s : string; fact { s != null }\n public this(t : string) { s = t } }\n' + RUN, ['may break the fact']),
+    ('class-float', 'public class A { mutable r : double; fact { r >= 0.0 && r <= 1.0 }\n public Set(x : double) : void { when (x >= 0.0 && x <= 1.0) r = x } }\n' + RUN, None),
+    ('class-float-nan', 'public class A { mutable r : double; fact { r >= 0.0 }\n public Set(x : double) : void { r = if (x < 0.0) 0.0 else x } }\n' + RUN, ['main.n:2:', 'may break the fact']),
+    ('class-byte', 'using Nemerle.Imperative;\npublic class A { mutable r : byte; fact { r <= 200 }\n public Up() : void { when (r < 200) r = (r + 1) :> byte } }\n' + RUN, None),
+    ('class-static', 'public class A { static mutable q : int = 4; fact { q > 0 }\n public static Set(n : int) : void { when (n > 0) q = n } }\n' + RUN, None),
+    ('class-static-false', 'public class A { static mutable q : int = 4; fact { q > 0 }\n public static Set(n : int) : void { q = n } }\n' + RUN, ['main.n:2:', 'may break the fact']),
+    ('class-undefined-name', 'public class A { mutable b : int; fact { b >= z } }\n' + RUN, ["`z' is defined here"]),
+    ('class-other-object', 'public class A { mutable b : int; mutable a : A; fact { a.b >= 0 }\n public Set(n : int, x : A) : void { b = n; a = x } }\n' + RUN, ['cannot prove the fact']),
+    ('class-struct', 'public struct A { public mutable B : int; fact { B >= 0 } }\n' + RUN, ['cannot prove the fact', 'struct']),
+    # (every way a write, a call or an exit can hide)
+    ('class-no-me', BOX % ('public M(a : int) : void { def me = this; me.hi = 100; me.lo = a }', '') + RUN, ['the fact']),
+    ('class-no-me2', BOX % ('public M(a : int) : void { def me = this; lo = hi; me.lo = a; hi = 2147483647; me.hi = 0 }', '') + RUN, ['the fact']),
+    ('class-no-swap', BOX % ('public M() : void { lo <-> hi }', '') + RUN, ['the fact']),
+    ('class-no-tuple', BOX % ('public M(a : int, b : int) : void { (lo, hi) = (a, b) }', '') + RUN, ['the fact']),
+    ('class-no-plus', BOX % ('public M(a : int) : void { lo += a }', '') + RUN, ['the fact']),
+    ('class-no-lam', BOX % ('public M(a : int) : void { def f = () => { lo = a }; f() }', '') + RUN, ['the fact']),
+    ('class-no-lam2', BOX % ('Go(f : void -> void) : void { f() } public M(a : int) : void { when (a > 5) { hi = 1000; Go(() => lo = a) } }', '') + RUN, ['the fact']),
+    ('class-no-iter', BOX % ('public M(a : int, b : int) : IEnumerable[int] { when (a <= b) { lo = a; yield 1; hi = b } }', '') + RUN, ['the fact']),
+    ('class-no-foreach', BOX % ('', 'F(l : List[A], n : int) : void { foreach (x in l) x.lo = n }\n') + RUN, ['the fact']),
+    ('class-no-fold', BOX % ('', 'F(l : list[A], n : int) : void { l.Iter(x => x.lo = n) }\n') + RUN, ['the fact']),
+    ('class-no-guard', BOX % ('Bad(n : int) : bool { lo = n; true } public M(n : int) : void { match (n) { | 1 when Bad(n) => () | _ => () } }', '') + RUN, ['the fact']),
+    ('class-no-guard2', BOX % ('public M(n : int) : void { match (n) { | 1 when ({ lo = n; Look(); true }) => hi = n | _ => () } }', '') + RUN, ['the fact']),
+    ('class-no-break', BOX % ('public M(a : int, b : int) : void { when (a <= b) { while (true) { lo = a; when (b == 3) break; hi = b } } }', '') + RUN, ['the fact']),
+    ('class-no-finret', BOX % ('public M(a : int) : void { try { return } finally { lo = a } }', '') + RUN, ['the fact']),
+    ('class-no-rethrow', BOX % ('public M(a : int, b : int) : void { try { lo = a; throw System.Exception() } catch { | _ => () } }', '') + RUN, ['the fact']),
+    ('class-no-lock', BOX % ('public M(a : int) : void { lock (this) { lo = a } }', '') + RUN, ['the fact']),
+    ('class-no-using', BOX % ('public M(a : int) : void { using (System.IO.MemoryStream()) { lo = a } }', '') + RUN, ['the fact']),
+    ('class-no-async', BOX % ('public async M(a : int) : System.Threading.Tasks.Task { lo = a; await System.Threading.Tasks.Task.Delay(1); hi = 2147483647 }', '') + RUN, ['the fact']),
+    ('class-no-generic', 'public class G[T] { mutable n : int; mutable t : T; fact { n >= 0 }\n public M(a : int, x : T) : void { n = a; t = x } }\n' + RUN, ['the fact']),
+    ('class-no-generic2', 'public class G[T] { public mutable n : int; fact { n >= 0 } }\nF(g : G[string], a : int) : void { g.n = a }\n' + RUN, ['the fact']),
+    ('class-no-virtual', 'public class B { public this() { V() } public virtual V() : void { } }\npublic class A : B { mutable n : int; fact { n > 0 }\n public this() { base(); n = 1 } public override V() : void { System.Console.WriteLine(n) } }\n' + RUN, ['the fact']),
+    ('class-no-record', '[Record] public class A { mutable n : int; fact { n > 0 }\n public Get() : int { n } }\n' + RUN, ['the fact']),
+    ('class-no-ctor-catch', BOX % ('public this(a : int) { try { hi = 5; lo = 100 / a; hi = 100 } catch { | _ => () } }', '') + RUN, ['the fact']),
+    ('class-no-out', BOX % ('static O(x : out int) : void { x = 5 } public M() : void { O(out lo) }', '') + RUN, ['the fact']),
+    ('class-no-cond', BOX % ('public M(a : int) : void { hi = if (a > 0) { lo = a; Look(); a } else hi }', '') + RUN, ['the fact']),
+    ('class-no-order', BOX % ('Two() : int { Look(); 5 } public M() : void { lo = 5; hi = Two() }', '') + RUN, ['the fact']),
+    ('class-no-unchecked', BOX % ('public M() : void { unchecked { hi = hi + 1 } }', '') + RUN, ['the fact']),
+    ('class-no-static-other', 'mutable n : int = 1;\nfact { n > 0 }\npublic class K { public static Z(a : int) : void { n = a } }\n' + RUN, ['the fact']),
+    ('class-no-static-lam', 'mutable n : int = 1;\nfact { n > 0 }\nZ(a : int) : int -> void { x => n = x + a }\n' + RUN, ['the fact']),
+    ('class-no-arrow', BOX % ('public Lo : int { get { lo } set { lo = value } }', '') + RUN, ['the fact']),
+    ('class-no-nested', BOX % ('public class In { public M(x : A, n : int) : void { x.lo = n } }', '') + RUN, ['the fact']),
+    ('class-no-ternary-this', BOX % ('public M(o : A, n : int) : void { (if (n > 0) this else o).lo = n }', '') + RUN, ['the fact']),
+    ('class-no-delegate', BOX % ('public M(n : int) : void { hi = 0; def h = System.Action(() => lo = n); h.Invoke() }', '') + RUN, ['the fact']),
+    ('class-no-dispose', 'public class A : System.IDisposable { mutable n : int = 1; fact { n > 0 }\n public Dispose() : void { n = 0 } }\n' + RUN, ['the fact']),
+    ('class-meok', BOX % ('public M(a : int) : void { def me = this; when (a <= me.hi) { me.lo = a; hi = a } }', '') + RUN, None),
+    ('class-otherok', BOX % ('', 'F(p : A, q : A, n : int) : void { when (n <= p.hi) p.lo = n; when (n >= q.lo) q.hi = n }\n') + RUN, None),
+    ('class-swapok', BOX % ('public M() : void { when (lo == hi) lo <-> hi }', '') + RUN, None),
+    ('class-tupleok', BOX % ('public M(a : int, b : int) : void { when (a <= b) { (lo, hi) = (a, b) } }', '') + RUN, None),
+    ('class-genericok', 'public class G[T] { mutable n : int; mutable t : T; fact { n >= 0 }\n public M(a : int, x : T) : void { when (a > 0) n = a; t = x } }\n' + RUN, None),
+    ('class-lockok', BOX % ('public M(a : int) : void { lock (this) { when (a <= hi) lo = a } }', '') + RUN, None),
+    ('class-plusok', BOX % ('public M(a : int) : void { when (a > 0 && a <= hi - lo) lo += a }', '') + RUN, None),
+    ('class-recordok', 'using System.Collections.Generic;\n' + 'public class A { mutable n : int = 1; items : Dictionary[string, int] = Dictionary(); fact { n > 0 }\n public Get(s : string) : int { items[s] = n; n++; n } }\n' + RUN, None),
+    ('class-asyncok', BOX % ('public async M(a : int) : System.Threading.Tasks.Task { await System.Threading.Tasks.Task.Delay(1); when (a <= hi) lo = a }', '') + RUN, None),
+    ('class-iterok', BOX % ('public M(a : int, b : int) : IEnumerable[int] { when (a <= b) { lo = a; hi = b; yield 1 } }', '') + RUN, None),
+    # fact in a file: about its variables
+    ('file-fact', 'mutable total : int = 5;\nmutable cap : int = 10;\nfact { total <= cap }\nAdd(n : int) : void { when (n >= 0 && n <= cap - total) total = total + n }\n'
+     'Run() : void { Add(3); System.Console.WriteLine(if (total == 8) "ran" else "no") }\nRun();\n', None),
+    ('file-fact-false', 'mutable total : int = 5;\nfact { total >= 0 }\nAdd(n : int) : void {\n  total = n\n}\n' + RUN, ['main.n:4:', 'may break the fact']),
+    ('file-fact-start', 'mutable total : int = 0 - 5;\nfact { total >= 0 }\n' + RUN, ['may break the fact']),
+    ('file-fact-top-level', 'mutable total : int = 5;\nfact { total >= 0 }\nLook() : void { System.Console.WriteLine(total) }\ntotal = 0 - 1;\nLook();\ntotal = 2;\n' + RUN, ['main.n:4:', 'may break the fact']),
     # the words are names everywhere else
     ('words-are-names', 'fact(n : int) : int { if (n <= 1) 1 else n * fact(n - 1) }\nproperty(s : string) : string { s }\n'
      'Run() : void { def assume = 1; def fact2 = fact(5); System.Console.WriteLine(if (fact2 + assume == 121) property("ran") else "no") }\nRun();\n', None),
@@ -145,6 +269,8 @@ def attempt(case):
     return code, out, ran
 
 
+if a.only:
+    CASES = [c for c in CASES if c[0].startswith(tuple(a.only.split(',')))]
 # (each case is a compile of its own: several at once, reported in order)
 with concurrent.futures.ThreadPoolExecutor(max(1, min(4, (os.cpu_count() or 2) // 2))) as pool:
     results = list(pool.map(attempt, CASES))
@@ -155,6 +281,40 @@ for (name, source, expected), (code, out, ran) in zip(CASES, results):
         check(name, code == 0 and ran.returncode == 0 and ran.stdout.strip() == 'ran', out + (ran.stdout + ran.stderr if ran else ''))
     else:
         check(name, code != 0 and all(e in out for e in expected), out)
+
+if a.only and 'files' not in a.only:
+    raise SystemExit('Failed: ' + ', '.join(failed) if failed else 0)
+
+# (a fact over more than one file, and in a library)
+def several(name, files, *extra):
+    d = work / name; d.mkdir(exist_ok=True)
+    shutil.copy(tc / 'Nemerle.dll', d)
+    for f, text in files.items():
+        (d / f).write_text(text)
+    r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), *[str(d / f) for f in files], '-out:' + str(d / ('main.dll' if '-t:library' in extra else 'main.exe')),
+                        '-target-references:' + str(tc / 'references'), '-no-color', *extra], capture_output=True, text=True, timeout=300, cwd=d)
+    return r.returncode, r.stdout + r.stderr
+
+
+BANK = 'public class Account { public mutable Money : int; fact { Money >= 0 } }\npublic mutable total : int = 1;\nfact { total > 0 }\n'
+OPEN = 'public class A { public mutable B : int; fact { B >= 0 } }\n'
+KEPT = 'public class A { public B : int { get; private set; }\n fact { B >= 0 }\n public Set(n : int) : void { when (n > 0) B = n } }\n'
+GOOD = 'using bank;\nPay(a : Account, n : int) : void { when (n > 0) { a.Money = n; bank.total = n } }\n' + RUN
+BAD = 'using bank;\nPay(a : Account, n : int) : void {\n  a.Money = n;\n  bank.total = n\n}\n' + RUN
+for name, extra in (('files', []), ('files-parallel', ['-parallel']), ('files-incremental', ['-incremental:' + str(work / 'state')])):
+    code, out = several(name, {'main.n': GOOD, 'bank.n': BANK}, *extra)
+    check(name, code == 0, out)
+    code, out = several(name, {'main.n': BAD, 'bank.n': BANK}, *extra)
+    check(name + ': a write in another file', code != 0 and 'main.n:3:' in out and 'main.n:4:' in out and 'may break the fact' in out, out)
+    # (only the file with the fact changes)
+    code, out = several(name, {'main.n': GOOD, 'bank.n': BANK.replace('Money >= 0', 'Money >= 5')}, *extra)
+    check(name + ': a stronger fact', code != 0 and 'Money >= 5' in out, out)
+code, out = several('library-open', {'main.n': OPEN}, '-t:library')
+check('library-open', code != 0 and 'programs that use this library' in out, out)
+code, out = several('library-kept', {'main.n': KEPT}, '-t:library')
+check('library-kept', code == 0, out)
+code, out = several('class-report', {'main.n': KEPT + RUN}, '-prove:' + str(work / 'class-out'))
+check('class-report', code == 0 and '1 fact(s)' in out, out)
 
 # (the whole program unchecked)
 d, code, out = build('no-unchecked-program', 'W(n : int) : int { n + 1 }\nproperty { W(x) > x }\n' + RUN, '-checked-')
