@@ -211,6 +211,7 @@ suites = [
     ('region-effects', ['check-region-effects.py', '--toolchain', T]),
     ('borrow-holders', ['check-borrow-holders.py', '--toolchain', T]),
     ('slot-policies', ['check-slot-policies.py', '--toolchain', T]),
+    ('logic-races', ['check-logic-races.py', '--toolchain', T]),
     ('split-borrows', ['check-split-borrows.py', '--toolchain', T]),
     ('rule-parts', ['check-rule-parts.py', '--toolchain', T]),
     ('function-contracts', ['check-function-contracts.py', '--toolchain', T]),

@@ -897,7 +897,20 @@ acquires its current storage again. For example, `counter.Value =
 Next(counter.Value)` has a call between its read and write; another thread can
 update the counter during that call. Choose an explicit `lock (counter)` around
 the complete operation when its intent requires several calls to observe one
-state. Explicit locks use the same object monitors. Automatic protection is
+state.
+
+The compiler finds such operations itself. A check or read before a call and a
+write after it rely on no other thread writing that storage at the call. Every
+method's summary, which its DLL carries too, says what it writes and relies on
+through its parameters. Where a function runs on another thread (handed to
+`Thread`, `Task.Run`, `Parallel` and the like), each rely is held against what
+runs at the same time: the other started functions, the code that starts them
+from the first start on, and the same function when it may run more than once.
+When one of them writes that storage, it is a *logic race*. It is not a data
+race, since each access is locked, but the operation as a whole is not. A logic
+race is an error by default; `-logic-races:warning` makes it a warning and
+`-logic-races:off` turns the check off. An explicit `lock` around the operation,
+or storage that nothing else writes, keeps it quiet. Explicit locks use the same object monitors. Automatic protection is
 released on exceptional exits and physical async/iterator suspension; it does
 not infer transaction boundaries.
 

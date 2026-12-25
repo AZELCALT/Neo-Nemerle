@@ -509,6 +509,8 @@ sealed class Collector
   public PureCalls : SCG.HashSet[string] = SCG.HashSet();
   /// Each `throw' reached on some path: the path, and whether its facts can hold (false: it cannot run).
   public ThrowPaths : SCG.List[string * bool] = SCG.List();
+  /// Shared storage let go at a call: what, and the call (another thread may change it there).
+  public Releases : SCG.List[string * string] = SCG.List();
   /// The clauses of the handlers around what is being read, innermost first.
   mutable clauses : list[SCG.Dictionary[string, JsonElement]] = [];
   /// The states where an aborting clause ended the handled computation, found while reading an expression.
@@ -1014,6 +1016,9 @@ sealed class Collector
     _ = Dependencies.Add(summary.Key);
     def calleeArrays = callee.Strings("arrays");
     when (callee.VerifiedAssembly != null) Trace.Add("fact   using the verified summary from pinned DLL " + callee.VerifiedAssembly);
+    // (the arguments are read before the lock is let go; the callee sees the fields as they are after)
+    def arguments = current.Copy();
+    (facts, names) = Release(current, facts, names, calleeName);
     def entry = Bindings();
     foreach (pair in summary.Mapped) unless (calleeArrays.Contains(pair.Key)) entry.Set(Bindings.K("field", pair.Key), current[Bindings.K("field", pair.Value)]);
     foreach (key in SCG.List(entry.Keys)) entry.Set(Bindings.K("old_field", Bindings.Name(key)), entry[key]);
@@ -1029,7 +1034,7 @@ sealed class Collector
     unless (calleeParameters.Count == calleeRanges.Count) throw ProofError("zip() arguments have different lengths");
     for (mutable i = 0; i < calleeParameters.Count; i++)
     {
-      def value = CheckedExpression(summary.Arguments[calleeParameters[i]], current, facts, names, "argument_overflow");
+      def value = CheckedExpression(summary.Arguments[calleeParameters[i]], arguments, facts, names, "argument_overflow");
       entry.Set(calleeParameters[i], value);
       when (calleeRanges[i].ValueKind != JsonValueKind.Null && !Full(calleeRanges[i]))
       {
@@ -1110,7 +1115,41 @@ sealed class Collector
     def post = ProofEngine.Encode(callee["ensures"], after, SCG.List(), SCG.List(), []);
     facts = Plus(facts, post);
     Trace.Add("fact   " + post + " (postcondition from " + calleeName + ")");
+    (facts, names) = Release(current, facts, names, calleeName);
     (current, facts, names)
+  }
+
+  /// At a call the automatic lock is let go (before the callee runs and again after it returns), so what this method
+  /// knows about storage reached through a parameter that is not an exclusive borrow holds there only when no other
+  /// thread writes it. The proof keeps it and records the rely; where this method runs on several threads, the call
+  /// sites hold it against what runs at the same time (see stale_checks). Exclusive borrows (the caller's storage is
+  /// known to be exclusive), lists and variants (they never change) need nothing.
+  Release(current : Bindings, start : SCG.List[string], startNames : SCG.List[string], call : string) : SCG.List[string] * SCG.List[string]
+  {
+    when (method.Has("referenceModes"))
+    {
+      def modes = ProofEngine.ReferenceModes(method);
+      def placeholders = method.Strings("placeholders");
+      def lasting = method.Strings("lists");
+      when (method.Has("variants")) foreach (v in method["variants"].EnumerateArray()) lasting.Add(v[0].GetString());
+      def shared(parameter : string) : bool
+      {
+        mutable mode;
+        modes.TryGetValue(parameter, out mode) && !lasting.Contains(parameter) && (mode != "exclusive" || placeholders.Contains(parameter))
+      }
+      foreach (key in SCG.List(current.Keys))
+        when (Bindings.IsPair(key) && (Bindings.Kind(key) == "field" || Bindings.Kind(key) == "array") && shared(Receiver(Bindings.Name(key))))
+        {
+          def what = Bindings.Name(key);
+          unless (Releases.Exists((w, c) => w == what && c == call))
+          {
+            Releases.Add((what, call));
+            Trace.Add("fact   " + what + (if (Bindings.Kind(key) == "array") "[...]" else "") + " keeps its value at the call to " + call
+                      + " (relied on: the automatic lock is let go there; where this runs on several threads, the call sites check that nothing else writes it)");
+          }
+        }
+    }
+    (start, startNames)
   }
 
   static Receiver(path : string) : string { def dot = path.IndexOf('.'); if (dot < 0) path else path.Substring(0, dot) }
@@ -1403,6 +1442,7 @@ sealed class Collector
           }
           calls++;
           def slot = "\u00a7perform" + nextResult.ToString() + "_" + calls.ToString();
+          (facts, names) = Release(bound, facts, names, operation);
           mutable answer : option[JsonElement] = None();
           foreach (level in clauses) when (answer.IsNone) { mutable found; when (level.TryGetValue(operation, out found)) answer = Some(found) }
           if (answer.IsNone)
@@ -1477,6 +1517,8 @@ sealed class Collector
     def calleeVariants = SCG.List();
     when (callee.Has("variants")) foreach (v in callee["variants"].EnumerateArray()) calleeVariants.Add(v[0].GetString());
     unless (order.Count == arguments.Count) throw ProofError("zip() arguments have different lengths");
+    def before = current.Copy();
+    (facts, names) = Release(current, facts, names, calleeName);
     def entry = Bindings();
     def scalarValues = SCG.List();
     def lengths = SCG.List();
@@ -1505,7 +1547,7 @@ sealed class Collector
       }
       else when (scalars.Contains(name))
       {
-        def value = CheckedExpression(arguments[i], current, facts, names, "argument_overflow");
+        def value = CheckedExpression(arguments[i], before, facts, names, "argument_overflow");
         entry.Set(name, value);
         scalarValues.Add(value);
       }
@@ -1535,6 +1577,7 @@ sealed class Collector
     facts = Plus(Plus(facts, Inside(value, lo, hi)), post);
     Trace.Add("bind   " + value + " = " + calleeName + "(...) on normal return");
     Trace.Add("fact   " + post + " (postcondition from " + calleeName + ")");
+    (facts, names) = Release(current, facts, names, calleeName);
     (value, facts, names)
   }
 
