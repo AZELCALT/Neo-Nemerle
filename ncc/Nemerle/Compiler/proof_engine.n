@@ -71,7 +71,14 @@ internal sealed class ProofRecord
       foreach (item in v.EnumerateArray()) result.Add(if (item.ValueKind == JsonValueKind.Null) null else item.GetString());
     result
   }
-  public Bits : long { get { mutable v; if (Data.TryGetProperty("scalarBits", out v)) v.GetInt64() else 32L } }
+  /// The least and the largest value of a number the record names (`x', `a.f', `items[]', `v.Option.f').
+  public Range(name : string) : option[System.Numerics.BigInteger * System.Numerics.BigInteger]
+  {
+    mutable types;
+    mutable range;
+    if (Data.TryGetProperty("types", out types) && types.TryGetProperty(name, out range)) Some((ProofEngine.Whole(range[0]), ProofEngine.Whole(range[1])))
+    else None()
+  }
   public ReturnsValue : bool { get { mutable v; Data.TryGetProperty("returnsValue", out v) && v.ValueKind == JsonValueKind.True } }
   public Key : string { get { ProofEngine.Key(Text("owner"), Text("name")) } }
   /// Whether it is a statement about every value of its names (`property { ... }'), not a method.
@@ -179,11 +186,14 @@ internal module ProofEngine
     r
   }
 
+  internal Whole(node : JsonElement) : System.Numerics.BigInteger
+  { System.Numerics.BigInteger.Parse(node.GetRawText(), System.Globalization.CultureInfo.InvariantCulture) }
+
   internal LeanOp(op : string) : string
   { match (op) { | "<=" => "≤" | ">=" => "≥" | "==" => "=" | "!=" => "≠" | "&&" => "∧" | "||" => "∨" | other => other } }
 
-  /// A source expression as a fact or term over the bound names; additions and subtractions are listed in
-  /// `arithmetic' (each must fit the integer type), array reads in `accesses' with the guards they are under.
+  /// A source expression as a fact or term over the bound names; `arithmetic' lists, as facts, that each number the
+  /// program puts into a type fits it, array reads in `accesses' with the guards they are under.
   internal Encode(node : JsonElement, bindings : Bindings, arithmetic : SCG.List[string],
                   accesses : SCG.List[list[string] * string], guards : list[string]) : string
   {
@@ -192,8 +202,8 @@ internal module ProofEngine
       | JsonValueKind.True => "True"
       | JsonValueKind.False => "False"
       | JsonValueKind.Number =>
-        def n = node.GetInt64();
-        if (n >= 0) n.ToString() else "(" + n.ToString() + ")"
+        def n = Whole(node);
+        if (n.Sign >= 0) n.ToString() else "(" + n.ToString() + ")"
       | JsonValueKind.String => bindings[node.GetString()]
       | _ =>
         def head = Head(node);
@@ -225,7 +235,7 @@ internal module ProofEngine
             when (inner.Count > 0)
             {
               when (arithmetic == null) throw ProofError("arithmetic inside this combinator's function is outside this proof fragment");
-              foreach (term in inner) arithmetic.Add("@every " + length + " " + index + " " + term);
+              foreach (fits in inner) arithmetic.Add("(Every " + length + " (fun " + index + " => " + fits + "))");
             }
             if (head == "forall") "(Every " + length + " (fun " + index + " => " + body + "))"
             else "(¬ (Every " + length + " (fun " + index + " => ¬ (" + body + "))))"
@@ -257,15 +267,17 @@ internal module ProofEngine
             def yes = Encode(node[2], bindings, arithmetic, accesses, guards + [condition]);
             def no = Encode(node[3], bindings, arithmetic, accesses, guards + ["¬ (" + condition + ")"]);
             "((" + condition + " ∧ " + yes + ") ∨ (¬ (" + condition + ") ∧ " + no + "))"
-          // (unchecked arithmetic: the exact result, moved by whole turns of the type's range into it; nothing to check)
-          | "wrap" =>
-            def inner = node[2];
-            def left = Encode(inner[1], bindings, arithmetic, accesses, guards);
-            def right = Encode(inner[2], bindings, arithmetic, accesses, guards);
-            def bits = node[1].GetInt32();
-            def turn = (System.Numerics.BigInteger.One << bits).ToString();
-            def half = (System.Numerics.BigInteger.One << (bits - 1)).ToString();
-            "(wrapTo " + turn + " " + half + " (" + left + " " + Head(inner) + " " + right + "))"
+          // (a number put into a type: arithmetic is exact, then it fits the type or the program stops; checked only
+          // where it is evaluated: the right side of `&&' only when the left holds)
+          | "fits" =>
+            def term = Encode(node[3], bindings, arithmetic, accesses, guards);
+            def fits = Whole(node[1]).ToString() + " ≤ " + term + " ∧ " + term + " ≤ " + Whole(node[2]).ToString();
+            arithmetic.Add(if (guards.IsEmpty) fits else "(¬ (" + string.Join(" ∧ ", guards.Map(g => "(" + g + ")").ToArray()) + ") ∨ (" + fits + "))");
+            term
+          // (or it is moved into the type's range by whole turns; nothing to check)
+          | "wraps" =>
+            def (lo, hi) = (Whole(node[1]), Whole(node[2]));
+            "(wrapTo " + (hi - lo + System.Numerics.BigInteger.One).ToString() + " " + (-lo).ToString() + " " + Encode(node[3], bindings, arithmetic, accesses, guards) + ")"
           | "call" | "if" => throw ProofError(head + " requires a tail position in this proof fragment")
           | op =>
             def left = Encode(node[1], bindings, arithmetic, accesses, guards);
@@ -274,9 +286,6 @@ internal module ProofEngine
             // (division and remainder by a constant above 0 never overflow; written as Lean's rounding toward zero)
             def term = match (op) { | "/" => "(Int.tdiv " + left + " " + right + ")" | "%" => "(Int.tmod " + left + " " + right + ")"
                                     | _ => "(" + left + " " + LeanOp(op) + " " + right + ")" };
-            // (arithmetic is checked only where it is evaluated: the right side of `&&' only when the left holds)
-            when (op == "+" || op == "-" || op == "*")
-              arithmetic.Add(if (guards.IsEmpty) term else "@when " + string.Join(" ∧ ", guards.Map(g => "(" + g + ")").ToArray()) + " @then " + term);
             term
         }
     }
@@ -342,6 +351,15 @@ internal module ProofEngine
   }
 
   /// An expression as source-like text, for the termination notes.
+  static TypeName(lo : System.Numerics.BigInteger, hi : System.Numerics.BigInteger) : string
+  {
+    match ((lo.IsZero, hi.ToString()))
+    {
+      | (_, "127") => "sbyte" | (_, "255") => "byte" | (_, "32767") => "short" | (_, "65535") => "ushort"
+      | (_, "2147483647") => "int" | (_, "4294967295") => "uint" | (_, "9223372036854775807") => "long" | _ => "ulong"
+    }
+  }
+
   internal Shown(node : JsonElement) : string
   {
     match (node.ValueKind)
@@ -359,7 +377,12 @@ internal module ProofEngine
           | "forall" => node[1].GetString() + ".:ForAll(" + node[2].GetString() + " => " + Shown(node[3]) + ")"
           | "exists" => node[1].GetString() + ".:Exists(" + node[2].GetString() + " => " + Shown(node[3]) + ")"
           | "!" => "!" + Shown(node[1])
-          | "wrap" => "unchecked" + Shown(node[2])
+          | "fits" | "wraps" =>
+            def inner = Shown(node[3]);
+            def cast = !["+", "-", "*"].Contains(Head(node[3]));
+            if (Head(node) == "fits" && !cast) inner
+            else if (cast) "(" + inner + " :> " + TypeName(Whole(node[1]), Whole(node[2])) + ")"
+            else "unchecked" + inner
           | op when op != null && node.GetArrayLength() == 3 => "(" + Shown(node[1]) + " " + op + " " + Shown(node[2]) + ")"
           | _ => "…"
         }
@@ -429,8 +452,8 @@ internal module ProofEngine
     mutable callee;
     def found = methods.TryGetValue(key, out callee);
     def usesLibrary = found && callee.VerifiedAssembly != null;
-    when (!found || callee.ReturnsValue || callee.Bits != method.Bits)
-      throw ProofError(Dotted(key) + " needs an exported state contract with the same integer width");
+    when (!found || callee.ReturnsValue)
+      throw ProofError(Dotted(key) + " needs an exported state contract");
     if (usesLibrary)
     {
       when (callee.VerifiedAssembly != assembly)
@@ -539,9 +562,8 @@ sealed class Collector
 {
   method : ProofRecord;
   methods : SCG.Dictionary[string, ProofRecord];
-  bits : long;
-  lower : System.Numerics.BigInteger;
-  upper : System.Numerics.BigInteger;
+  /// The range of each number the method, or a method it calls, names (see ProofRecord.Range).
+  types : SCG.Dictionary[string, System.Numerics.BigInteger * System.Numerics.BigInteger] = SCG.Dictionary();
   bindings : Bindings = Bindings();
   public Checks : SCG.List[ProofCheck] = SCG.List();
   public Trace : SCG.List[string] = SCG.List();
@@ -593,9 +615,9 @@ sealed class Collector
     this.methods = methods;
     this.definitions = definitions;
     this.properties = properties;
-    bits = method.Bits;
-    lower = -(System.Numerics.BigInteger.One << ((bits - 1) :> int));
-    upper = (System.Numerics.BigInteger.One << ((bits - 1) :> int)) - 1;
+    when (method.Has("types"))
+      foreach (entry in method["types"].EnumerateObject())
+        types[entry.Name] = (ProofEngine.Whole(entry.Value[0]), ProofEngine.Whole(entry.Value[1]));
     def parameters = method.Strings("parameters");
     for (mutable i = 0; i < parameters.Count; i++) bindings.Set(parameters[i], "x" + i.ToString());
     def body = method["result"];
@@ -605,6 +627,14 @@ sealed class Collector
     foreach (step when ProofEngine.Head(step) == "field_call" in all)
       summaries[step.GetRawText()] = ProofEngine.FieldSummary(method, methods, step);
     def known = ProofEngine.MethodFields(method);
+    foreach (summary in summaries.Values)
+      foreach (entry in summary.Mapped)
+        foreach (part in ["", "[]"])
+          match (summary.Callee.Range(entry.Key + part))
+          {
+            | Some(range) when !types.ContainsKey(entry.Value + part) => types[entry.Value + part] = range
+            | _ => ()
+          }
     foreach (summary in summaries.Values)
       foreach (path in summary.Mapped.Values) unless (method.Strings("arrays").Contains(path)) _ = known.Add(path);
     paths = ProofEngine.Sorted(known);
@@ -634,34 +664,44 @@ sealed class Collector
 
   Inside(term : string, lo : System.Numerics.BigInteger, hi : System.Numerics.BigInteger) : string
   { lo.ToString() + " ≤ " + term + " ∧ " + term + " ≤ " + hi.ToString() }
-  Fits(term : string) : string
+
+  /// The range of what a binding holds: a parameter, a local, a field or a variant's field; a length is an int.
+  RangeAt(key : string) : System.Numerics.BigInteger * System.Numerics.BigInteger
   {
-    // (arithmetic inside a combinator's function: it must fit for every element)
-    if (term.StartsWith("@every "))
-    {
-      def parts = term.Split(array[' '], 4);
-      "(Every " + parts[1] + " (fun " + parts[2] + " => " + Fits(parts[3]) + "))"
-    }
-    // (arithmetic evaluated only under a condition: it must fit when the condition holds)
-    else if (term.StartsWith("@when "))
-    {
-      def at = term.IndexOf(" @then ");
-      "(¬ (" + term.Substring(6, at - 6) + ") ∨ (" + Fits(term.Substring(at + 7)) + "))"
-    }
-    else Inside(term, lower, upper)
+    def kind = if (Bindings.IsPair(key)) Bindings.Kind(key) else "";
+    def name = if (kind == "") key else Bindings.Name(key);
+    mutable range;
+    if (kind == "length" || kind == "tag") (System.Numerics.BigInteger(System.Int32.MinValue), System.Numerics.BigInteger(System.Int32.MaxValue))
+    else if (types.TryGetValue(name, out range)) range
+    else throw ProofError("the type of `" + name + "' is not known here")
   }
 
-  /// (a JSON `[lo, hi]' range, or the whole integer type when there is none)
+  Fits(key : string, value : string) : string { def (lo, hi) = RangeAt(key); Inside(value, lo, hi) }
+
+  /// What the elements of an array can be, as a fact about its contents, or null when it is not known.
+  ElementsFit(name : string, data : string, length : string) : string
+  {
+    mutable range;
+    if (types.TryGetValue(name + "[]", out range))
+    {
+      def (lo, hi) = range;
+      def k = "k_" + data;
+      "(Every " + length + " (fun " + k + " => " + Inside("(" + data + " " + k + ")", lo, hi) + "))"
+    }
+    else null
+  }
+
+  WithElements(facts : SCG.List[string], name : string, data : string, length : string) : SCG.List[string]
+  { def fact = ElementsFit(name, data, length); if (fact == null) facts else Plus(facts, fact) }
+
+  /// (a JSON `[lo, hi]' range; `int' when there is none)
   RangeOf(range : JsonElement) : System.Numerics.BigInteger * System.Numerics.BigInteger
   {
-    if (range.ValueKind == JsonValueKind.Array) (System.Numerics.BigInteger(range[0].GetInt64()), System.Numerics.BigInteger(range[1].GetInt64()))
-    else (lower, upper)
+    if (range.ValueKind == JsonValueKind.Array) (ProofEngine.Whole(range[0]), ProofEngine.Whole(range[1]))
+    else (System.Numerics.BigInteger(System.Int32.MinValue), System.Numerics.BigInteger(System.Int32.MaxValue))
   }
-  Full(range : JsonElement) : bool
-  {
-    def (lo, hi) = RangeOf(range);
-    lo == lower && hi == upper
-  }
+  /// Whether every value typed so far is inside the range already: a whole integer type, not a subtype.
+  Full(range : JsonElement) : bool { range.ValueKind != JsonValueKind.Array || range.GetArrayLength() == 2 }
 
   static Plus(items : SCG.List[string], item : string) : SCG.List[string] { def r = SCG.List(items); r.Add(item); r }
 
@@ -691,7 +731,7 @@ sealed class Collector
       AddCheck("array_bounds", extended, if (evaluated != null) Under(guards, bound) else bound, names);
       unless (guards.IsEmpty) Trace.Add("       evaluated only when " + string.Join(" ∧ ", guards));
     }
-    foreach (a in arithmetic) AddCheck(label, facts, Fits(a), names);
+    foreach (a in arithmetic) AddCheck(label, facts, a, names);
     term
   }
 
@@ -701,7 +741,7 @@ sealed class Collector
     {
       def arithmetic = SCG.List();
       def term = ProofEngine.Encode(node, current, arithmetic, null, []);
-      foreach (a in arithmetic) AddCheck(label + "_overflow", facts, Fits(a), names);
+      foreach (a in arithmetic) AddCheck(label + "_overflow", facts, a, names);
       AddCheck(label, facts, term, names);
     }
     else
@@ -723,10 +763,12 @@ sealed class Collector
     def values = bindings.Values;
     def ranges = ProofEngine.Items(if (method.Has("parameterRanges")) method["parameterRanges"] else JsonDocument.Parse("[]").RootElement);
     for (mutable i = 0; i < System.Math.Min(values.Count, ranges.Count); i++) parameterBounds[values[i]] = ranges[i];
+    def keys = SCG.Dictionary();
+    foreach (key in bindings.Keys) unless (Bindings.IsPair(key) && Bindings.Kind(key).StartsWith("old_")) keys[bindings[key]] = key;
     def boundsOf(name : string) : System.Numerics.BigInteger * System.Numerics.BigInteger
     {
       mutable range;
-      if (parameterBounds.TryGetValue(name, out range)) RangeOf(range) else (lower, upper)
+      if (parameterBounds.TryGetValue(name, out range)) RangeOf(range) else RangeAt(keys[name])
     }
     mutable assumptions = SCG.List();
     foreach (name when !name.StartsWith("array_data") in entryParameters)
@@ -734,7 +776,13 @@ sealed class Collector
       def (lo, hi) = boundsOf(name);
       assumptions.Add(Inside(name, lo, hi));
     }
-    foreach (name in arrayNames) assumptions.Add("0 ≤ " + bindings[Bindings.K("length", name)]);
+    foreach (name in arrayNames)
+    {
+      def length = bindings[Bindings.K("length", name)];
+      assumptions.Add("0 ≤ " + length);
+      def elements = ElementsFit(name, bindings[Bindings.K("array", name)], length);
+      when (elements != null) { assumptions.Add(elements); Trace.Add("fact   " + elements + " (the elements' type)") }
+    }
     foreach (shape in ProofEngine.Items(if (method.Has("variants")) method["variants"] else JsonDocument.Parse("[]").RootElement))
     {
       def name = shape[0].GetString();
@@ -742,10 +790,10 @@ sealed class Collector
       assumptions.Add("0 ≤ tag_" + name + " ∧ tag_" + name + " ≤ " + (count - 1).ToString());
       foreach (option in ProofEngine.Items(shape[1]))
         foreach (field in ProofEngine.Items(option[1]))
-          assumptions.Add(Fits(name + "_" + option[0].GetString() + "_" + field.GetString()));
+          assumptions.Add(Fits(Bindings.K("vfield", name + "." + option[0].GetString() + "." + field.GetString()), name + "_" + option[0].GetString() + "_" + field.GetString()));
     }
     // (a list's length is an int, as an array's is: at most its largest value)
-    foreach (name in method.Strings("lists")) assumptions.Add(Fits(bindings[Bindings.K("length", name)]));
+    foreach (name in method.Strings("lists")) assumptions.Add(Fits(Bindings.K("length", name), bindings[Bindings.K("length", name)]));
     Trace.Add(method.Text("name") + " at " + method.Text("source"));
     foreach (shape in ProofEngine.Items(if (method.Has("variants")) method["variants"] else JsonDocument.Parse("[]").RootElement))
       Trace.Add("fact   " + shape[0].GetString() + " is one of its " + shape[1].GetArrayLength().ToString() + " options: tag_"
@@ -784,7 +832,7 @@ sealed class Collector
       def condition = ProofEngine.Encode(precondition, bindings, arithmetic, accesses, []);
       // (the clause is checked at entry: had its arithmetic overflowed or a read been outside its array, the check
       // would have thrown before the body, so in the body they did not)
-      foreach (term in arithmetic) { def fits = Fits(term); assumptions.Add(fits); Trace.Add("fact   " + fits + " (the requires clause was evaluated)") }
+      foreach (term in arithmetic) { def fits = term; assumptions.Add(fits); Trace.Add("fact   " + fits + " (the requires clause was evaluated)") }
       foreach ((guards, bound) in accesses)
       {
         def inside = if (guards.IsEmpty) bound else "(¬ (" + string.Join(" ∧ ", guards.Map(g => "(" + g + ")").ToArray()) + ") ∨ (" + bound + "))";
@@ -816,7 +864,7 @@ sealed class Collector
     {
       def arithmetic = SCG.List();
       def condition = ProofEngine.Encode(node[1], bindings, arithmetic, null, []);
-      foreach (term in arithmetic) AddCheck("condition_overflow", known, Fits(term), names);
+      foreach (term in arithmetic) AddCheck("condition_overflow", known, term, names);
       foreach ((guard, branch) in [(condition, node[2]), ("¬ (" + condition + ")", node[3])])
       {
         Trace.Add("branch " + guard);
@@ -833,11 +881,10 @@ sealed class Collector
         def key = ProofEngine.Key(method.Text("owner"), calleeName);
         mutable callee;
         unless (methods.TryGetValue(key, out callee)) throw ProofError(calleeName + " must have an exported contract in this proof run");
-        when (callee.Bits != bits) throw ProofError(calleeName + " uses a different integer width");
         _ = Dependencies.Add(key);
         def actuals = SCG.List();
         foreach (argument in node[2].EnumerateArray()) actuals.Add(ProofEngine.Encode(argument, bindings, arithmetic, null, []));
-        foreach (term in arithmetic) AddCheck("argument_overflow", known, Fits(term), names);
+        foreach (term in arithmetic) AddCheck("argument_overflow", known, term, names);
         def calleeParameters = callee.Strings("parameters");
         unless (calleeParameters.Count == actuals.Count) throw ProofError("zip() arguments have different lengths");
         CallMeasure(key, actuals, known);
@@ -872,7 +919,7 @@ sealed class Collector
       else
       {
         value = ProofEngine.Encode(node, bindings, arithmetic, null, []);
-        foreach (term in arithmetic) AddCheck("body_overflow", known, Fits(term), names);
+        foreach (term in arithmetic) AddCheck("body_overflow", known, term, names);
       }
       def resultRange = method["resultRange"];
       when (resultRange.ValueKind == JsonValueKind.Array && !Full(resultRange))
@@ -883,7 +930,7 @@ sealed class Collector
       Trace.Add("bind   result = " + value);
       def postArithmetic = SCG.List();
       def post = ProofEngine.Encode(method["ensures"], bindings.With("value", value), postArithmetic, null, []);
-      foreach (term in postArithmetic) AddCheck("post_overflow", known, Fits(term), names);
+      foreach (term in postArithmetic) AddCheck("post_overflow", known, term, names);
       AddCheck("postcondition", known, post, names);
     }
   }
@@ -902,7 +949,7 @@ sealed class Collector
           throw ProofError("field assignment needs a declared exclusive write: " + path);
         def arithmetic = SCG.List();
         def value = ProofEngine.Encode(step[2], current, arithmetic, null, []);
-        foreach (term in arithmetic) AddCheck("assignment_overflow", facts, Fits(term), names);
+        foreach (term in arithmetic) AddCheck("assignment_overflow", facts, term, names);
         Trace.Add("fact   " + path + " is inside the declared writes footprint");
         Trace.Add("bind   " + path + " = " + value + " after assignment");
         current.Set(Bindings.K("field", path), value);
@@ -938,7 +985,7 @@ sealed class Collector
         def index = "k_" + element;
         def inner = SCG.List();
         def term = ProofEngine.Encode(value[3], current.With(element, "(" + data + " " + index + ")"), inner, null, []);
-        foreach (t in inner) AddCheck("map_overflow", facts, "(Every " + length + " (fun " + index + " => " + Inside(t, lower, upper) + "))", names);
+        foreach (t in inner) AddCheck("map_overflow", facts, "(Every " + length + " (fun " + index + " => " + t + "))", names);
         mapped++;
         def fresh = "array_data_map" + mapped.ToString();
         def freshLength = "array_length_map" + mapped.ToString();
@@ -1038,7 +1085,7 @@ sealed class Collector
     def stepNames = Plus(Plus(names, k), acc);
     def stepFacts(kept : SCG.List[string * string -> string]) : SCG.List[string]
     {
-      mutable r = Plus(Plus(Plus(facts, "0 ≤ " + k + " ∧ " + k + " < " + length), Fits(acc)), "0 ≤ " + k);
+      mutable r = Plus(Plus(Plus(facts, "0 ≤ " + k + " ∧ " + k + " < " + length), Fits(accName, acc)), "0 ≤ " + k);
       foreach (c in kept) r = Plus(r, c(k, acc));
       r
     }
@@ -1060,10 +1107,10 @@ sealed class Collector
     foreach ((guards, next, arithmetic) in cases)
     {
       def known = guards.FoldLeft(assumed, (g, known) => Plus(known, g));
-      foreach (t in arithmetic) AddCheck("fold_overflow", known, Fits(t), stepNames);
+      foreach (t in arithmetic) AddCheck("fold_overflow", known, t, stepNames);
       when (next != null) foreach (c in kept) AddCheck("fold_step", known, c(after, next), stepNames);
     }
-    mutable known = Plus(facts, Fits(result));
+    mutable known = Plus(facts, Fits(accName, result));
     foreach (c in kept)
     {
       def fact = c(length, result);
@@ -1168,6 +1215,7 @@ sealed class Collector
           def value = "array_data_after" + nextResult.ToString() + "_" + number.ToString();
           names = Plus(names, value);
           after.Set(Bindings.K("array", field), value);
+          facts = WithElements(facts, path, value, current[Bindings.K("length", path)]);
         }
         current.Set(Bindings.K("array", path), after[Bindings.K("array", field)]);
       }
@@ -1175,7 +1223,7 @@ sealed class Collector
       {
         def value = "field_after" + nextResult.ToString() + "_" + number.ToString();
         names = Plus(names, value);
-        facts = Plus(facts, Fits(value));
+        facts = Plus(facts, Fits(Bindings.K("field", path), value));
         after.Set(Bindings.K("field", field), value);
         current.Set(Bindings.K("field", path), value);
         Trace.Add("bind   " + path + " = " + value + " after " + calleeName);
@@ -1264,7 +1312,7 @@ sealed class Collector
       unless (current.Contains(field)) throw ProofError("loop writes an uninitialized location: " + Bindings.Show(field));
       head.Set(field, value);
       names = Plus(names, value);
-      unless (arrayContent) known = Plus(known, Fits(value));
+      known = if (arrayContent) WithElements(known, Bindings.Name(field), value, current[Bindings.K("length", Bindings.Name(field))]) else Plus(known, Fits(field, value));
       Trace.Add("bind   " + (if (Bindings.IsPair(field)) Bindings.Name(field) else field) + " = " + value + " at an arbitrary loop head");
     }
     known = Still(head, known);
@@ -1594,7 +1642,6 @@ sealed class Collector
     unless (methods.TryGetValue(key, out callee))
       throw ProofError(if (method.IsClaim) "the prover cannot look into `" + calleeName + "': it reads functions of integers whose code is one expression, and functions with an `ensures'"
                        else calleeName + " must have an exported contract in this proof run");
-    when (callee.Bits != bits) throw ProofError(calleeName + " uses a different integer width");
     unless (callee.ReturnsValue) throw ProofError(calleeName + " returns nothing: it is called as a statement");
     _ = Dependencies.Add(key);
     def order = callee.Strings("argumentOrder");
@@ -1716,7 +1763,7 @@ sealed class Collector
       def value = (if (contents) "array_data_part" else "part") + nextResult.ToString() + "_" + index.ToString();
       b.Set(key, value);
       names = Plus(names, value);
-      unless (contents) facts = Plus(facts, Fits(value));
+      facts = if (contents) WithElements(facts, Bindings.Name(key), value, b[Bindings.K("length", Bindings.Name(key))]) else Plus(facts, Fits(key, value));
       Trace.Add("bind   " + (if (Bindings.IsPair(key)) Bindings.Name(key) else key) + " = " + value + ", whatever " + what + " left it as");
     }
     (b, Still(b, facts), names)
@@ -1814,7 +1861,7 @@ sealed class Collector
     {
       mutable record;
       if (!definitions.TryGetValue(key, out record) && !methods.TryGetValue(key, out record)) null
-      else if (record.VerifiedAssembly != null || record.IsClaim || record.Bits != bits || ProofEngine.Head(record["result"]) == "steps"
+      else if (record.VerifiedAssembly != null || record.IsClaim || ProofEngine.Head(record["result"]) == "steps"
                || record.Strings("references").Count > 0) null
       else if (seen.Contains(key)) record
       else
@@ -1895,7 +1942,7 @@ sealed class Collector
         }
         def arithmetic = SCG.List();
         def text = ProofEngine.Encode(JsonDocument.Parse(named(node)).RootElement, b, arithmetic, null, []);
-        foreach (a in arithmetic) facts = Added(facts, Under(guards, Fits(a)));
+        foreach (a in arithmetic) facts = Added(facts, Under(guards, a));
         text
       }
       def walk(node : JsonElement, guards : list[string]) : void
@@ -1980,8 +2027,8 @@ sealed class Collector
         def statement = value(step[2]);
         unless (missing)
         {
-          foreach (v in variables) unless (variables.Contains(v) && bindings.Contains(v) && bindings[v] == values[v]) premises ::= Fits(values[v]);
-          foreach (a in arithmetic) premises ::= Fits(a);
+          foreach (v in variables) unless (variables.Contains(v) && bindings.Contains(v) && bindings[v] == values[v]) premises ::= (match (claim.Range(v)) { | Some((lo, hi)) => Inside(values[v], lo, hi) | _ => throw ProofError("the type of `" + v + "' is not known here") });
+          foreach (a in arithmetic) premises ::= a;
           when (down != null) premises ::= "0 ≤ " + values[down] + " ∧ " + values[down] + " < " + bindings[down];
           def fact = Under(premises.Rev(), statement);
           unless (known.Contains(fact) || down != null && values[down] == bindings[down])
@@ -2054,8 +2101,8 @@ sealed class Collector
   Breaks(step : JsonElement) : string
   {
     if (method.IsClaim && method.Strings("references").Count == 0)
-      ClaimTester(key => { mutable r; if (methods.TryGetValue(key, out r) || definitions.TryGetValue(key, out r)) r else null }, bits)
-        .Break(step[2], method.Text("owner"), method.Strings("parameters"))
+      ClaimTester(key => { mutable r; if (methods.TryGetValue(key, out r) || definitions.TryGetValue(key, out r)) r else null })
+        .Break(step[2], method.Text("owner"), method.Strings("parameters"), method.Range)
     else null
   }
 
@@ -2253,7 +2300,7 @@ sealed class Collector
               {
                 def head = step[3].GetString();
                 b.Set(head, "(" + data + " 0)");
-                facts = Plus(facts, Fits("(" + data + " 0)"));
+                facts = Plus(facts, Fits(head, "(" + data + " 0)"));
                 Trace.Add("bind   " + head + " = (" + data + " 0), the first element of " + name);
               }
               when (step[4].ValueKind == JsonValueKind.String)
@@ -2267,7 +2314,7 @@ sealed class Collector
                 b.Set(Bindings.K("length", tail), "(" + length + " - 1)");
                 names = Plus(names, rest);
                 def shifted = "(Every (" + length + " - 1) (fun " + k + " => (" + rest + " " + k + ") = (" + data + " (" + k + " + 1))))";
-                facts = Plus(facts, shifted);
+                facts = WithElements(Plus(facts, shifted), tail, rest, "(" + length + " - 1)");
                 Trace.Add("bind   " + tail + " = the rest of " + name + ": " + (length + " - 1") + " elements, " + shifted);
               }
               following.AddRange(Execute(ProofEngine.Items(step[5]), [PathState(b, facts, names, consPath, "next")]))

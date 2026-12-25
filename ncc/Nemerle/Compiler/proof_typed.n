@@ -1,3 +1,4 @@
+using System.Numerics;
 using Nemerle.Compiler;
 using Nemerle.Compiler.AST;
 using Nemerle.Compiler.ClassMembers;
@@ -249,8 +250,6 @@ internal module TypedProofExport
     manager : ManagerClass;
     method : MethodBuilder;
     parameters : list[TParameter];
-    intType : FixedType;
-    longType : FixedType;
     modes : SCG.Dictionary[string, string] = SCG.Dictionary();
     mutable arrays : list[TParameter];
     /// Each local of the body, by the name it has in the record (unique: a later local of the same name gets `_2').
@@ -260,7 +259,9 @@ internal module TypedProofExport
     taken : SCG.HashSet[string] = SCG.HashSet();
     /// `old(e)': the local the Ensures macro gave e's entry value, and e typed.
     snapshots : SCG.Dictionary[LocalValue, TExpr] = SCG.Dictionary();
-    mutable wide : bool;
+    /// The range of each number the record names: a parameter or local `x', a field `a.f', the elements `items[]' of an
+    /// array or list, a variant's field `v.Option.f'.
+    types : SCG.Dictionary[string, string] = SCG.Dictionary();
     mutable writes : list[string] = [];
     mutable placeholders : list[string] = [];
 
@@ -273,8 +274,6 @@ internal module TypedProofExport
       this.manager = manager;
       this.method = method;
       parameters = names;
-      intType = manager.InternalType.Int32;
-      longType = manager.InternalType.Int64;
       foreach (parameter in names) { modes[parameter.Name] = "shared"; _ = taken.Add(parameter.Name) }
       arrays = names.Filter(IsArray);
     }
@@ -307,16 +306,12 @@ internal module TypedProofExport
         unless (arrays.Contains(p) || variants.Contains(p))
           throw System.NotSupportedException("`" + p.Name + "' is " + p.Type.Fix().ToString() + ": the prover reasons about integers, integer arrays and lists, and variants of integers"
                                              + (if (p.Type.Fix() is FixedType.Class) "" else " (its type can be written: `(" + p.Name + " : int)')"));
-      wide = scalars.Exists(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(longType) | _ => false });
-      def baseType = if (wide) longType else intType;
-      unless (scalars.ForAll(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(baseType) | _ => false }))
-        throw System.NotSupportedException("its names are of int and of long: one integer width per claim");
       def step = ClaimStep(claim.Kind, condition, claim.Text, claim.At);
       "{\"name\":" + Stringify(claim.Kind + " at line " + claim.At.Line.ToString() + ":" + claim.At.Column.ToString()) +
         ",\"claim\":" + Stringify(claim.Kind) +
         ",\"owner\":" + Stringify(method.DeclaringType.FullName) +
         ",\"source\":" + Stringify(claim.At.ToString()) +
-        ",\"scalarBits\":" + (if (wide) "64" else "32") +
+        ",\"types\":" + Types() +
         ",\"parameterRanges\":[" + string.Join(",", scalars.Map(p => RangeJson(p.Type.Fix())).ToArray()) + "]" +
         ",\"resultRange\":null,\"returnsValue\":false" +
         ",\"arrays\":[" + Strings(arrays.Map(p => p.Name)) + "]" +
@@ -333,9 +328,7 @@ internal module TypedProofExport
     public Definition(typed : TExpr) : string
     {
       def result = Numeric(method.ReturnType.Fix());
-      wide = match (result) { | Some((ty, _, _)) => ty.Equals(longType) | _ => false };
-      def baseType = if (wide) longType else intType;
-      unless (result.IsSome && method.ReturnType.Fix().Equals(baseType) && parameters.ForAll(p => p.Type.Fix().Equals(baseType) && p.Kind == ParmKind.Normal))
+      unless (result.IsSome && IsNumber(method.ReturnType.Fix()) && parameters.ForAll(p => IsNumber(p.Type.Fix()) && p.Kind == ParmKind.Normal))
         throw System.NotSupportedException("not a function of integers");
       // (the block a `return' would leave: with none in it, it is what it holds)
       def bare(e : TExpr) : TExpr { match (Plain(e)) { | TExpr.Block(_, inner) => bare(inner) | plain => plain } }
@@ -343,7 +336,7 @@ internal module TypedProofExport
       "{\"name\":" + Stringify(method.Name) +
         ",\"definition\":true,\"owner\":" + Stringify(method.DeclaringType.FullName) +
         ",\"source\":" + Stringify(method.Location.ToString()) +
-        ",\"scalarBits\":" + (if (wide) "64" else "32") +
+        ",\"types\":" + Types() +
         ",\"parameterRanges\":[" + string.Join(",", parameters.Map(p => RangeJson(p.Type.Fix())).ToArray()) + "]" +
         ",\"resultRange\":" + RangeJson(method.ReturnType.Fix()) +
         ",\"returnsValue\":true,\"arrays\":[],\"variants\":[],\"lists\":[],\"references\":[],\"referenceModes\":[],\"placeholders\":[]" +
@@ -356,8 +349,6 @@ internal module TypedProofExport
       this.manager = manager;
       this.method = method;
       parameters = method.GetParameters();
-      intType = manager.InternalType.Int32;
-      longType = manager.InternalType.Int64;
       NList.Iter2(parameters, method.GetParameterOwnership(),
         (parameter, policy) => modes[parameter.Name] = if (policy != null) policy.Mode else "");
       arrays = parameters.Filter(IsArray);
@@ -366,39 +357,161 @@ internal module TypedProofExport
     }
 
     static Stringify(value : string) : string { System.Text.Json.JsonSerializer.Serialize.[string](value) }
-    static Number(n : long) : string { n.ToString(System.Globalization.CultureInfo.InvariantCulture) }
     static Strings(items : list[string]) : string { string.Join(",", items.Map(Stringify).ToArray()) }
 
     Mode(name : string) : string { if (modes.ContainsKey(name)) modes[name] else "" }
 
-    Numeric(ty : FixedType) : option[FixedType * long * long]
+    /// The least and the largest value of one of .NET's integer types.
+    static NumberRange(ty : FixedType) : option[BigInteger * BigInteger]
     {
-      if (ty.Equals(intType)) Some((intType, System.Int32.MinValue : long, System.Int32.MaxValue : long))
-      else if (ty.Equals(longType)) Some((longType, System.Int64.MinValue, System.Int64.MaxValue))
-      else match (ty)
+      def signed(bits : int) { Some((-(BigInteger.One << (bits - 1)), (BigInteger.One << (bits - 1)) - BigInteger.One)) }
+      def unsigned(bits : int) { Some((BigInteger.Zero, (BigInteger.One << bits) - BigInteger.One)) }
+      match (ty)
       {
-        | FixedType.Class(info, []) => Nemerle.Compiler.typer.Typer.CheckedIntegerSubtype(manager, info)
+        | FixedType.Class(info, []) =>
+          match (info.FullName)
+          {
+            | "System.SByte" => signed(8)
+            | "System.Int16" => signed(16)
+            | "System.Int32" => signed(32)
+            | "System.Int64" => signed(64)
+            | "System.Byte" => unsigned(8)
+            | "System.UInt16" => unsigned(16)
+            | "System.UInt32" => unsigned(32)
+            | "System.UInt64" => unsigned(64)
+            | _ => None()
+          }
         | _ => None()
       }
+    }
+
+    static IsNumber(ty : FixedType) : bool { NumberRange(ty).IsSome }
+
+    /// An integer type's range, and whether it is a subtype (its values are then checked against the range).
+    Numeric(ty : FixedType) : option[BigInteger * BigInteger * bool]
+    {
+      match (NumberRange(ty))
+      {
+        | Some((lo, hi)) => Some((lo, hi, false))
+        | _ =>
+          match (ty)
+          {
+            | FixedType.Class(info, []) =>
+              match (Nemerle.Compiler.typer.Typer.CheckedIntegerSubtype(manager, info))
+              {
+                | Some((_, lo, hi)) => Some((BigInteger(lo : long), BigInteger(hi : long), true))
+                | _ => None()
+              }
+            | _ => None()
+          }
+      }
+    }
+
+    /// The type of an array's or a list's elements, or null.
+    static ElementType(ty : FixedType) : FixedType
+    {
+      match (ty)
+      {
+        | FixedType.Array(element, 1) => element.Fix()
+        | FixedType.Class(info, [element]) when info.FullName == "Nemerle.Core.list" => element.Fix()
+        | _ => null
+      }
+    }
+
+    /// Notes the range of a name's values (see `types').
+    Note(name : string, ty : FixedType) : void
+    {
+      def element = ElementType(ty);
+      if (Numeric(ty).IsSome) types[name] = RangeJson(ty)
+      else when (element != null && IsNumber(element)) types[name + "[]"] = RangeJson(element)
+    }
+
+    Types() : string
+    {
+      foreach (p in parameters)
+      {
+        Note(p.Name, p.Type.Fix());
+        def options = VariantOptions(p.Type.Fix());
+        when (options != null)
+          foreach ((option, _) in options)
+            foreach (field in VariantFields(option)) types[p.Name + "." + option.Name + "." + field.Name] = RangeJson(field.GetMemType().Fix())
+      }
+      def all = SCG.List();
+      foreach (entry in types) all.Add(Stringify(entry.Key) + ":" + entry.Value);
+      all.Sort(System.StringComparer.Ordinal);
+      "{" + string.Join(",", all.ToArray()) + "}"
+    }
+
+    /// A number put into a type: it must be inside the range (the program stops otherwise), or it wraps around to it.
+    static Into(range : BigInteger * BigInteger, stops : bool, number : string) : string
+    {
+      def (lo, hi) = range;
+      (if (stops) "[\"fits\"," else "[\"wraps\",") + lo.ToString() + "," + hi.ToString() + "," + number + "]"
+    }
+
+    static IsSmall(ty : FixedType) : bool { match (NumberRange(ty)) { | Some((lo, hi)) => hi - lo < BigInteger(System.UInt32.MaxValue) | _ => false } }
+
+    /// The range a type is computed in: arithmetic on `byte', `sbyte', `short' and `ushort' is done in 32 bits.
+    static ComputedIn(ty : FixedType, node : TExpr) : BigInteger * BigInteger
+    {
+      match (NumberRange(ty))
+      {
+        | Some((lo, _)) when IsSmall(ty) => if (lo.IsZero) (lo, BigInteger(System.UInt32.MaxValue)) else (BigInteger(System.Int32.MinValue), BigInteger(System.Int32.MaxValue))
+        | Some(range) => range
+        | _ => throw System.NotSupportedException($"the arithmetic at $(node.Location) is on $ty: the prover reasons about integers")
+      }
+    }
+
+    /// `+', `-', `*' by the opcode's ending: `.s' and `.u' stop the program outside what they compute in, `.f' wraps around.
+    static Computed(opcode : string, ty : FixedType, number : string, node : TExpr) : string
+    {
+      def (lo, hi) = ComputedIn(ty, node);
+      when (opcode.EndsWith(".u") && !lo.IsZero) throw Unsupported(node);
+      Into((lo, hi), !opcode.EndsWith(".f"), number)
+    }
+
+    /// Whether a value of a small type may still have the bits that do not fit it: arithmetic gives 32 bits, and only
+    /// storing the value (a local, a field, an element, an argument, a result) cuts it to its type.
+    static Uncut(node : TExpr) : bool
+    {
+      def plain = Plain(node);
+      IsSmall(plain.Type.Fix()) && match (plain)
+      {
+        | TExpr.TypeConversion(inner, target, _, _) => Lossless(inner.Type.Fix(), target.Fix()) && Uncut(inner)
+        | TExpr.Call(func, [_, _], _) => Operator(func) != null
+        | TExpr.Call(func, [_], _) => Operator(func) != null && Operator(func).StartsWith("unary.")
+        | _ => false
+      }
+    }
+
+    static Lossless(from : FixedType, to : FixedType) : bool
+    {
+      match ((NumberRange(from), NumberRange(to))) { | (Some((l, h)), Some((lo, hi))) => lo <= l && h <= hi | _ => false }
     }
 
     IsArray(parameter : TParameter) : bool
     {
       match (parameter.Type.Fix())
       {
-        | FixedType.Array(element, 1) => element.Equals(intType) && ["shared", "exclusive"].Contains(Mode(parameter.Name))
+        | FixedType.Array(element, 1) => IsNumber(element.Fix()) && ["shared", "exclusive"].Contains(Mode(parameter.Name))
         | ty => IsList(ty)
       }
     }
 
-    /// `list[int]': read like an array that nothing writes (a length and its elements), shared by every reader.
+    /// A list of integers: read like an array that nothing writes (a length and its elements), shared by every reader.
     IsList(ty : FixedType) : bool
     {
       match (ty)
       {
-        | FixedType.Class(info, [element]) => info.FullName == "Nemerle.Core.list" && element.Fix().Equals(intType)
+        | FixedType.Class(info, [element]) => info.FullName == "Nemerle.Core.list" && IsNumber(element.Fix())
         | _ => false
       }
+    }
+
+    static VariantFields(option : TypeInfo) : list[IField]
+    {
+      option.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                       | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly)
     }
 
     /// A variant whose options hold only integer fields: each option with its field names, in declaration order.
@@ -413,9 +526,8 @@ internal module TypedProofExport
               mutable ok = true;
               def shaped = options.Map(option =>
               {
-                def fields = option.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
-                                              | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
-                unless (fields.ForAll(f => f.GetMemType().Equals(intType))) ok = false;
+                def fields = VariantFields(option);
+                unless (fields.ForAll(f => IsNumber(f.GetMemType().Fix()))) ok = false;
                 (option, fields.Map(f => f.Name))
               });
               if (ok && !options.IsEmpty) shaped else null
@@ -599,7 +711,7 @@ internal module TypedProofExport
               match ((Plain(rest), header.Parameters, header.body))
               {
                 | (TExpr.LocalFunRef(local, _), [x, acc], FunBody.Typed(e)) when local.Equals(header.decl) && x.Declaration != null
-                    && acc.Declaration != null && x.Declaration.Type.Fix().Equals(intType) && acc.Declaration.Type.Fix().Equals(intType) =>
+                    && acc.Declaration != null && IsNumber(x.Declaration.Type.Fix()) && IsNumber(acc.Declaration.Type.Fix()) =>
                   Some((ArrayName(items.expr), initial.expr, Name(x.Declaration), Name(acc.Declaration), body(e)))
                 | _ => None()
               }
@@ -651,7 +763,7 @@ internal module TypedProofExport
                  && !(callee is MethodBuilder) && ArrayName(obj) != null =>
           match (Lambda(function.expr))
           {
-            | Some((parameter, body)) when parameter.Type.Fix().Equals(intType) => Some((callee.Name, ArrayName(obj), Name(parameter), body))
+            | Some((parameter, body)) when IsNumber(parameter.Type.Fix()) => Some((callee.Name, ArrayName(obj), Name(parameter), body))
             | _ => None()
           }
         | _ =>
@@ -664,7 +776,7 @@ internal module TypedProofExport
                 && ArrayName(items.expr) != null =>
               match (Lambda(function.expr))
               {
-                | Some((parameter, body)) when parameter.Type.Fix().Equals(intType) =>
+                | Some((parameter, body)) when IsNumber(parameter.Type.Fix()) =>
                   Some((callee.Name, ArrayName(items.expr), Name(parameter), body))
                 | _ => None()
               }
@@ -684,9 +796,12 @@ internal module TypedProofExport
           def parameter = Parameter(obj);
           def type = if (parameter == null) null else parameter.Type.Fix().TypeInfo;
           if (parameter != null && ["exclusive", "shared"].Contains(Mode(parameter.Name)) && type != null && !type.IsValueType
-              && !field.IsStatic && !field.IsVolatile && field.GetMemType().Equals(intType)
+              && !field.IsStatic && !field.IsVolatile && IsNumber(field.GetMemType().Fix())
               && field.DeclaringType.Equals(type))
+          {
+            Note(parameter.Name + "." + field.Name, field.GetMemType().Fix());
             parameter.Name + "." + field.Name
+          }
           else throw Unsupported(node)
         | _ => throw Unsupported(node)
       }
@@ -702,7 +817,7 @@ internal module TypedProofExport
           | TExpr.LocalRef(local) when isPost && local.Name == "value" && !(local.ValKind is LocalValue.Kind.FunParm) => "value"
           | _ =>
             def parameter = Parameter(obj);
-            if (parameter != null && !parameter.Type.Fix().Equals(intType) && !parameter.Type.Fix().Equals(longType)
+            if (parameter != null && !IsNumber(parameter.Type.Fix())
                 && Numeric(parameter.Type.Fix()).IsSome) parameter.Name else null
         }
       }
@@ -737,7 +852,15 @@ internal module TypedProofExport
       }
     }
 
+    /// An expression's value where it is stored or stated.
     Encode(node : TExpr, isPost : bool) : string
+    {
+      def value = Loaded(node, isPost);
+      if (Uncut(node)) Into(NumberRange(Plain(node).Type.Fix()).Value, false, value) else value
+    }
+
+    /// An expression's value where it is computed with (see `Uncut').
+    Loaded(node : TExpr, isPost : bool) : string
     {
       def nested(parts : list[TExpr]) { string.Join(",", parts.Map(part => Encode(part, isPost)).ToArray()) }
       def plain = Plain(node);
@@ -771,10 +894,8 @@ internal module TypedProofExport
             | _ => throw Unsupported(node)
           }
         | TExpr.ArrayIndexer(obj, [index]) when ArrayName(obj) != null =>
-          "[\"index\"," + Stringify(ArrayName(obj)) + "," + Encode(index, isPost) + "]"
-        | TExpr.Literal(Literal.Integer(value, negative, _)) when
-            value <= (if (wide) (if (negative) 9223372036854775808UL else 9223372036854775807UL)
-                      else if (negative) 2147483648UL else 2147483647UL) =>
+          "[\"index\"," + Stringify(ArrayName(obj)) + "," + Loaded(index, isPost) + "]"
+        | TExpr.Literal(Literal.Integer(value, negative, _)) =>
           (if (negative) "-" else "") + value.ToString(System.Globalization.CultureInfo.InvariantCulture)
         | TExpr.Literal(Literal.Bool(true)) => "true"
         | TExpr.Literal(Literal.Bool(false)) => "false"
@@ -783,19 +904,46 @@ internal module TypedProofExport
         | TExpr.LocalRef(local) when isPost && local.Name == "value" && !(local.ValKind is LocalValue.Kind.FunParm) => Stringify("value")
         | TExpr.LocalRef(local) when locals.ContainsKey(local) => Stringify(locals[local])
         | TExpr.LocalRef when Parameter(plain) != null => Stringify(Parameter(plain).Name)
-        | TExpr.TypeConversion(inner, target, _, _) when target.Fix().Equals(inner.Type.Fix()) => Encode(inner, isPost)
+        | TExpr.TypeConversion(inner, target, _, _) when target.Fix().Equals(inner.Type.Fix()) => Loaded(inner, isPost)
+        // (a cast between integer types: one that always fits is the number itself)
+        | TExpr.TypeConversion(inner, target, kind, _) when IsNumber(target.Fix()) && IsNumber(inner.Type.Fix()) =>
+          def (lo, hi) = NumberRange(target.Fix()).Value;
+          def value = Loaded(inner, isPost);
+          // (inside 32 bits nothing is emitted for it: the same bits, read as the other type's)
+          if (Lossless(inner.Type.Fix(), target.Fix())) if (Uncut(inner) && hi - lo <= BigInteger(System.UInt32.MaxValue)) Into(ComputedIn(target.Fix(), node), false, value) else value
+          else match (kind)
+          {
+            | ConversionKind.IL(stops) | ConversionKind.DownCast(stops) => Into((lo, hi), stops, value)
+            | _ => throw Unsupported(node)
+          }
         | TExpr.Call(func, [a, b], _) when Operator(func) != null =>
           def op = Operator(func).Split('.')[0];
           // (`/' and `%' by a whole number above 0: rounded toward zero, as .NET does)
           def positive = match (Plain(b.expr)) { | TExpr.Literal(Literal.Integer(value, false, _)) => value > 0UL | _ => false };
           unless (["+", "-", "*", "<", "<=", ">", ">=", "==", "!="].Contains(op) || (op == "/" || op == "%") && positive) throw Unsupported(node);
-          def width(e : TExpr) { def ty = e.Type.Fix(); if (ty.Equals(longType)) 64 else if (ty.Equals(intType)) 32 else 0 }
-          when ((op == "+" || op == "-" || op == "*" || op == "/" || op == "%") && width(plain) != (if (wide) 64 else 32))
-            throw System.NotSupportedException($"the $op at $(node.Location) is not $(if (wide) 64 else 32)-bit arithmetic");
-          def number = "[" + Stringify(op) + "," + nested([a.expr, b.expr]) + "]";
-          // (`unchecked { }' and -checked-: the result wraps around to its type instead of stopping the program)
-          if ((op == "+" || op == "-" || op == "*") && !Operator(func).EndsWith(".s")) "[\"wrap\"," + (if (wide) "64" else "32") + "," + number + "]"
-          else number
+          def number = "[" + Stringify(op) + "," + Loaded(a.expr, isPost) + "," + Loaded(b.expr, isPost) + "]";
+          if (op == "+" || op == "-" || op == "*") Computed(Operator(func), plain.Type.Fix(), number, node) else number
+        | TExpr.Call(func, [a], _) when Operator(func) != null =>
+          def opcode = Operator(func);
+          def operand = a.expr.Type.Fix();
+          match ((NumberRange(operand), opcode.Split('.')))
+          {
+            | (Some((lo, hi)), parts) =>
+              match (parts[0] + (if (parts[0] == "unary") parts[1] else ""))
+              {
+                | "unary+" => Loaded(a.expr, isPost)
+                | "unary-" => Computed(opcode, plain.Type.Fix(), "[\"-\",0," + Loaded(a.expr, isPost) + "]", node)
+                // (every bit turned over: counting from the other end of the type)
+                | "unary~" => { def (l, h) = ComputedIn(plain.Type.Fix(), node); "[\"-\"," + (l + h).ToString() + "," + Loaded(a.expr, isPost) + "]" }
+                | "++" | "--" =>
+                  // (a small type's unchecked one leaves the extra bits to the store)
+                  def stops = !opcode.EndsWith(".f");
+                  when (!stops && hi - lo < BigInteger(System.Int32.MaxValue)) throw Unsupported(node);
+                  Into((lo, hi), stops, "[" + Stringify(if (parts[0] == "++") "+" else "-") + "," + Encode(a.expr, isPost) + ",1]")
+                | _ => throw Unsupported(node)
+              }
+            | _ => throw Unsupported(node)
+          }
         | TExpr.Call(_, args, _) when plain.SourceEffectOperation != null && !isPost =>
           def operation = plain.SourceEffectOperation;
           "[\"perform\"," + Stringify(operation.Effect.Name + "." + operation.Name) + ",[" + nested(args.Map(a => a.expr)) + "],"
@@ -822,7 +970,7 @@ internal module TypedProofExport
       {
         | _ when subtype != null => Stringify(subtype)
         | TExpr.ArrayIndexer(obj, [index]) when ArrayName(obj) != null =>
-          "[\"old_index\"," + Stringify(ArrayName(obj)) + "," + Encode(index, false) + "]"
+          "[\"old_index\"," + Stringify(ArrayName(obj)) + "," + Loaded(index, false) + "]"
         | TExpr.FieldMember => "[\"old_field\"," + Stringify(FieldPath(plain)) + "]"
         | _ when Parameter(plain) != null => Stringify(Parameter(plain).Name)
         | _ => throw Unsupported(node)
@@ -893,7 +1041,8 @@ internal module TypedProofExport
         mutable n = 2;
         while (taken.Contains(name)) { name = local.Name + "_" + n.ToString(); n += 1 }
         _ = taken.Add(name);
-        locals[local] = name
+        locals[local] = name;
+        when (local.Type != null) Note(name, local.Type.Fix())
       }
       locals[local]
     }
@@ -907,6 +1056,7 @@ internal module TypedProofExport
         mutable n = 2;
         while (taken.Contains(name)) { name = "folded_" + n.ToString(); n += 1 }
         _ = taken.Add(name);
+        Note(name, returned.Type.Fix());
         "[\"steps\"," + FoldStep(name, returned) + ",[\"return_value\"," + Stringify(name) + "]]"
       }
       else match (Plain(returned))
@@ -1049,7 +1199,7 @@ internal module TypedProofExport
           }
         | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && !local.IsMutable && Fold(value).IsSome =>
           FoldStep(Name(local), value)
-        | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && local.Type.Fix().Equals(intType) =>
+        | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && IsNumber(local.Type.Fix()) =>
           "[\"local_init\"," + Stringify(Name(local)) + "," + Encode(value, false) + "]"
         | TExpr.Assign(target, value) =>
           match (Plain(target))
@@ -1060,7 +1210,7 @@ internal module TypedProofExport
               def name = ArrayName(obj);
               unless (writes.Contains(name))
                 throw System.NotSupportedException("array assignment is outside the declared writes footprint: " + name);
-              "[\"array_store\"," + Stringify(name) + "," + Encode(index, false) + "," + written(node, Encode(value, false)) + "]"
+              "[\"array_store\"," + Stringify(name) + "," + Loaded(index, false) + "," + written(node, Encode(value, false)) + "]"
             | TExpr.FieldMember(obj, _) as field when Parameter(obj) != null && Mode(Parameter(obj).Name) == "exclusive" =>
               def path = FieldPath(field);
               unless (writes.Contains(path))
@@ -1149,7 +1299,8 @@ internal module TypedProofExport
 
     RangeJson(ty : FixedType) : string
     {
-      match (Numeric(ty)) { | Some((_, lo, hi)) => "[" + Number(lo) + "," + Number(hi) + "]" | _ => "null" }
+      // (a subtype's range has a third part: a value put into it is checked)
+      match (Numeric(ty)) { | Some((lo, hi, subtype)) => "[" + lo.ToString() + "," + hi.ToString() + (if (subtype) ",1]" else "]") | _ => "null" }
     }
 
     public Read(typed : TExpr) : string
@@ -1200,41 +1351,29 @@ internal module TypedProofExport
       // (several arrays: an exclusive one is no other argument's array, which the ownership checker ensures at each call)
       def arrayMethod = arrays.Length + variants.Length >= 1 && references.Length == arrays.Length + variants.Length;
       def resultShape = Numeric(method.ReturnType.Fix());
-      def bits = match (resultShape) { | Some((ty, _, _)) when ty.Equals(longType) => 64 | _ => 32 };
-      wide = bits == 64;
-      def baseType = if (bits == 64) longType else intType;
       unless (method.IsStatic && !parameters.Exists(p => p.Name == "value")
-              && scalars.ForAll(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(baseType) | _ => false })
               && (if (fieldMethod)
                     (references.Exists(p => Mode(p.Name) == "exclusive") || HasClaim(typed))
                     && references.ForAll(p => ["exclusive", "shared"].Contains(Mode(p.Name)))
-                  else resultShape.IsSome && (references.IsEmpty || arrayMethod && bits == 32)))
+                  else resultShape.IsSome && (references.IsEmpty || arrayMethod)))
         throw System.NotSupportedException(
           if (!method.IsStatic) "`" + method.Name + "' is an instance method: -prove proves static methods (module functions)"
           else if (parameters.Exists(p => p.Name == "value")) "a parameter is named `value', which `ensures' uses for the result"
           else if (method.ReturnType.Fix() is FixedType.Class(info, _) when info.FullName.StartsWith("System.Threading.Tasks.", System.StringComparison.Ordinal))
             "`" + method.Name + "' is async: -prove proves methods that return an integer directly"
-          else match (scalars.Find(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => !ty.Equals(baseType) | _ => false }))
+          else match (references.Find(p => !IsArray(p) && !IsVariant(p)))
           {
-            | Some(p) => "parameter `" + p.Name + "' is " + p.Type.ToString() + " and the result " + baseType.ToString() + ": one integer width per method"
+            | Some(p) => "parameter `" + p.Name + "' has type " + p.Type.ToString() + ": -prove reasons about integers and integer arrays"
             | _ =>
-              match (references.Find(p => !IsArray(p) && !IsVariant(p)))
-              {
-                | Some(p) => "parameter `" + p.Name + "' has type " + p.Type.ToString() + ": -prove reasons about integers and integer arrays"
-                | _ =>
-                  if (fieldMethod) "a method returning nothing is proved through an exclusive array or field it changes; `" + method.Name + "' has none"
-                  else if (resultShape.IsNone) "`" + method.Name + "' returns " + method.ReturnType.ToString() + ": -prove proves methods that return an integer"
-                  else "arrays are proved with int results; `" + method.Name + "' returns long"
-              }
+              if (fieldMethod) "a method returning nothing is proved through an exclusive array or field it changes; `" + method.Name + "' has none"
+              else "`" + method.Name + "' returns " + method.ReturnType.ToString() + ": -prove proves methods that return an integer"
           });
-      when (!fieldMethod && !method.ReturnType.Equals(baseType))
-        match (resultShape)
-        {
-          | Some((_, lo, hi)) when (bits == 64 && lo == System.Int64.MinValue && hi == System.Int64.MaxValue)
-                                || (bits == 32 && lo == System.Int32.MinValue && hi == System.Int32.MaxValue) =>
-            throw System.NotSupportedException("proof export cannot establish a predicate subtype result from range metadata");
-          | _ => ()
-        }
+      match (resultShape)
+      {
+        | Some((lo, hi, true)) when hi - lo == BigInteger(System.UInt32.MaxValue) || hi - lo == BigInteger(System.UInt64.MaxValue) =>
+          throw System.NotSupportedException("proof export cannot establish a predicate subtype result from range metadata");
+        | _ => ()
+      }
       writes = Metadata("ContractWriteAttribute");
       def effects = Metadata("EffectContractAttribute");
       def body = bodies.Head;
@@ -1269,7 +1408,7 @@ internal module TypedProofExport
       "{\"name\":" + Stringify(method.Name) +
         ",\"owner\":" + Stringify(method.DeclaringType.FullName) +
         ",\"source\":" + Stringify(method.Location.ToString()) +
-        ",\"scalarBits\":" + bits.ToString() +
+        ",\"types\":" + Types() +
         ",\"parameterRanges\":[" + string.Join(",", scalars.Map(p => RangeJson(p.Type.Fix())).ToArray()) + "]" +
         ",\"resultRange\":" + RangeJson(method.ReturnType.Fix()) +
         ",\"returnsValue\":" + (if (fieldMethod) "false" else "true") +

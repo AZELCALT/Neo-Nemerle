@@ -4,6 +4,8 @@ exactly the obligation it breaks, with a counterexample; verified libraries carr
 by digest. With --lean, Lean checks the same proof.lean files independently and must agree."""
 
 import argparse
+import concurrent.futures
+import os
 import pathlib
 import re
 import shutil
@@ -55,11 +57,21 @@ def check(name, ok, detail=''):
         failures.append(name)
 
 
+def each(rows):
+    """Runs the function below once for each row, a few at a time (each compiles a program of its own)."""
+    def run(case):
+        with concurrent.futures.ThreadPoolExecutor(max(1, min(4, (os.cpu_count() or 2) // 2))) as pool:
+            list(pool.map(case, rows))
+    return run
+
+
 # samples that prove, and how many obligations each has
 PROVED = [('scalar_proof', 3), ('call_proof', 6), ('field_proof', 3), ('counter_call_proof', 6),
           ('counter_sequence_proof', 18), ('counter_branch_proof', 8), ('counter_loop_proof', 13),
           ('counter_exit_proof', 20), ('array_search_proof', 22), ('array_write_proof', 19), ('subtype_proof', 9)]
-for name, count in PROVED:
+@each(PROVED)
+def case(row):
+    name, count = row
     code, out, directory = ncc(name, [samples / (name + '.n')])
     ok = code == 0 and f'all {count} obligations proved' in out
     words = (directory / 'proof.txt').read_text(encoding='utf-8') if (directory / 'proof.txt').exists() else ''
@@ -273,7 +285,9 @@ Main() : void
   System.Console.WriteLine($"$(Positive(a)) $(Bumped(a)[0]) $(Sum(a)) $(Shifted(a, 1))");
 }
 ''', 4, 'law of Map')]
-for name, text, count, bound in TYPED:
+@each(TYPED)
+def case(row):
+    name, text, count, bound = row
     source = work / (name + '.n')
     source.write_text(text, encoding='utf-8')
     code, out, directory = ncc(name, [source])
@@ -424,7 +438,9 @@ EXPECT = {
     'summary_branch': (False, 'may be one of 2 values', None),
     'summary_virtual': (False, 'nothing shows they differ', None),
 }
-for name, (modifier, calls) in CALLS.items():
+@each(CALLS.items())
+def case(row):
+    name, (modifier, calls) = row
     source = work / (name + '.n')
     source.write_text(PLAIN.replace('CopyFirst(dst', modifier + 'CopyFirst(dst', 1) + calls, encoding='utf-8')
     out_dll = work / (name + '.dll')
@@ -476,7 +492,9 @@ BROKEN = [
     ('array_bound', 'array_write_proof', ('index < values.Length && 0', 'index <= values.Length && 0'),
      {'Contract2.check_1_array_write_bounds', 'Contract2.check_2_array_bounds'}, 'array_length0 = '),
 ]
-for name, sample, (old, new), expected, example in BROKEN:
+@each(BROKEN)
+def case(row):
+    name, sample, (old, new), expected, example = row
     text = (samples / (sample + '.n')).read_text(encoding='utf-8')
     source = work / (name + '.n')
     source.write_text(text.replace(old, new, 1), encoding='utf-8')
@@ -489,7 +507,9 @@ for name, sample, (old, new), expected, example in BROKEN:
           ok and (rejected is None or rejected == expected),
           out[-2000:] + (f'\nfailed: {failed}' if failed != expected else '') + (f'\nLean rejects: {rejected}' if rejected else ''))
 
-for name, text, expected in FRAGMENT_BROKEN:
+@each(FRAGMENT_BROKEN)
+def case(row):
+    name, text, expected = row
     source = work / (name + '.n')
     source.write_text(text, encoding='utf-8')
     code, out, directory = ncc(name, [source])
@@ -749,7 +769,7 @@ check('loops without a written invariant prove from inferred ones' + (', Lean ag
 
 # sequences: a list[int] is a length and its elements; `[]' or a head and a tail one shorter; value calls anywhere in an
 # expression; recursion on the tail ends because the length goes down. Variants: which option, and its integer fields.
-for name, text, count, needles in [
+DATA = [
         ('sequences', '''using Nemerle.Imperative;
 
 Count(xs : list[int]) : int
@@ -820,7 +840,12 @@ Kind(s : Shape) : int
     | _ => 3
   }
 }
-''', 11, ['s is one of its 3 options', 'it calls variants_proofs.Width, which ends'])]:
+''', 11, ['s is one of its 3 options', 'it calls variants_proofs.Width, which ends'])]
+
+
+@each(DATA)
+def case(row):
+    name, text, count, needles = row
     source = work / (name + '_proofs.n')
     source.write_text(text, encoding='utf-8')
     code, out, directory = ncc(name + '_proofs', [source])
