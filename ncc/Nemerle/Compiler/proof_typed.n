@@ -6,6 +6,7 @@ using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.fixed_type;
 using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.proof_claims;
 using Nemerle.Compiler.type_builder;
 using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.Utility;
@@ -19,8 +20,83 @@ using SCG = System.Collections.Generic;
 /// that shadows another, an overloaded or imported callee and a literal's width are what the program means.
 internal module TypedProofExport
 {
-  /// Records `method' if its Ensures macro asked for it (see Nemerle.Assertions.ContractProofMarks).
+  /// Records `method' if its Ensures macro asked for it (see Nemerle.Assertions.ContractProofMarks), the claims in it,
+  /// and, for claims to look into, what a function of integers without a contract computes. `body' is null for the
+  /// method a file's or a class's claims are typed in.
   public Record(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    def claims = ProofClaims.Of(manager, method);
+    foreach (claim when claim.General != null in claims)
+      match (manager.UserData["Nemerle.ProofRecords"])
+      {
+        | sink is SCG.List[string] =>
+          claim.Seen = true;
+          try
+          {
+            def json = ReadGeneral(manager, method, claim);
+            lock (sink) sink.Add(json)
+          }
+          catch { | error is System.NotSupportedException => Message.Error(claim.At, "cannot prove the " + claim.Kind + " `" + claim.Text + "': " + error.Message) }
+        | _ => ()
+      }
+    unless (body == null)
+    {
+      RecordContract(manager, method, body, claims.Exists(c => c.General == null));
+      when (ProofClaims.Any(manager)) RecordDefinition(manager, method, body)
+    }
+  }
+
+  /// `property { e }' about every value of its names: a record with those names for parameters and nothing but the claim.
+  ReadGeneral(manager : ManagerClass, method : MethodBuilder, claim : Claim) : string
+  {
+    mutable header = null;
+    def visit(n : TExpr) : void
+    {
+      match (n) { | TExpr.DefFunctionsIn([f], _) when header == null => header = f | _ => () }
+      when (header == null) foreach (child in Children(n)) when (child != null) visit(child)
+    }
+    visit(claim.General);
+    when (header == null) throw System.NotSupportedException("it could not be typed");
+    match (header.body)
+    {
+      | FunBody.Typed(e) =>
+        def mark = match (Marks(e)) { | m :: _ => Inside(m) | [] => throw System.NotSupportedException("it could not be typed") };
+        Reader(manager, method, header.Parameters).General(claim, mark)
+      | _ => throw System.NotSupportedException("it could not be typed")
+    }
+  }
+
+  /// A static function of integers whose code is one expression: a claim may look at what it computes.
+  RecordDefinition(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    def contracts = match (manager.UserData["Nemerle.ProofMethods"]) { | m is SCG.HashSet[MethodBuilder] => lock (m) m.Contains(method) | _ => false };
+    when (!contracts && method.IsStatic && !method.IsConstructor)
+      match (manager.UserData["Nemerle.ProofRecords"])
+      {
+        | sink is SCG.List[string] =>
+          def json = try { Reader(manager, method).Definition(body) } catch { | _ is System.NotSupportedException => null };
+          when (json != null) lock (sink) sink.Add(json)
+        | _ => ()
+      }
+  }
+
+  /// The mark of a claim's check (`assert(ContractProof("fact", e))'), or null.
+  public ClaimMark(node : TExpr) : TExpr
+  {
+    match (node)
+    {
+      | TExpr.DebugInfo(inner, _) | TExpr.Block(_, inner) => ClaimMark(inner)
+      | TExpr.MacroEnvelope(_, the_macro, inner, _) when the_macro.GetName() == "assert" =>
+        match (Marks(inner)) { | [m] when ProofClaims.IsWord(Tag(m)) => m | _ => null }
+      | TExpr.MacroEnvelope(_, _, inner, _) when Tag(node) == null => ClaimMark(inner)
+      | _ => null
+    }
+  }
+
+  /// Whether a claim about the code there is among the statements under `node'.
+  public HasClaim(node : TExpr) : bool { ClaimMark(node) != null || Children(node).Exists(c => c != null && HasClaim(c)) }
+
+  RecordContract(manager : ManagerClass, method : MethodBuilder, body : TExpr, hasClaims : bool) : void
   {
     match ((manager.UserData["Nemerle.ProofMethods"], manager.UserData["Nemerle.ProofRecords"]))
     {
@@ -29,6 +105,7 @@ internal module TypedProofExport
         {
           def reader = Reader(manager, method);
           def json = reader.Read(body);
+          foreach (claim in ProofClaims.Of(manager, method)) when (reader.Claimed.Contains(claim.At.ToString())) claim.Seen = true;
           lock (sink) sink.Add(json);
           // (the postcondition's and loop invariants' checks, which are left out of the code once they are proved)
           match (manager.UserData["Nemerle.ProofChecks"])
@@ -40,7 +117,7 @@ internal module TypedProofExport
                 match (n)
                 {
                   | TExpr.MacroEnvelope(original, the_macro, expanded, _) when the_macro.GetName() == "assert"
-                      && Marks(expanded).Exists(m => Tag(m) == "ensures" || Tag(m) == "invariant") => found.Add(original)
+                      && Marks(expanded).Exists(m => Tag(m) == "ensures" || Tag(m) == "invariant" || ProofClaims.IsWord(Tag(m))) => found.Add(original)
                   | _ => ()
                 }
                 foreach (child in Children(n)) when (child != null) visit(child)
@@ -50,7 +127,7 @@ internal module TypedProofExport
             | _ => ()
           }
         }
-        catch { | error is System.NotSupportedException => Message.Error(method.Location, "-prove cannot prove `" + method.DeclaringType.Name + "." + method.Name + "': " + error.Message) }
+        catch { | error is System.NotSupportedException => unless (ProofClaims.Implicit(manager) && !hasClaims) Message.Error(method.Location, "-prove cannot prove `" + method.DeclaringType.Name + "." + method.Name + "': " + error.Message) }
       | _ => ()
     }
   }
@@ -186,6 +263,93 @@ internal module TypedProofExport
     mutable wide : bool;
     mutable writes : list[string] = [];
     mutable placeholders : list[string] = [];
+
+    /// The places of the claims read so far.
+    public Claimed : SCG.HashSet[string] = SCG.HashSet();
+
+    /// (for a claim about every value of some names: those names)
+    public this(manager : ManagerClass, method : MethodBuilder, names : list[TParameter])
+    {
+      this.manager = manager;
+      this.method = method;
+      parameters = names;
+      intType = manager.InternalType.Int32;
+      longType = manager.InternalType.Int64;
+      foreach (parameter in names) { modes[parameter.Name] = "shared"; _ = taken.Add(parameter.Name) }
+      arrays = names.Filter(IsArray);
+    }
+
+    static Place(at : Location) : string
+    {
+      "[" + Stringify(at.File) + "," + at.Line.ToString() + "," + at.Column.ToString() + "," + at.EndLine.ToString() + "," + at.EndColumn.ToString() + "]"
+    }
+
+    /// `["claim", word, condition, text, place]'
+    ClaimStep(kind : string, condition : TExpr, text : string, at : Location) : string
+    {
+      _ = Claimed.Add(at.ToString());
+      "[\"claim\"," + Stringify(kind) + "," + Encode(condition, false) + "," + Stringify(text) + "," + Place(at) + "]"
+    }
+
+    Shapes(variants : list[TParameter]) : string
+    {
+      string.Join(",", variants.Map(p => "[" + Stringify(p.Name) + ",["
+        + string.Join(",", VariantOptions(p.Type.Fix()).Map((option, fields) => "[" + Stringify(option.Name) + ",[" + Strings(fields) + "]]").ToArray()) + "]]").ToArray())
+    }
+
+    /// The record of a claim about every value of its names.
+    public General(claim : Claim, condition : TExpr) : string
+    {
+      def variants = parameters.Filter(IsVariant);
+      def scalars = parameters.Filter(p => Numeric(p.Type.Fix()).IsSome);
+      def references = parameters.Filter(p => Numeric(p.Type.Fix()).IsNone);
+      foreach (p in references)
+        unless (arrays.Contains(p) || variants.Contains(p))
+          throw System.NotSupportedException("`" + p.Name + "' is " + p.Type.Fix().ToString() + ": the prover reasons about integers, integer arrays and lists, and variants of integers"
+                                             + (if (p.Type.Fix() is FixedType.Class) "" else " (its type can be written: `(" + p.Name + " : int)')"));
+      wide = scalars.Exists(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(longType) | _ => false });
+      def baseType = if (wide) longType else intType;
+      unless (scalars.ForAll(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(baseType) | _ => false }))
+        throw System.NotSupportedException("its names are of int and of long: one integer width per claim");
+      def step = ClaimStep(claim.Kind, condition, claim.Text, claim.At);
+      "{\"name\":" + Stringify(claim.Kind + " at line " + claim.At.Line.ToString() + ":" + claim.At.Column.ToString()) +
+        ",\"claim\":" + Stringify(claim.Kind) +
+        ",\"owner\":" + Stringify(method.DeclaringType.FullName) +
+        ",\"source\":" + Stringify(claim.At.ToString()) +
+        ",\"scalarBits\":" + (if (wide) "64" else "32") +
+        ",\"parameterRanges\":[" + string.Join(",", scalars.Map(p => RangeJson(p.Type.Fix())).ToArray()) + "]" +
+        ",\"resultRange\":null,\"returnsValue\":false" +
+        ",\"arrays\":[" + Strings(arrays.Map(p => p.Name)) + "]" +
+        ",\"variants\":[" + Shapes(variants) + "]" +
+        ",\"lists\":[" + Strings(arrays.Filter(p => IsList(p.Type.Fix())).Map(p => p.Name)) + "]" +
+        ",\"references\":[" + Strings(references.Map(p => p.Name)) + "]" +
+        ",\"referenceModes\":[" + Strings(references.Map(_ => "shared")) + "]" +
+        ",\"placeholders\":[],\"argumentOrder\":[" + Strings(parameters.Map(p => p.Name)) + "]" +
+        ",\"writes\":[],\"effects\":[],\"parameters\":[" + Strings(scalars.Map(p => p.Name)) + "],\"requires\":[]" +
+        ",\"result\":[\"steps\"," + step + "],\"ensures\":true}"
+    }
+
+    /// The record of a function with no contract whose code is one integer expression of its integer parameters.
+    public Definition(typed : TExpr) : string
+    {
+      def result = Numeric(method.ReturnType.Fix());
+      wide = match (result) { | Some((ty, _, _)) => ty.Equals(longType) | _ => false };
+      def baseType = if (wide) longType else intType;
+      unless (result.IsSome && method.ReturnType.Fix().Equals(baseType) && parameters.ForAll(p => p.Type.Fix().Equals(baseType) && p.Kind == ParmKind.Normal))
+        throw System.NotSupportedException("not a function of integers");
+      // (the block a `return' would leave: with none in it, it is what it holds)
+      def bare(e : TExpr) : TExpr { match (Plain(e)) { | TExpr.Block(_, inner) => bare(inner) | plain => plain } }
+      def code = Encode(match (Flatten(bare(typed))) { | [one] => one | _ => throw System.NotSupportedException("not one expression") }, false);
+      "{\"name\":" + Stringify(method.Name) +
+        ",\"definition\":true,\"owner\":" + Stringify(method.DeclaringType.FullName) +
+        ",\"source\":" + Stringify(method.Location.ToString()) +
+        ",\"scalarBits\":" + (if (wide) "64" else "32") +
+        ",\"parameterRanges\":[" + string.Join(",", parameters.Map(p => RangeJson(p.Type.Fix())).ToArray()) + "]" +
+        ",\"resultRange\":" + RangeJson(method.ReturnType.Fix()) +
+        ",\"returnsValue\":true,\"arrays\":[],\"variants\":[],\"lists\":[],\"references\":[],\"referenceModes\":[],\"placeholders\":[]" +
+        ",\"argumentOrder\":[" + Strings(parameters.Map(p => p.Name)) + "],\"writes\":[],\"effects\":[]" +
+        ",\"parameters\":[" + Strings(parameters.Map(p => p.Name)) + "],\"requires\":[],\"result\":" + code + ",\"ensures\":true}"
+    }
 
     public this(manager : ManagerClass, method : MethodBuilder)
     {
@@ -706,6 +870,9 @@ internal module TypedProofExport
     {
       match (Plain(node))
       {
+        | _ when ClaimMark(node) != null => [node]
+        // (a block with a claim of its own stays one statement: the claim lasts to the end of that block)
+        | TExpr.Sequence(first, second) when Plain(first) is TExpr.Sequence && HasClaim(first) => first :: Flatten(second)
         | TExpr.Sequence(first, second) => Flatten(first) + Flatten(second)
         | TExpr.Literal(Literal.Void) => []
         | TExpr.TypeConversion(inner, target, _, _) when target.Fix().Equals(FixedType.Void()) => Flatten(inner)
@@ -818,8 +985,17 @@ internal module TypedProofExport
       {
         match (Marks(inner).Find(m => Tag(m) == name)) { | Some(m) => Inside(m) | _ => null }
       }
+      def claim = ClaimMark(node);
+      // (where a write is, for the claims it may break)
+      def written(at : TExpr, last : string) { if (Claimed.Count == 0) last else last + "," + Place(at.Location) }
       match (Plain(node))
       {
+        | _ when claim != null =>
+          def condition = Inside(claim);
+          def at = match (claim) { | TExpr.MacroEnvelope(original, _, _, _) => original | _ => null };
+          def (text, place) = match (at) { | PExpr.Call(_, [_, e]) => (e.ToString(), e.Location) | _ => (condition.ToString(), node.Location) };
+          ClaimStep(Tag(claim), condition, text, place)
+        | TExpr.Sequence => "[\"steps\"," + string.Join(",", Flatten(node).Map(s => Statement(s, fieldMethod, arrayMethod)).ToArray()) + "]"
         | _ when tag == "break" => "[\"break\"]"
         | _ when tag == "continue" => "[\"continue\"]"
         | _ when tag == "return" =>
@@ -875,17 +1051,17 @@ internal module TypedProofExport
           match (Plain(target))
           {
             | TExpr.LocalRef(local) when (arrayMethod || fieldMethod) && locals.ContainsKey(local) =>
-              "[\"local_set\"," + Stringify(locals[local]) + "," + Encode(value, false) + "]"
+              "[\"local_set\"," + Stringify(locals[local]) + "," + written(node, Encode(value, false)) + "]"
             | TExpr.ArrayIndexer(obj, [index]) when ArrayName(obj) != null && Mode(ArrayName(obj)) == "exclusive" =>
               def name = ArrayName(obj);
               unless (writes.Contains(name))
                 throw System.NotSupportedException("array assignment is outside the declared writes footprint: " + name);
-              "[\"array_store\"," + Stringify(name) + "," + Encode(index, false) + "," + Encode(value, false) + "]"
+              "[\"array_store\"," + Stringify(name) + "," + Encode(index, false) + "," + written(node, Encode(value, false)) + "]"
             | TExpr.FieldMember(obj, _) as field when Parameter(obj) != null && Mode(Parameter(obj).Name) == "exclusive" =>
               def path = FieldPath(field);
               unless (writes.Contains(path))
                 throw System.NotSupportedException("assignment to " + path + " is outside the declared writes footprint");
-              "[\"store\"," + Stringify(path) + "," + Encode(value, false) + "]"
+              "[\"store\"," + Stringify(path) + "," + written(node, Encode(value, false)) + "]"
             | _ => throw Unsupported(node)
           }
         // (a throw ends its path; a catch starts from what the try may have left; a finally runs on every exit)
@@ -1026,7 +1202,7 @@ internal module TypedProofExport
       unless (method.IsStatic && !parameters.Exists(p => p.Name == "value")
               && scalars.ForAll(p => match (Numeric(p.Type.Fix())) { | Some((ty, _, _)) => ty.Equals(baseType) | _ => false })
               && (if (fieldMethod)
-                    references.Exists(p => Mode(p.Name) == "exclusive")
+                    (references.Exists(p => Mode(p.Name) == "exclusive") || HasClaim(typed))
                     && references.ForAll(p => ["exclusive", "shared"].Contains(Mode(p.Name)))
                   else resultShape.IsSome && (references.IsEmpty || arrayMethod && bits == 32)))
         throw System.NotSupportedException(
@@ -1063,6 +1239,7 @@ internal module TypedProofExport
       {
         match (Plain(e))
         {
+          | _ when ClaimMark(e) != null => true
           | TExpr.Throw | TExpr.Try | TExpr.TryFinally | TExpr.HandleEffect => true
           | plain when plain.SourceEffectOperation != null => true
           | plain => Children(plain).Exists(c => c != null && needsSteps(c))

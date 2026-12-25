@@ -2,6 +2,7 @@ using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
 using System.Text.Json;
 using Nemerle.Compiler.proof_solver;
+using Nemerle.Compiler.proof_claims;
 
 /// Why a proof could not be set up (a construct outside the supported fragment, a missing contract).
 internal sealed class ProofError : System.Exception
@@ -18,6 +19,24 @@ internal sealed class ProofCheck
   public Goal : string;
   public Step : int;
   public mutable Outcome : ProofOutcome;
+  /// The claim it is about (its step in the record), or none; where a write that may break it is, and an input that breaks it.
+  public mutable About : option[JsonElement] = None();
+  public mutable Write : option[JsonElement] = None();
+  public mutable Broken : string;
+  /// The source names of the values it speaks of.
+  public Sources : SCG.Dictionary[string, string] = SCG.Dictionary();
+  /// An example's values (`x0 = -1, x1 = 2') by the names the source gives them, or null when it gives none.
+  public Readable(example : string) : string
+  {
+    def parts = SCG.List();
+    foreach (part in example.Split(array[", "], System.StringSplitOptions.None))
+    {
+      def at = part.IndexOf(" = ");
+      mutable source;
+      when (at > 0 && Sources.TryGetValue(part.Substring(0, at), out source)) parts.Add(source + part.Substring(at))
+    }
+    if (parts.Count == 0) null else string.Join(", ", parts)
+  }
   public this(name : string, parameters : SCG.List[string], assumptions : SCG.List[string], goal : string, step : int)
   { Name = name; Parameters = parameters; Assumptions = assumptions; Goal = goal; Step = step }
 }
@@ -55,6 +74,21 @@ internal sealed class ProofRecord
   public Bits : long { get { mutable v; if (Data.TryGetProperty("scalarBits", out v)) v.GetInt64() else 32L } }
   public ReturnsValue : bool { get { mutable v; Data.TryGetProperty("returnsValue", out v) && v.ValueKind == JsonValueKind.True } }
   public Key : string { get { ProofEngine.Key(Text("owner"), Text("name")) } }
+  /// Whether it is a statement about every value of its names (`property { ... }'), not a method.
+  public IsClaim : bool { get { Has("claim") } }
+  /// Whether it only says what a function without a contract computes.
+  public IsDefinition : bool { get { Has("definition") } }
+}
+
+/// A call evaluated on a path: which function, its arguments, the name of its result, and when it was evaluated.
+[Record]
+sealed class EvaluatedCall
+{
+  public Key : string;
+  public Arguments : SCG.List[string];
+  public Result : string;
+  public Path : string;
+  public Guards : list[string];
 }
 
 /// Values by key, in the order they were first set (the trace lists bindings in that order).
@@ -526,11 +560,29 @@ sealed class Collector
   arrayNames : SCG.List[string];
   entryParameters : SCG.List[string];
   steps : SCG.List[JsonElement];
+  /// What functions without a contract compute, and the claims proved before, which this proof may use.
+  definitions : SCG.Dictionary[string, ProofRecord];
+  properties : SCG.List[ProofRecord];
+  /// The claims this proof used, and the assumptions it makes itself.
+  public UsedClaims : SCG.HashSet[string] = SCG.HashSet();
+  public Assumed : SCG.List[JsonElement] = SCG.List();
+  /// The facts that hold to the end of the block being read, innermost first.
+  mutable active : list[JsonElement] = [];
+  /// While a claim about every value is read: what must hold for it to be evaluated at all (assumed, not checked).
+  mutable evaluated : SCG.List[string];
+  calls : SCG.List[EvaluatedCall] = SCG.List();
+  mutable pathNow : string = "entry";
+  mutable unfolded : int;
+  /// Names whose value is exactly what the code computes (so a counterexample over them is a real one).
+  exact : SCG.HashSet[string] = SCG.HashSet();
 
-  public this(method : ProofRecord, methods : SCG.Dictionary[string, ProofRecord])
+  public this(method : ProofRecord, methods : SCG.Dictionary[string, ProofRecord],
+              definitions : SCG.Dictionary[string, ProofRecord], properties : SCG.List[ProofRecord])
   {
     this.method = method;
     this.methods = methods;
+    this.definitions = definitions;
+    this.properties = properties;
     bits = method.Bits;
     lower = -(System.Numerics.BigInteger.One << ((bits - 1) :> int));
     upper = (System.Numerics.BigInteger.One << ((bits - 1) :> int)) - 1;
@@ -605,8 +657,15 @@ sealed class Collector
 
   AddCheck(label : string, facts : SCG.List[string], goal : string, names : SCG.List[string]) : void
   {
+    when (evaluated != null) { evaluated.Add(goal); return }
     def name = "check_" + (Checks.Count + 1).ToString() + "_" + label;
     Checks.Add(ProofCheck(name, names, facts, goal, Trace.Count));
+    foreach (key in bindings.Keys)
+    {
+      def kind = if (Bindings.IsPair(key)) Bindings.Kind(key) else "";
+      when (kind == "" || kind == "field" || kind == "length")
+        Checks[Checks.Count - 1].Sources[bindings[key]] = if (kind == "") key else if (kind == "field") Bindings.Name(key) else Bindings.Name(key) + ".Length"
+    }
     Trace.Add("check  " + goal + " [" + name + "]");
   }
 
@@ -619,7 +678,7 @@ sealed class Collector
     {
       def extended = SCG.List(facts);
       foreach (g in guards) extended.Add(g);
-      AddCheck("array_bounds", extended, bound, names);
+      AddCheck("array_bounds", extended, if (evaluated != null) Under(guards, bound) else bound, names);
       unless (guards.IsEmpty) Trace.Add("       evaluated only when " + string.Join(" ∧ ", guards));
     }
     foreach (a in arithmetic) AddCheck(label, facts, Fits(a), names);
@@ -733,7 +792,7 @@ sealed class Collector
       {
         unless (state.Destination == "next" || state.Destination == "return" || state.Destination == "throw")
           throw ProofError(state.Destination + " has no enclosing loop");
-        unless (state.Destination == "throw") CheckExit(state.Current, state.Facts, state.Names, state.Path);
+        unless (state.Destination == "throw" || method.IsClaim) CheckExit(state.Current, state.Facts, state.Names, state.Path);
       }
     }
   }
@@ -1198,6 +1257,7 @@ sealed class Collector
       unless (arrayContent) known = Plus(known, Fits(value));
       Trace.Add("bind   " + (if (Bindings.IsPair(field)) Bindings.Name(field) else field) + " = " + value + " at an arbitrary loop head");
     }
+    known = Still(head, known);
     when (stated)
       foreach (clause in ProofEngine.Clauses(invariant))
       {
@@ -1507,7 +1567,23 @@ sealed class Collector
     mutable names = startNames;
     def key = ProofEngine.Key(method.Text("owner"), calleeName);
     mutable callee;
-    unless (methods.TryGetValue(key, out callee)) throw ProofError(calleeName + " must have an exported contract in this proof run");
+    // (a claim looks at what the function computes; so does a method that calls one without a contract)
+    if ((method.IsClaim || !methods.ContainsKey(key)) && Code(key) != null)
+    {
+      def values = arguments.ConvertAll(a => CheckedExpression(a, current, facts, names, "argument_overflow"));
+      (facts, names) = Release(current, facts, names, calleeName);
+      // (what its code computes is known when it returns; that it returns is not shown here)
+      _ = PureCalls.Add(ProofEngine.Dotted(key));
+      def (value, known, all) = Unfold(key, values, [], [], facts, names);
+      facts = known; names = all;
+      unless (method.IsClaim) foreach (p in properties) facts = Instances(p, null, facts, names);
+      (value, facts, names)
+    }
+    else
+    {
+    unless (methods.TryGetValue(key, out callee))
+      throw ProofError(if (method.IsClaim) "the prover cannot look into `" + calleeName + "': it reads functions of integers whose code is one expression, and functions with an `ensures'"
+                       else calleeName + " must have an exported contract in this proof run");
     when (callee.Bits != bits) throw ProofError(calleeName + " uses a different integer width");
     unless (callee.ReturnsValue) throw ProofError(calleeName + " returns nothing: it is called as a statement");
     _ = Dependencies.Add(key);
@@ -1577,8 +1653,14 @@ sealed class Collector
     facts = Plus(Plus(facts, Inside(value, lo, hi)), post);
     Trace.Add("bind   " + value + " = " + calleeName + "(...) on normal return");
     Trace.Add("fact   " + post + " (postcondition from " + calleeName + ")");
+    when (properties.Count > 0 && Code(key) != null)
+    {
+      calls.Add(EvaluatedCall(key, scalarValues.ConvertAll(Canonical), value, pathNow, []));
+      foreach (p in properties) facts = Instances(p, null, facts, names)
+    }
     (facts, names) = Release(current, facts, names, calleeName);
     (value, facts, names)
+    }
   }
 
   /// The option names of a variant parameter, by index.
@@ -1627,7 +1709,7 @@ sealed class Collector
       unless (contents) facts = Plus(facts, Fits(value));
       Trace.Add("bind   " + (if (Bindings.IsPair(key)) Bindings.Name(key) else key) + " = " + value + ", whatever " + what + " left it as");
     }
-    (b, facts, names)
+    (b, Still(b, facts), names)
   }
 
   static Leaves(head : string) : bool { head == "break" || head == "return" || head == "return_value" }
@@ -1667,7 +1749,417 @@ sealed class Collector
     calls.Add(found);
   }
 
+  /// `fact' when every one of `guards' holds.
+  static Under(guards : list[string], fact : string) : string
+  { if (guards.IsEmpty) fact else "(¬ (" + string.Join(" ∧ ", guards.Map(g => "(" + g + ")").ToArray()) + ") ∨ (" + fact + "))" }
+
+  static Added(items : SCG.List[string], item : string) : SCG.List[string] { if (items.Contains(item)) items else Plus(items, item) }
+
+  /// A number in one form whatever way it was written (`((n - 1) + 1)' is `n'), so that equal arguments look equal.
+  static Canonical(text : string) : string
+  {
+    def sum = SCG.SortedDictionary.[string, System.Numerics.BigInteger](System.StringComparer.Ordinal);
+    mutable constant = System.Numerics.BigInteger.Zero;
+    mutable linear = true;
+    def visit(t : ProofTerm, by : System.Numerics.BigInteger) : void
+    {
+      match (t)
+      {
+        | ProofTerm.Number(v) => constant += v * by
+        | ProofTerm.Name(n) => mutable c; _ = sum.TryGetValue(n, out c); sum[n] = c + by
+        | ProofTerm.Plus(a, b) => visit(a, by); visit(b, by)
+        | ProofTerm.Minus(a, b) => visit(a, by); visit(b, -by)
+        | ProofTerm.Times(a, b) =>
+          match ((a.Constant, b.Constant)) { | (Some(k), _) => visit(b, by * k) | (_, Some(k)) => visit(a, by * k) | _ => linear = false }
+        | _ => linear = false
+      }
+    }
+    match (try { ProofText.Parse(text + " = 0") } catch { | _ is System.Exception => null })
+    {
+      | ProofFact.Compare(_, term, _) => visit(term, System.Numerics.BigInteger.One)
+      | _ => linear = false
+    }
+    if (!linear || text.Contains("Int.t")) text
+    else
+    {
+      mutable r = null;
+      foreach (pair when !pair.Value.IsZero in sum)
+      {
+        def size = System.Numerics.BigInteger.Abs(pair.Value);
+        def part = if (size.IsOne) pair.Key else "(" + size.ToString() + " * " + pair.Key + ")";
+        r = if (r == null) (if (pair.Value.Sign < 0) "(0 - " + part + ")" else part) else "(" + r + (if (pair.Value.Sign < 0) " - " else " + ") + part + ")"
+      }
+      if (r == null) (if (constant.Sign < 0) "(" + constant.ToString() + ")" else constant.ToString())
+      else if (constant.IsZero) r
+      else "(" + r + (if (constant.Sign < 0) " - " else " + ") + System.Numerics.BigInteger.Abs(constant).ToString() + ")"
+    }
+  }
+
+  static IsNumber(text : string) : bool { mutable v; System.Numerics.BigInteger.TryParse(text.Trim(array['(', ')']), out v) }
+
+  /// The code of a function that is one expression of its integer parameters (so equal arguments give equal results), or null.
+  Code(key : string) : ProofRecord
+  {
+    def look(key : string, seen : list[string]) : ProofRecord
+    {
+      mutable record;
+      if (!definitions.TryGetValue(key, out record) && !methods.TryGetValue(key, out record)) null
+      else if (record.VerifiedAssembly != null || record.IsClaim || record.Bits != bits || ProofEngine.Head(record["result"]) == "steps"
+               || record.Strings("references").Count > 0) null
+      else if (seen.Contains(key)) record
+      else
+      {
+        mutable ok = true;
+        def visit(node : JsonElement) : void
+        {
+          match (ProofEngine.Head(node))
+          {
+            | null => ()
+            | "call" => when (look(ProofEngine.Key(record.Text("owner"), node[1].GetString()), key :: seen) == null) ok = false
+            | "perform" => ok = false
+            | _ => ()
+          }
+          foreach (child in ProofEngine.Items(node)) visit(child)
+        }
+        visit(record["result"]);
+        if (ok) record else null
+      }
+    }
+    look(key, [])
+  }
+
+  Valid(call : EvaluatedCall, names : SCG.List[string]) : bool { names.Contains(call.Result) && pathNow.StartsWith(call.Path, System.StringComparison.Ordinal) }
+
+  /// The result of a function's code for some arguments: a name, with what the code says about it as facts. A call of
+  /// itself inside is named too but not opened again, unless its arguments are plain numbers (then it is computed).
+  Unfold(key : string, given : SCG.List[string], guards : list[string], chain : list[string],
+         facts : SCG.List[string], names : SCG.List[string]) : string * SCG.List[string] * SCG.List[string]
+  {
+    mutable facts = facts;
+    mutable names = names;
+    def record = Code(key);
+    def arguments = given.ConvertAll(Canonical);
+    def before = calls.Find(c => c.Key == key && Valid(c, names) && c.Arguments.TrueForAll(a => arguments[c.Arguments.IndexOf(a)] == a) && string.Join("|", c.Arguments) == string.Join("|", arguments));
+    def result =
+      if (before != null) before.Result
+      else
+      {
+        nextResult++;
+        def name = "call_result" + nextResult.ToString();
+        names = Plus(names, name);
+        def (lo, hi) = RangeOf(record["resultRange"]);
+        facts = Plus(facts, Inside(name, lo, hi));
+        Trace.Add("bind   " + name + " = " + ProofEngine.Dotted(key) + "(" + string.Join(", ", arguments) + ")");
+        name
+      };
+    def open = if (arguments.TrueForAll(IsNumber)) unfolded < 400 && chain.Length < 60 else !chain.Contains(key) && unfolded < 60;
+    def again = before != null && before.Guards.IsEmpty;
+    calls.Add(EvaluatedCall(key, arguments, result, pathNow, guards));
+    when (open && !again)
+    {
+      unfolded++;
+      _ = exact.Add(result);
+      def parameters = record.Strings("parameters");
+      def b = Bindings();
+      for (mutable i = 0; i < parameters.Count; i++) b.Set(parameters[i], arguments[i]);
+      foreach (requirement in record["requires"].EnumerateArray())
+        facts = Added(facts, Under(guards, ProofEngine.Encode(requirement, b, SCG.List(), null, [])));
+      mutable inner = 0;
+      def value(node : JsonElement, guards : list[string]) : string
+      {
+        // (its calls first, then its own arithmetic, which fitted, or the call would not have returned)
+        def named(n : JsonElement) : string
+        {
+          if (ProofEngine.Head(n) == "call")
+          {
+            def values = ProofEngine.Items(n[2]).ConvertAll(a => value(a, guards));
+            def (r, known, all) = Unfold(ProofEngine.Key(record.Text("owner"), n[1].GetString()), values, guards, key :: chain, facts, names);
+            facts = known; names = all;
+            inner++;
+            def slot = "\u00a7unfold" + inner.ToString();
+            b.Set(slot, r);
+            System.Text.Json.JsonSerializer.Serialize.[string](slot)
+          }
+          else if (n.ValueKind == JsonValueKind.Array) "[" + string.Join(",", ProofEngine.Items(n).ConvertAll(named)) + "]"
+          else n.GetRawText()
+        }
+        def arithmetic = SCG.List();
+        def text = ProofEngine.Encode(JsonDocument.Parse(named(node)).RootElement, b, arithmetic, null, []);
+        foreach (a in arithmetic) facts = Added(facts, Under(guards, Fits(a)));
+        text
+      }
+      def walk(node : JsonElement, guards : list[string]) : void
+      {
+        if (ProofEngine.Head(node) == "if")
+        {
+          def condition = value(node[1], guards);
+          // (a condition on plain numbers is decided here, so a computation follows one path)
+          def decided = match (try { ProofText.Parse(condition) } catch { | _ is System.Exception => null })
+          {
+            | ProofFact.Compare(_, l, r) when l.Constant.IsSome && r.Constant.IsSome => if (Holds(SCG.List(), condition)) 1 else 2
+            | _ => 0
+          };
+          when (decided != 2) walk(node[2], if (decided == 1) guards else guards + [condition]);
+          when (decided != 1) walk(node[3], if (decided == 2) guards else guards + ["¬ (" + condition + ")"])
+        }
+        else
+        {
+          def v = value(node, guards);
+          def equation = result + " = " + (if (IsNumber(Canonical(v))) Canonical(v) else v);
+          facts = Added(facts, Under(guards, equation));
+          Trace.Add("fact   " + Under(guards, equation) + " (the code of " + ProofEngine.Dotted(key) + ")")
+        }
+      }
+      walk(record["result"], guards)
+    }
+    (result, facts, names)
+  }
+
+  /// What earlier claims say about the calls evaluated here: each claim whose own calls all appear among them, with the
+  /// values its names then have. With `down' (this claim itself, one of its names), the claim for smaller values of
+  /// that name from 0 up: induction.
+  Instances(claim : ProofRecord, down : string, facts : SCG.List[string], names : SCG.List[string]) : SCG.List[string]
+  {
+    mutable known = facts;
+    def step = ProofEngine.From(claim["result"], 1)[0];
+    def variables = claim.Strings("parameters");
+    def owner = claim.Text("owner");
+    when (claim.Strings("references").Count > 0) return known;
+    def patterns = SCG.List();
+    def collect(node : JsonElement) : void
+    {
+      when (ProofEngine.Head(node) == "call") patterns.Add(node);
+      foreach (child in ProofEngine.Items(node)) collect(child)
+    }
+    collect(step[2]);
+    def here = calls.FindAll(c => Valid(c, names));
+    def seen = SCG.HashSet();
+    def use(values : SCG.Dictionary[string, string]) : void
+    {
+      def key = string.Join("|", variables.ConvertAll(v => values[v]));
+      when (seen.Count < 40 && seen.Add(key))
+      {
+        def b = Bindings();
+        foreach (v in variables) b.Set(v, values[v]);
+        mutable premises = [];
+        mutable missing = false;
+        mutable inner = 0;
+        def arithmetic = SCG.List();
+        def value(node : JsonElement) : string { ProofEngine.Encode(JsonDocument.Parse(named(node)).RootElement, b, arithmetic, null, []) }
+        and named(n : JsonElement) : string
+        {
+          if (ProofEngine.Head(n) == "call")
+          {
+            def arguments = ProofEngine.Items(n[2]).ConvertAll(a => if (missing) "0" else Canonical(value(a)));
+            def at = ProofEngine.Key(owner, n[1].GetString());
+            def text = string.Join("|", arguments);
+            def call = if (missing) null else here.Find(c => c.Key == at && string.Join("|", c.Arguments) == text);
+            if (call == null) { missing = true; "0" }
+            else
+            {
+              foreach (g in call.Guards) unless (premises.Contains(g)) premises ::= g;
+              inner++;
+              def slot = "\u00a7use" + inner.ToString();
+              b.Set(slot, call.Result);
+              System.Text.Json.JsonSerializer.Serialize.[string](slot)
+            }
+          }
+          else if (n.ValueKind == JsonValueKind.Array) "[" + string.Join(",", ProofEngine.Items(n).ConvertAll(named)) + "]"
+          else n.GetRawText()
+        }
+        def statement = value(step[2]);
+        unless (missing)
+        {
+          foreach (v in variables) unless (variables.Contains(v) && bindings.Contains(v) && bindings[v] == values[v]) premises ::= Fits(values[v]);
+          foreach (a in arithmetic) premises ::= Fits(a);
+          when (down != null) premises ::= "0 ≤ " + values[down] + " ∧ " + values[down] + " < " + bindings[down];
+          def fact = Under(premises.Rev(), statement);
+          unless (known.Contains(fact) || down != null && values[down] == bindings[down])
+          {
+            known = Plus(known, fact);
+            Trace.Add("fact   " + fact + (if (down != null) " (induction: the claim for a smaller " + down + ")" else " (" + claim.Text("name") + ")"));
+            when (down == null) _ = UsedClaims.Add(claim.Key)
+          }
+        }
+      }
+    }
+    def bind(at : int, values : SCG.Dictionary[string, string]) : void
+    {
+      if (variables.TrueForAll(values.ContainsKey)) use(values)
+      else when (at < patterns.Count)
+      {
+        def pattern = patterns[at];
+        def given = ProofEngine.Items(pattern[2]);
+        def key = ProofEngine.Key(owner, pattern[1].GetString());
+        foreach (call when call.Key == key in here)
+        {
+          def extended = SCG.Dictionary.[string, string](values);
+          mutable fits = given.Count == call.Arguments.Count;
+          for (mutable i = 0; fits && i < given.Count; i++)
+            when (given[i].ValueKind == JsonValueKind.String)
+            {
+              def v = given[i].GetString();
+              mutable already;
+              if (extended.TryGetValue(v, out already)) fits = already == call.Arguments[i] else extended[v] = call.Arguments[i]
+            };
+          when (fits && extended.Count > values.Count) bind(at + 1, extended)
+        }
+        bind(at + 1, values)
+      }
+    }
+    // (the names no call has keep their values, for induction)
+    if (down == null) bind(0, SCG.Dictionary())
+    else
+    {
+      bind(0, SCG.Dictionary());
+      foreach (call when call.Arguments.Count > 0 in here)
+      {
+        def values = SCG.Dictionary();
+        foreach (v in variables) values[v] = if (v == down) Canonical("(" + bindings[v] + " - 1)") else bindings[v];
+        when (seen.Count == 0 || !seen.Contains(string.Join("|", variables.ConvertAll(v => values[v])))) use(values)
+      }
+    }
+    known
+  }
+
+  /// `fact { e }', `property { e }' or `assume { e }' on a path.
+  ClaimHere(step : JsonElement, state : PathState) : PathState
+  {
+    // (`a && b': a, then b knowing a, as it is evaluated)
+    def parts = ProofEngine.Clauses(step[2]);
+    if (parts.Count < 2 || Breaks(step) != null) ClaimPart(step, state)
+    else
+    {
+      mutable current = state;
+      foreach (part in parts)
+      {
+        def one = "[" + step[0].GetRawText() + "," + step[1].GetRawText() + "," + part.GetRawText() + "," + step[3].GetRawText() + "," + step[4].GetRawText() + "]";
+        current = ClaimPart(JsonDocument.Parse(one).RootElement, current)
+      }
+      current
+    }
+  }
+
+  /// An input for which running the code makes a claim about every value false, or null.
+  Breaks(step : JsonElement) : string
+  {
+    if (method.IsClaim && method.Strings("references").Count == 0)
+      ClaimTester(key => { mutable r; if (methods.TryGetValue(key, out r) || definitions.TryGetValue(key, out r)) r else null }, bits)
+        .Break(step[2], method.Text("owner"), method.Strings("parameters"))
+    else null
+  }
+
+  ClaimPart(step : JsonElement, state : PathState) : PathState
+  {
+    def kind = step[1].GetString();
+    def text = step[3].GetString();
+    def general = method.IsClaim;
+    // (tried on real inputs first: one that breaks it settles the matter)
+    def settled = Breaks(step);
+    when (settled != null)
+    {
+      AddCheck(kind, state.Facts, "False", state.Names);
+      Checks[Checks.Count - 1].About = Some(step);
+      Checks[Checks.Count - 1].Broken = settled;
+      return state
+    }
+    when (general) evaluated = SCG.List();
+    mutable (expression, bound, facts, names) = (step[2], state.Current, state.Facts, state.Names);
+    mutable goal;
+    try
+    {
+      def (e, b, f, n) = Hoist(step[2], state.Current, state.Facts, state.Names);
+      expression = e; bound = b; facts = f; names = n;
+      goal = CheckedExpression(expression, bound, facts, names, kind + "_overflow");
+      when (general) foreach (e in evaluated) facts = Added(facts, e)
+    }
+    finally { evaluated = null }
+    foreach (p in properties) unless (p.Key == method.Key) facts = Instances(p, null, facts, names);
+    when (general && Holds(facts, "False"))
+      throw ProofError("the " + kind + " `" + text + "' can never be evaluated, so it says nothing");
+    mutable proved = Holds(facts, goal);
+    when (general && !proved)
+      foreach (v when !proved in method.Strings("parameters"))
+      {
+        def traced = Trace.Count;
+        def more = Instances(method, v, facts, names);
+        if (more.Count > facts.Count && Holds(more, goal)) { proved = true; facts = more }
+        else Trace.RemoveRange(traced, Trace.Count - traced)
+      }
+    def refuted = !proved && Refuted(facts, goal, names);
+    if (kind == "assume" && !proved && !refuted)
+    {
+      unless (Assumed.Exists(a => a.GetRawText() == step.GetRawText())) Assumed.Add(step);
+      Trace.Add("fact   " + goal + " (ASSUMED: nothing contradicts it, and it is not proved)")
+    }
+    else
+    {
+      AddCheck(kind, facts, goal, names);
+      Checks[Checks.Count - 1].About = Some(step);
+      Trace.Add("fact   " + goal + " (" + kind + ")")
+    }
+    PathState(state.Current, Plus(facts, goal), names, state.Path, "next")
+  }
+
+  /// Whether some real input breaks a goal here: it is false whenever the facts hold, or there is an example over
+  /// names whose values are exactly what the code computes.
+  Refuted(facts : SCG.List[string], goal : string, names : SCG.List[string]) : bool
+  {
+    if (Holds(facts, "False")) false
+    else if (Holds(facts, "¬ (" + goal + ")")) true
+    else names.TrueForAll(n => entryParameters.Contains(n) || exact.Contains(n)) && arrayNames.Count == 0 && calls.TrueForAll(c => exact.Contains(c.Result))
+         && !facts.Exists(f => f.Contains("Int.t")) && !goal.Contains("Int.t")
+         && Outcome(facts, goal).HasExample
+  }
+
+  static Outcome(facts : SCG.List[string], goal : string) : ProofOutcome
+  {
+    def named = SCG.List();
+    for (mutable i = 0; i < facts.Count; i++) named.Add(("h" + i.ToString(), ProofText.Parse(facts[i])));
+    ProofSolver.Prove(Nemerle.Collections.NList.FromArray(named.ToArray()), ProofText.Parse(goal))
+  }
+
+  /// After a write: each fact of the blocks around it that the write touches must still hold.
+  Kept(step : JsonElement, before : Bindings, current : Bindings, start : SCG.List[string], names : SCG.List[string]) : SCG.List[string]
+  {
+    mutable facts = start;
+    foreach (fact in active)
+    {
+      def at(b : Bindings) : string { try { ProofEngine.Encode(fact[2], b, SCG.List(), SCG.List(), []) } catch { | _ is ProofError => null } }
+      def now = at(current);
+      when (now != null && now != at(before))
+      {
+        AddCheck("fact_kept", facts, CheckedExpression(fact[2], current, facts, names, "fact_overflow"), names);
+        def check = Checks[Checks.Count - 1];
+        check.About = Some(fact);
+        def last = step[step.GetArrayLength() - 1];
+        when (last.ValueKind == JsonValueKind.Array && last.GetArrayLength() == 5 && last[1].ValueKind == JsonValueKind.Number) check.Write = Some(last);
+        facts = Plus(facts, now);
+      }
+    }
+    facts
+  }
+
+  /// The facts of the blocks around, for values that several writes may have made: each write kept them.
+  Still(current : Bindings, start : SCG.List[string]) : SCG.List[string]
+  {
+    mutable facts = start;
+    foreach (fact in active)
+      match (try { ProofEngine.Encode(fact[2], current, SCG.List(), SCG.List(), []) } catch { | _ is ProofError => null })
+      {
+        | null => ()
+        | now => facts = Added(facts, now)
+      }
+    facts
+  }
+
   Execute(block : SCG.IEnumerable[JsonElement], start : list[PathState]) : SCG.List[PathState]
+  {
+    def outer = active;
+    try { ExecuteBlock(block, start) } finally { active = outer }
+  }
+
+  ExecuteBlock(block : SCG.IEnumerable[JsonElement], start : list[PathState]) : SCG.List[PathState]
   {
     mutable states = SCG.List(start);
     foreach (step in block)
@@ -1678,8 +2170,20 @@ sealed class Collector
         else
         {
           Trace.Add("  path   " + state.Path);
+          pathNow = state.Path;
           match (ProofEngine.Head(step))
           {
+            | "claim" => following.Add(ClaimHere(step, state))
+            // (`def m = if (c) a else b': each way, with its own value)
+            | "local_init" when ProofEngine.Head(step[2]) == "if" && !ProofEngine.IsFact(step[2])
+            | "local_set" when ProofEngine.Head(step[2]) == "if" && !ProofEngine.IsFact(step[2]) =>
+              def choice = step[2];
+              def assign(value : JsonElement) : string
+              {
+                "[" + string.Join(",", ProofEngine.Items(step).ConvertAll(part => if (part.ValueKind == JsonValueKind.Array && part.GetRawText() == choice.GetRawText()) value.GetRawText() else part.GetRawText())) + "]"
+              }
+              def both = "[\"branch\"," + choice[1].GetRawText() + ",[" + assign(choice[2]) + "],[" + assign(choice[3]) + "]]";
+              following.AddRange(Execute([JsonDocument.Parse(both).RootElement], [state]))
             | "branch" =>
               def guard = CheckedExpression(step[1], state.Current, state.Facts, state.Names, "condition_overflow");
               foreach ((label, condition, arm) in [("then", guard, step[2]), ("else", "¬ (" + guard + ")", step[3])])
@@ -1761,7 +2265,7 @@ sealed class Collector
               aborted = SCG.List();
               def (current, facts, names) = Advance(step, state.Current, state.Facts, state.Names);
               foreach (a in aborted) following.Add(PathState(a.Current, a.Facts, a.Names, state.Path + " / the handler ends it", "return"));
-              following.Add(PathState(current, facts, names, state.Path, "next"))
+              following.Add(PathState(current, if (active.IsEmpty) facts else Kept(step, state.Current, current, facts, names), names, state.Path, "next"))
             | "throw" =>
               def possible = !Holds(state.Facts, "False");
               ThrowPaths.Add((state.Path, possible));
@@ -1805,10 +2309,11 @@ sealed class Collector
               following.Add(PathState(state.Current, state.Facts, state.Names, route, destination))
             | _ =>
               def (current, facts, names) = Advance(step, state.Current, state.Facts, state.Names);
-              following.Add(PathState(current, facts, names, state.Path, "next"))
+              following.Add(PathState(current, if (active.IsEmpty) facts else Kept(step, state.Current, current, facts, names), names, state.Path, "next"))
           }
         }
       states = following;
+      when (ProofEngine.Head(step) == "claim" && step[1].GetString() == "fact") active = step :: active;
     }
     states
   }

@@ -1557,6 +1557,50 @@ else
 big
 ```
 
+## Facts, properties and assumptions
+
+Three statements say something about the program that the compiler checks while it
+compiles. No option is needed, and `-prove:DIR` writes the proofs out.
+
+A `property` is about every value of the names nothing else defines. It is proved
+once, from the code of the functions it calls, and later proofs may use it:
+
+```nemerle
+Sum(n : int) : int { if (n <= 0) 0 else n + Sum(n - 1) }
+
+property { Sum(x) >= 0 }
+property { Sum(10) == 55 }
+System.Console.WriteLine(Sum(4));
+```
+
+A property says what a call returns when it returns. An `x` whose sum does not fit
+an `int` stops the program with an overflow, so the property says nothing about it.
+A property that is wrong is an error that names a value: `Sum(x) <= 20` is reported
+as false for `x = 7`.
+
+A `fact` must hold where it is written and until its block ends. An assignment that
+could break it is an error at that assignment:
+
+```nemerle
+Clamp(n : int) : int
+{
+  mutable m = if (n < 0) 0 else n;
+  fact { m >= 0 }
+  when (m > 100) m = 100;
+  m
+}
+System.Console.WriteLine(Clamp(-5));
+```
+
+An `assume` is a claim to test. One that some input breaks is an error; one that is
+neither broken nor proved is kept as a check when the program runs, and the report
+of every proof that uses it says `Proved, assuming`.
+
+A statement the prover cannot read, such as one inside a lambda, is an error, never
+skipped. A `property` or an `assume` may stand in a method, in a class or in a file;
+a `fact` stands in a method. `fact`, `property` and `assume` stay ordinary names
+everywhere else: `fact(5)` is a call.
+
 ## Values of several types
 
 This part uses what came before: `when (c) x` runs `x` when `c` holds, and `match` with `is` patterns checks which type

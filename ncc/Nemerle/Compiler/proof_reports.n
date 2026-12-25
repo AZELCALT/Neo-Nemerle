@@ -34,6 +34,18 @@ internal sealed class ProofRun
   public KeepChecks : SCG.HashSet[string] = SCG.HashSet();
   /// A fully proved method's effects when its precondition holds (set by the effect check, for a verified library).
   public GuardedEffects : SCG.Dictionary[string, string] = SCG.Dictionary();
+  /// What functions without a contract compute (for claims, and the methods that call them).
+  public Definitions : SCG.Dictionary[string, ProofRecord] = SCG.Dictionary();
+  /// The assumptions each proof rests on, its own and those of what it uses (dotted names).
+  public Assumes : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
+  /// The obligations that failed, with the method or claim each belongs to.
+  public FailedChecks : SCG.List[string * string * ProofCheck] = SCG.List();
+  /// The claims that could not be set up, and why.
+  public Unread : SCG.List[JsonElement * string] = SCG.List();
+  /// Whether claims alone turned the prover on, and the methods with claims: the others keep what cannot be proved as
+  /// runtime checks.
+  public mutable Implicit : bool;
+  public mutable Demanded : SCG.HashSet[string] = SCG.HashSet();
 
   /// The record of `Owner.Name', of this compilation or of a verified library, or null.
   public Record(key : string) : ProofRecord
@@ -46,10 +58,27 @@ internal sealed class ProofRun
 
   public this(methods : SCG.List[ProofRecord], imported : SCG.List[ProofRecord])
   {
-    Methods = SCG.List(methods);
+    Methods = SCG.List(methods.FindAll(m => !m.IsDefinition));
+    // (an overloaded name says nothing certain about what a call computes)
+    def overloaded = SCG.HashSet();
+    foreach (m when m.IsDefinition in methods)
+      if (Definitions.ContainsKey(m.Key) || Methods.Exists(o => o.Key == m.Key)) _ = overloaded.Add(m.Key) else Definitions[m.Key] = m;
+    foreach (key in overloaded) _ = Definitions.Remove(key);
     Methods.Sort(fun(a, b)
     {
-      def bySource = string.CompareOrdinal(a.Text("source"), b.Text("source"));
+      // (claims in the order they are written: one may use those before it)
+      def place(m : ProofRecord) : string * int * int
+      {
+        def at = ProofEngine.Items(ProofEngine.From(m["result"], 1)[0][4]);
+        (at[0].GetString(), at[1].GetInt32(), at[2].GetInt32())
+      }
+      def bySource = if (!a.IsClaim || !b.IsClaim) string.CompareOrdinal(a.Text("source"), b.Text("source"))
+                     else
+                     {
+                       def (f1, l1, c1) = place(a); def (f2, l2, c2) = place(b);
+                       def byFile = string.CompareOrdinal(f1, f2);
+                       if (byFile != 0) byFile else if (l1 != l2) l1.CompareTo(l2) else c1.CompareTo(c2)
+                     };
       if (bySource != 0) bySource else string.CompareOrdinal(a.Text("name"), b.Text("name"))
     });
     Imported = imported;
@@ -388,17 +417,58 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
     def collected = SCG.Dictionary();
     def graph = SCG.List();
     foreach (key in keys)
-      when (byName[key].VerifiedAssembly == null)
+      when (byName[key].VerifiedAssembly == null && !byName[key].IsClaim)
       {
-        def collector = Collector(byName[key], byName);
-        collector.Run();
-        collected[key] = collector;
-        foreach ((what, call) in collector.Releases) Relies.Add((ProofEngine.Dotted(key), what, call));
+        def collector = Collector(byName[key], byName, Definitions, SCG.List());
+        try { collector.Run(); collected[key] = collector }
+        catch { | _ is ProofError when Implicit && !Demanded.Contains(ProofEngine.Dotted(key)) => () }
       }
+    // (the claims about every value, each using those before it)
+    def claims = SCG.List();
+    foreach (key when byName[key].IsClaim in keys)
+    {
+      def collector = Collector(byName[key], byName, Definitions, SCG.List(claims));
+      try { collector.Run(); collected[key] = collector; claims.Add(byName[key]) }
+      catch { | error is ProofError => Unread.Add((ProofEngine.From(byName[key]["result"], 1)[0], error.Message)) }
+    }
+    // (a method not proved on its own may use a claim, unless the claim's own proof uses that method's contract)
+    when (claims.Count > 0)
+    {
+      def rests(claim : string, target : string) : bool
+      {
+        def seen = SCG.HashSet(); def stack = SCG.Stack(); stack.Push(claim);
+        mutable found = false;
+        while (!found && stack.Count > 0)
+        {
+          def next = stack.Pop();
+          mutable c;
+          when (seen.Add(next) && collected.TryGetValue(next, out c))
+          {
+            foreach (d in c.Dependencies) if (d == target) found = true else stack.Push(d);
+            foreach (d in c.UsedClaims) stack.Push(d)
+          }
+        }
+        found
+      }
+      foreach (key when collected.ContainsKey(key) && !byName[key].IsClaim in keys)
+        when (collected[key].Checks.Exists(check => { Solve(check); !check.Outcome.Proved }) || collected[key].Assumed.Count > 0)
+        {
+          def usable = claims.FindAll(c => !rests(c.Key, key));
+          when (usable.Count > 0)
+          {
+            def collector = Collector(byName[key], byName, Definitions, usable);
+            collector.Run();
+            when (collector.UsedClaims.Count > 0) collected[key] = collector
+          }
+        }
+    }
+    foreach (key when collected.ContainsKey(key) in keys)
+      foreach ((what, call) in collected[key].Releases) Relies.Add((ProofEngine.Dotted(key), what, call));
     foreach (key when collected.ContainsKey(key) in keys)
     {
       def inside = SCG.List();
       foreach (d when collected.ContainsKey(d) && d != key in collected[key].Dependencies) inside.Add(d);
+      foreach (d when !inside.Contains(d) in collected[key].UsedClaims) inside.Add(d);
       graph.Add((key, ProofEngine.Sorted(inside)));
     }
     def cyclic = SCG.HashSet();
@@ -422,6 +492,12 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
         def references = string.Join(", ", ProofEngine.Sorted(collector.Dependencies).ConvertAll(ProofEngine.Dotted));
         Plain.Add("Callee contracts: " + references);
         Math.AddRange(["", "Callee contracts: " + references]);
+      }
+      when (collector.UsedClaims.Count > 0)
+      {
+        def used = "Uses: " + string.Join(", ", ProofEngine.Sorted(collector.UsedClaims).ConvertAll(ProofEngine.Dotted));
+        Plain.Add(used);
+        Math.AddRange(["", used]);
       }
       Math.AddRange(["", "### Steps", ""]);
       for (mutable number = 1; number < trace.Count; number++)
@@ -456,13 +532,14 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
         }
         Lean.Add("    : " + check.Goal + " := " + LeanProof(check));
         Lean.Add("");
-        Solve(check);
+        if (check.Broken == null) Solve(check)
+        else check.Outcome = ProofOutcome(false, SCG.List(["It was run: with " + check.Broken + " it is false."]));
         def verdict = if (check.Outcome.Proved) "proved:" else "NOT PROVED:";
         Plain.Add("    " + verdict);
         foreach (line in check.Outcome.Steps) Plain.Add("    | " + line);
         Math.AddRange(["", (if (check.Outcome.Proved) "Proved" else "**Not proved**") + " (" + reference + "):", ""]);
         foreach (line in check.Outcome.Steps) Math.Add("    " + line);
-        unless (check.Outcome.Proved) Failed.Add(reference + " at " + step);
+        unless (check.Outcome.Proved) { Failed.Add(reference + " at " + step); FailedChecks.Add((member, reference + " at " + step, check)) }
       }
       mutable separation;
       when (Separation.TryGetValue(member, out separation))
@@ -477,12 +554,27 @@ theorem prefix_step {data : Int → Int} {key ending : Int}
         Plain.Add("    " + (if (separate) "proved" else "NOT PROVED"));
         unless (separate) Failed.Add(reference);
       }
-      when (Failed.Count == failedBefore) _ = FullyProved.Add(member);
+      // (what it assumes, itself and through what it uses: proved, then, only as far as those hold)
+      def assumes = collector.Assumed.ConvertAll(a => a[3].GetString() + " (line " + a[4][1].GetInt32().ToString() + ")");
+      def through = SCG.List(collector.Dependencies); through.AddRange(collector.UsedClaims);
+      foreach (d in ProofEngine.Sorted(through))
+      {
+        mutable more;
+        when (Assumes.TryGetValue(ProofEngine.Dotted(d), out more)) foreach (a in more) unless (assumes.Contains(a)) assumes.Add(a)
+      }
+      when (assumes.Count > 0)
+      {
+        Assumes[member] = assumes;
+        def assuming = (if (Failed.Count == failedBefore) "Proved, assuming: " else "Assumes: ") + string.Join("; ", assumes);
+        Plain.Add("  " + assuming);
+        Math.AddRange(["", assuming]);
+      }
+      when (Failed.Count == failedBefore && assumes.Count == 0) _ = FullyProved.Add(member);
       def (ends, notes, trusts) = Termination(key, method, collector, collected, byName, cyclic, Failed.Count == failedBefore);
-      when (ends) _ = Terminating.Add(member);
+      when (ends && !method.IsClaim) _ = Terminating.Add(member);
       def ending = (if (ends) "Terminates: yes, " else "Terminates: not shown, ") + string.Join("; ", notes);
-      Plain.Add("  " + ending);
-      Math.AddRange(["", ending]);
+      // (a claim is about the calls in it that return: there is nothing of its own to end)
+      unless (method.IsClaim) { Plain.Add("  " + ending); Math.AddRange(["", ending]) }
       unless (collector.Releases.Count == 0)
       {
         def released = "Relies on: " + string.Join("; ", collector.Releases.ConvertAll((what, call) => what + " not written by another thread at the call to " + call))
@@ -551,6 +643,8 @@ internal module ProofDriver
 
   public Prepare(manager : ManagerClass) : void
   {
+    // (a claim may depend on any file: nothing is reused from the last build)
+    when (Nemerle.Compiler.proof_claims.ProofClaims.Any(manager)) manager.Incremental = null;
     when (manager.Options.ProofOutput != null) Nemerle.Compiler.evidence.Evidence.Prepare(manager);
     when (manager.Options.ProofOutput != null)
       try
@@ -587,12 +681,21 @@ internal module ProofDriver
       def sink = manager.UserData["Nemerle.ProofRecords"] :> SCG.List[string];
       def records = SCG.List();
       lock (sink) foreach (text in sink) records.Add(ProofRecord(JsonDocument.Parse(text).RootElement));
+      def implicit = Nemerle.Compiler.proof_claims.ProofClaims.Implicit(manager);
+      when (records.Count == 0 && implicit) return;
       when (records.Count == 0) throw ProofError("no postconditions were exported: -prove proves methods with `ensures' contracts");
       mutable loaded;
       unless (libraries.TryGetValue(manager, out loaded)) throw ProofError("the verified libraries could not be read");
       def imported = loaded[0] :> SCG.List[ProofRecord];
       def pins = loaded[1] :> SCG.Dictionary[string, string];
       def run = ProofRun(records, imported);
+      run.Implicit = implicit;
+      foreach (claim in Nemerle.Compiler.proof_claims.ProofClaims.All(manager))
+      {
+        _ = run.Demanded.Add(claim.Method.DeclaringType.FullName + "." + claim.Method.Name);
+        // (never silent: one the prover did not read is an error)
+        unless (claim.Seen) Message.Error(claim.At, "cannot prove the " + claim.Kind + " `" + claim.Text + "' here: it is inside a lambda, a local function, a constructor or an accessor")
+      }
       // (a parameter without an ownership mode: the evidence of every call must show it is no other argument's object)
       foreach (record in records)
       {
@@ -613,6 +716,8 @@ internal module ProofDriver
         }
       }
       run.Run();
+      foreach ((claim, why) in run.Unread)
+        Message.Error(Place(claim[4]), "cannot prove the " + claim[1].GetString() + " `" + claim[3].GetString() + "': " + why);
       // (what the proofs rely on goes into the summaries the call sites are checked with)
       def store = Nemerle.Compiler.stale_checks.StaleChecks.GetStore(manager);
       foreach ((owner, what, call) in run.Relies)
@@ -742,6 +847,9 @@ internal module ProofDriver
     }
   }
 
+  static Place(at : JsonElement) : Nemerle.Compiler.AST.Location
+  { Nemerle.Compiler.AST.Location(at[0].GetString(), at[1].GetInt32(), at[2].GetInt32(), at[3].GetInt32(), at[4].GetInt32()) }
+
   /// The proof of this compile, or null.
   public Proof(manager : ManagerClass) : ProofRun
   {
@@ -758,11 +866,33 @@ internal module ProofDriver
     when (options.ProofOutput == null || Message.SeenError || run == null) return;
     try
     {
-      def directory = System.IO.Path.GetFullPath(options.ProofOutput);
-      run.Write(directory);
-      def report = System.IO.Path.Combine(directory, "proof.txt");
-      foreach (failed in run.Failed) Message.Error("contract proof: " + failed + " is not proved (see " + report + ")");
-      when (run.Failed.Count == 0)
+      def implicit = run.Implicit;
+      def directory = if (implicit) "" else System.IO.Path.GetFullPath(options.ProofOutput);
+      unless (implicit) run.Write(directory);
+      def report = if (implicit) "" else System.IO.Path.Combine(directory, "proof.txt");
+      def see = if (implicit) "" else " (see " + report + ")";
+      def told = SCG.HashSet();
+      foreach ((_, failed, check) in run.FailedChecks)
+        match (check.About)
+        {
+          | Some(claim) =>
+            _ = told.Add(failed);
+            def named = "the " + claim[1].GetString() + " `" + claim[3].GetString() + "'";
+            def example = if (check.Broken != null) ": it is false for " + check.Broken
+                          else if (check.Outcome.HasExample && check.Readable(check.Outcome.Example) != null) ": it could not rule out " + check.Readable(check.Outcome.Example) else "";
+            match (check.Write)
+            {
+              | Some(at) => Message.Error(Place(at), "this may break " + named + " (line " + claim[4][1].GetInt32().ToString() + "), which must hold to the end of its block" + example + see)
+              | None =>
+                def again = if (check.Name.EndsWith("_fact_kept")) " may be broken by a later call" else if (check.Broken != null) " does not hold" else " is not proved";
+                Message.Error(Place(claim[4]), named + again + (if (check.Broken != null && check.Broken == "it is false") "" else example) + see)
+            }
+          | None => ()
+        }
+      foreach (failed when !told.Contains(failed) in run.Failed)
+        unless (implicit && !run.FailedChecks.Exists((member, f, _) => f == failed && run.Demanded.Contains(member)))
+          Message.Error("contract proof: " + failed + " is not proved" + see);
+      when (run.Failed.Count == 0 && !implicit)
       {
         def skipped = match (manager.UserData["Nemerle.ProvedChecks"]) { | s is SCG.HashSet[object] => s.Count | _ => 0 };
         Message.Hint("contract proof: all " + run.Total.ToString() + " obligations proved (see " + report + ")"

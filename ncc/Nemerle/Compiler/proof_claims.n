@@ -1,0 +1,173 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.proof_engine;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+using BigInteger = System.Numerics.BigInteger;
+using System.Text.Json;
+
+/// One `fact { e }', `property { e }' or `assume { e }'. The word says what is claimed: a fact must hold, a property is
+/// proved once and then used, an assumption is tested against the program. Where it is written says what it is about.
+public sealed class Claim
+{
+  public Kind : string;
+  public Text : string;
+  public mutable At : Location;
+  public Method : MethodBuilder;
+  /// A statement about every value of its names: the typed function of those names; null for one about the code there.
+  public General : TExpr;
+  /// Whether the prover read it (one it never reached is an error, not silence).
+  public mutable Seen : bool;
+  public this(kind : string, text : string, at : Location, method : MethodBuilder, general : TExpr)
+  { Kind = kind; Text = text; At = at; Method = method; General = general }
+}
+
+/// The claims of a compile. Writing one turns the prover on: a claim is never left unchecked because `-prove' was not given.
+public module ProofClaims
+{
+  public HostPrefix : string = "_N_claim_";
+
+  public IsWord(word : string) : bool { word == "fact" || word == "property" || word == "assume" }
+
+  /// (the parser saw a claim)
+  public Use(manager : ManagerClass) : void
+  {
+    lock (manager.UserData)
+    {
+      manager.UserData["Nemerle.HasClaims"] = true;
+      when (manager.Options.ProofOutput == null) { manager.UserData["Nemerle.ProofImplicit"] = true; manager.Options.ProofOutput = "" }
+    }
+  }
+
+  public Any(manager : ManagerClass) : bool { manager.UserData.Contains("Nemerle.HasClaims") }
+
+  /// Whether the claims alone turned the prover on: no reports are written, and contracts it cannot read stay runtime checks.
+  public Implicit(manager : ManagerClass) : bool { manager.UserData.Contains("Nemerle.ProofImplicit") }
+
+  internal All(manager : ManagerClass) : SCG.List[Claim]
+  {
+    lock (manager.UserData)
+      match (manager.UserData["Nemerle.Claims"])
+      {
+        | list is SCG.List[Claim] => list
+        | _ => def list = SCG.List.[Claim](); manager.UserData["Nemerle.Claims"] = list; list
+      }
+  }
+
+  /// (a body typed again claims the same thing again: the last one counts)
+  public Add(manager : ManagerClass, claim : Claim) : void
+  {
+    def all = All(manager);
+    lock (all)
+    {
+      _ = all.RemoveAll(c => ReferenceEquals(c.Method, claim.Method) && c.At.Equals(claim.At) && c.Text == claim.Text);
+      all.Add(claim)
+    }
+  }
+
+  internal Of(manager : ManagerClass, method : MethodBuilder) : SCG.List[Claim]
+  {
+    def all = All(manager);
+    lock (all) all.FindAll(c => ReferenceEquals(c.Method, method))
+  }
+}
+
+/// Runs the scalar code the proof read on real inputs, to break a claim. A result is what the program would compute; an
+/// input whose evaluation fails (an overflow, a precondition, too long a run) says nothing about the claim.
+internal sealed class ClaimTester
+{
+  methods : string -> ProofRecord;
+  mutable fuel : int;
+  mutable lower : BigInteger;
+  mutable upper : BigInteger;
+
+  public this(methods : string -> ProofRecord, bits : long)
+  {
+    this.methods = methods;
+    lower = -(BigInteger.One << ((bits - 1) :> int));
+    upper = (BigInteger.One << ((bits - 1) :> int)) - 1;
+  }
+
+  static Stop() : ProofError { ProofError("this input cannot be evaluated") }
+
+  Number(node : JsonElement, owner : string, env : SCG.Dictionary[string, BigInteger], depth : int) : BigInteger
+  {
+    fuel--;
+    when (fuel < 0 || depth > 300) throw Stop();
+    def fit(v : BigInteger) : BigInteger { when (v < lower || v > upper) throw Stop(); v }
+    match (node.ValueKind)
+    {
+      | JsonValueKind.Number => BigInteger(node.GetInt64())
+      | JsonValueKind.String => mutable v; unless (env.TryGetValue(node.GetString(), out v)) throw Stop(); v
+      | _ =>
+        match (ProofEngine.Head(node))
+        {
+          | "+" => fit(Number(node[1], owner, env, depth) + Number(node[2], owner, env, depth))
+          | "-" => fit(Number(node[1], owner, env, depth) - Number(node[2], owner, env, depth))
+          | "*" => fit(Number(node[1], owner, env, depth) * Number(node[2], owner, env, depth))
+          | "/" => BigInteger.Divide(Number(node[1], owner, env, depth), Number(node[2], owner, env, depth))
+          | "%" => BigInteger.Remainder(Number(node[1], owner, env, depth), Number(node[2], owner, env, depth))
+          | "if" => if (Truth(node[1], owner, env, depth)) Number(node[2], owner, env, depth) else Number(node[3], owner, env, depth)
+          | "call" =>
+            def callee = methods(ProofEngine.Key(owner, node[1].GetString()));
+            when (callee == null || ProofEngine.Head(callee["result"]) == "steps") throw Stop();
+            def arguments = ProofEngine.Items(node[2]);
+            def names = callee.Strings("argumentOrder");
+            unless (names.Count == arguments.Count && callee.Strings("references").Count == 0) throw Stop();
+            def inner = SCG.Dictionary();
+            for (mutable i = 0; i < names.Count; i++) inner[names[i]] = Number(arguments[i], owner, env, depth);
+            foreach (requirement in callee["requires"].EnumerateArray())
+              unless (Truth(requirement, callee.Text("owner"), inner, depth + 1)) throw Stop();
+            Number(callee["result"], callee.Text("owner"), inner, depth + 1)
+          | _ => throw Stop()
+        }
+    }
+  }
+
+  Truth(node : JsonElement, owner : string, env : SCG.Dictionary[string, BigInteger], depth : int) : bool
+  {
+    def number(at : int) : BigInteger { Number(node[at], owner, env, depth) }
+    match (node.ValueKind)
+    {
+      | JsonValueKind.True => true
+      | JsonValueKind.False => false
+      | _ =>
+        match (ProofEngine.Head(node))
+        {
+          | "&&" => Truth(node[1], owner, env, depth) && Truth(node[2], owner, env, depth)
+          | "||" => Truth(node[1], owner, env, depth) || Truth(node[2], owner, env, depth)
+          | "<" => number(1) < number(2)
+          | "<=" => number(1) <= number(2)
+          | ">" => number(1) > number(2)
+          | ">=" => number(1) >= number(2)
+          | "==" => number(1) == number(2)
+          | "!=" => number(1) != number(2)
+          | "if" => if (Truth(node[1], owner, env, depth)) Truth(node[2], owner, env, depth) else Truth(node[3], owner, env, depth)
+          | _ => throw Stop()
+        }
+    }
+  }
+
+  /// Values of `names' that make the claim false, in words, or null when none was found.
+  public Break(claim : JsonElement, owner : string, names : SCG.List[string]) : string
+  {
+    def samples = [0, 1, 2, 3, -1, -2, 5, 7, 10, -7, 12, 100, -100, 1000].Map(n => BigInteger(n : int));
+    def env = SCG.Dictionary();
+    mutable tries = 0;
+    def search(at : int) : bool
+    {
+      if (tries > 3000) false
+      else if (at == names.Count)
+      {
+        tries++;
+        fuel = 5000;
+        try { !Truth(claim, owner, env, 0) } catch { | _ is ProofError => false }
+      }
+      else samples.Exists(v => { env[names[at]] = v; search(at + 1) })
+    }
+    if (search(0)) (if (names.Count == 0) "it is false" else string.Join(", ", names.ConvertAll(n => n + " = " + env[n].ToString()))) else null
+  }
+}
