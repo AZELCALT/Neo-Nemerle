@@ -6,6 +6,7 @@ using Nemerle.Compiler.Parsetree;
 using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.fixed_type;
 using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.proof_float;
 using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.proof_claims;
 using Nemerle.Compiler.type_builder;
@@ -324,15 +325,16 @@ internal module TypedProofExport
         ",\"result\":[\"steps\"," + step + "],\"ensures\":true}"
     }
 
+    /// A method's body without the block a `return' leaves.
+    static Unblocked(e : TExpr) : TExpr { match (Plain(e)) { | TExpr.Block(_, inner) => Unblocked(inner) | _ => e } }
+
     /// The record of a function with no contract whose code is one integer expression of its integer parameters.
     public Definition(typed : TExpr) : string
     {
       def result = Numeric(method.ReturnType.Fix());
-      unless (result.IsSome && IsNumber(method.ReturnType.Fix()) && parameters.ForAll(p => IsNumber(p.Type.Fix()) && p.Kind == ParmKind.Normal))
+      unless (result.IsSome && IsScalar(method.ReturnType.Fix()) && parameters.ForAll(p => IsScalar(p.Type.Fix()) && p.Kind == ParmKind.Normal))
         throw System.NotSupportedException("not a function of integers");
-      // (the block a `return' would leave: with none in it, it is what it holds)
-      def bare(e : TExpr) : TExpr { match (Plain(e)) { | TExpr.Block(_, inner) => bare(inner) | plain => plain } }
-      def code = Encode(match (Flatten(bare(typed))) { | [one] => one | _ => throw System.NotSupportedException("not one expression") }, false);
+      def code = Encode(match (Flatten(Unblocked(typed))) { | [one] => one | _ => throw System.NotSupportedException("not one expression") }, false);
       "{\"name\":" + Stringify(method.Name) +
         ",\"definition\":true,\"owner\":" + Stringify(method.DeclaringType.FullName) +
         ",\"source\":" + Stringify(method.Location.ToString()) +
@@ -387,12 +389,20 @@ internal module TypedProofExport
 
     static IsNumber(ty : FixedType) : bool { NumberRange(ty).IsSome }
 
+    /// 32 for `float', 64 for `double', 0 for another type.
+    static FloatBits(ty : FixedType) : int
+    { match (ty) { | FixedType.Class(info, []) => match (info.FullName) { | "System.Single" => 32 | "System.Double" => 64 | _ => 0 } | _ => 0 } }
+
+    /// A type whose values the proof has as one number.
+    static IsScalar(ty : FixedType) : bool { IsNumber(ty) || FloatBits(ty) != 0 }
+
     /// An integer type's range, and whether it is a subtype (its values are then checked against the range).
     Numeric(ty : FixedType) : option[BigInteger * BigInteger * bool]
     {
       match (NumberRange(ty))
       {
         | Some((lo, hi)) => Some((lo, hi, false))
+        | _ when FloatBits(ty) != 0 => Some((-ProofFloat.Infinity, ProofFloat.NaN, false))
         | _ =>
           match (ty)
           {
@@ -423,7 +433,7 @@ internal module TypedProofExport
     {
       def element = ElementType(ty);
       if (Numeric(ty).IsSome) types[name] = RangeJson(ty)
-      else when (element != null && IsNumber(element)) types[name + "[]"] = RangeJson(element)
+      else when (element != null && IsScalar(element)) types[name + "[]"] = RangeJson(element)
     }
 
     Types() : string
@@ -447,6 +457,23 @@ internal module TypedProofExport
     {
       def (lo, hi) = range;
       (if (stops) "[\"fits\"," else "[\"wraps\",") + lo.ToString() + "," + hi.ToString() + "," + number + "]"
+    }
+
+    /// `double.NaN', `float.PositiveInfinity' and the other named values of the two types.
+    static FloatConstant(field : IField) : option[double]
+    {
+      def bits = match (field.DeclaringType.FullName) { | "System.Single" => 32 | "System.Double" => 64 | _ => 0 };
+      match (field.Name)
+      {
+        | _ when bits == 0 => None()
+        | "NaN" => Some(double.NaN)
+        | "PositiveInfinity" => Some(double.PositiveInfinity)
+        | "NegativeInfinity" => Some(double.NegativeInfinity)
+        | "MaxValue" => Some(if (bits == 32) float.MaxValue :> double else double.MaxValue)
+        | "MinValue" => Some(if (bits == 32) float.MinValue :> double else double.MinValue)
+        | "Epsilon" => Some(if (bits == 32) float.Epsilon :> double else double.Epsilon)
+        | _ => None()
+      }
     }
 
     static IsSmall(ty : FixedType) : bool { match (NumberRange(ty)) { | Some((lo, hi)) => hi - lo < BigInteger(System.UInt32.MaxValue) | _ => false } }
@@ -493,7 +520,7 @@ internal module TypedProofExport
     {
       match (parameter.Type.Fix())
       {
-        | FixedType.Array(element, 1) => IsNumber(element.Fix()) && ["shared", "exclusive"].Contains(Mode(parameter.Name))
+        | FixedType.Array(element, 1) => IsScalar(element.Fix()) && ["shared", "exclusive"].Contains(Mode(parameter.Name))
         | ty => IsList(ty)
       }
     }
@@ -503,7 +530,7 @@ internal module TypedProofExport
     {
       match (ty)
       {
-        | FixedType.Class(info, [element]) => info.FullName == "Nemerle.Core.list" && IsNumber(element.Fix())
+        | FixedType.Class(info, [element]) => info.FullName == "Nemerle.Core.list" && IsScalar(element.Fix())
         | _ => false
       }
     }
@@ -527,7 +554,7 @@ internal module TypedProofExport
               def shaped = options.Map(option =>
               {
                 def fields = VariantFields(option);
-                unless (fields.ForAll(f => IsNumber(f.GetMemType().Fix()))) ok = false;
+                unless (fields.ForAll(f => IsScalar(f.GetMemType().Fix()))) ok = false;
                 (option, fields.Map(f => f.Name))
               });
               if (ok && !options.IsEmpty) shaped else null
@@ -711,7 +738,7 @@ internal module TypedProofExport
               match ((Plain(rest), header.Parameters, header.body))
               {
                 | (TExpr.LocalFunRef(local, _), [x, acc], FunBody.Typed(e)) when local.Equals(header.decl) && x.Declaration != null
-                    && acc.Declaration != null && IsNumber(x.Declaration.Type.Fix()) && IsNumber(acc.Declaration.Type.Fix()) =>
+                    && acc.Declaration != null && IsScalar(x.Declaration.Type.Fix()) && IsScalar(acc.Declaration.Type.Fix()) =>
                   Some((ArrayName(items.expr), initial.expr, Name(x.Declaration), Name(acc.Declaration), body(e)))
                 | _ => None()
               }
@@ -763,7 +790,7 @@ internal module TypedProofExport
                  && !(callee is MethodBuilder) && ArrayName(obj) != null =>
           match (Lambda(function.expr))
           {
-            | Some((parameter, body)) when IsNumber(parameter.Type.Fix()) => Some((callee.Name, ArrayName(obj), Name(parameter), body))
+            | Some((parameter, body)) when IsScalar(parameter.Type.Fix()) => Some((callee.Name, ArrayName(obj), Name(parameter), body))
             | _ => None()
           }
         | _ =>
@@ -776,7 +803,7 @@ internal module TypedProofExport
                 && ArrayName(items.expr) != null =>
               match (Lambda(function.expr))
               {
-                | Some((parameter, body)) when IsNumber(parameter.Type.Fix()) =>
+                | Some((parameter, body)) when IsScalar(parameter.Type.Fix()) =>
                   Some((callee.Name, ArrayName(items.expr), Name(parameter), body))
                 | _ => None()
               }
@@ -796,7 +823,7 @@ internal module TypedProofExport
           def parameter = Parameter(obj);
           def type = if (parameter == null) null else parameter.Type.Fix().TypeInfo;
           if (parameter != null && ["exclusive", "shared"].Contains(Mode(parameter.Name)) && type != null && !type.IsValueType
-              && !field.IsStatic && !field.IsVolatile && IsNumber(field.GetMemType().Fix())
+              && !field.IsStatic && !field.IsVolatile && IsScalar(field.GetMemType().Fix())
               && field.DeclaringType.Equals(type))
           {
             Note(parameter.Name + "." + field.Name, field.GetMemType().Fix());
@@ -817,7 +844,7 @@ internal module TypedProofExport
           | TExpr.LocalRef(local) when isPost && local.Name == "value" && !(local.ValKind is LocalValue.Kind.FunParm) => "value"
           | _ =>
             def parameter = Parameter(obj);
-            if (parameter != null && !IsNumber(parameter.Type.Fix())
+            if (parameter != null && !IsScalar(parameter.Type.Fix())
                 && Numeric(parameter.Type.Fix()).IsSome) parameter.Name else null
         }
       }
@@ -897,6 +924,10 @@ internal module TypedProofExport
           "[\"index\"," + Stringify(ArrayName(obj)) + "," + Loaded(index, isPost) + "]"
         | TExpr.Literal(Literal.Integer(value, negative, _)) =>
           (if (negative) "-" else "") + value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        | TExpr.Literal(Literal.Float(value)) => ProofFloat.Of(value :> double).ToString()
+        | TExpr.Literal(Literal.Double(value)) => ProofFloat.Of(value).ToString()
+        | TExpr.StaticRef(_, constant is IField, _) when FloatBits(plain.Type.Fix()) != 0 && FloatConstant(constant).IsSome => ProofFloat.Of(FloatConstant(constant).Value).ToString()
+        | TExpr.ConstantObjectRef(_, constant) when FloatBits(plain.Type.Fix()) != 0 && FloatConstant(constant).IsSome => ProofFloat.Of(FloatConstant(constant).Value).ToString()
         | TExpr.Literal(Literal.Bool(true)) => "true"
         | TExpr.Literal(Literal.Bool(false)) => "false"
         | TExpr.FieldMember => "[\"field\"," + Stringify(FieldPath(plain)) + "]"
@@ -905,6 +936,29 @@ internal module TypedProofExport
         | TExpr.LocalRef(local) when locals.ContainsKey(local) => Stringify(locals[local])
         | TExpr.LocalRef when Parameter(plain) != null => Stringify(Parameter(plain).Name)
         | TExpr.TypeConversion(inner, target, _, _) when target.Fix().Equals(inner.Type.Fix()) => Loaded(inner, isPost)
+        // (floats: a cast to `double' keeps the value, one to `float' rounds; an integer is exact when the type has room)
+        | TExpr.TypeConversion(inner, target, _, _) when FloatBits(target.Fix()) != 0 && IsScalar(inner.Type.Fix()) =>
+          def bits = FloatBits(target.Fix());
+          def value = Loaded(inner, isPost);
+          match (NumberRange(inner.Type.Fix()))
+          {
+            | Some((lo, hi)) =>
+              def scaled = "[\"*\"," + value + "," + ProofFloat.One.ToString() + "]";
+              def room = BigInteger.One << (if (bits == 32) 24 else 53);
+              if (hi <= room && -lo <= room && !Uncut(inner)) scaled else "[\"floatRound\"," + bits.ToString() + "," + scaled + "]"
+            | _ => if (FloatBits(inner.Type.Fix()) <= bits) value else "[\"floatRound\"," + bits.ToString() + "," + value + "]"
+          }
+        | TExpr.TypeConversion(inner, target, kind, _) when IsNumber(target.Fix()) && FloatBits(inner.Type.Fix()) != 0 =>
+          def (lo, hi) = NumberRange(target.Fix()).Value;
+          def value = Loaded(inner, isPost);
+          match (kind)
+          {
+            // (the fraction is dropped, then the number must fit; NaN and infinity never do)
+            | ConversionKind.IL(true) | ConversionKind.DownCast(true) => Into((lo, hi), true, "[\"/\"," + value + "," + ProofFloat.One.ToString() + "]")
+            // (unchecked, what does not fit gives some value of the type)
+            | ConversionKind.IL | ConversionKind.DownCast => "[\"floatTrunc\"," + lo.ToString() + "," + hi.ToString() + "," + value + "]"
+            | _ => throw Unsupported(node)
+          }
         // (a cast between integer types: one that always fits is the number itself)
         | TExpr.TypeConversion(inner, target, kind, _) when IsNumber(target.Fix()) && IsNumber(inner.Type.Fix()) =>
           def (lo, hi) = NumberRange(target.Fix()).Value;
@@ -914,6 +968,32 @@ internal module TypedProofExport
           else match (kind)
           {
             | ConversionKind.IL(stops) | ConversionKind.DownCast(stops) => Into((lo, hi), stops, value)
+            | _ => throw Unsupported(node)
+          }
+        | TExpr.Call(func, [a, b], _) when Operator(func) != null && FloatBits(a.expr.Type.Fix()) != 0 =>
+          def bits = FloatBits(a.expr.Type.Fix());
+          unless (FloatBits(b.expr.Type.Fix()) == bits) throw Unsupported(node);
+          def parts = Loaded(a.expr, isPost) + "," + Loaded(b.expr, isPost) + "]";
+          def computed(name : string) { "[\"" + name + "\"," + bits.ToString() + "," + parts }
+          match (Operator(func).Split('.')[0])
+          {
+            | "+" => computed("floatAdd")
+            | "-" => computed("floatSub")
+            | "*" => computed("floatMul")
+            | "/" => computed("floatDiv")
+            | op when ["<", "<=", ">", ">=", "==", "!="].Contains(op) => "[\"f" + op + "\"," + parts
+            | _ => throw Unsupported(node)
+          }
+        | TExpr.Call(func, [a], _) when Operator(func) == "bool.!" => "[\"!\"," + Encode(a.expr, isPost) + "]"
+        | TExpr.Call(func, [a], _) when Operator(func) != null && FloatBits(a.expr.Type.Fix()) != 0 =>
+          def value = Loaded(a.expr, isPost);
+          def step(name : string) { "[\"" + name + "\"," + FloatBits(a.expr.Type.Fix()).ToString() + "," + value + "," + ProofFloat.One.ToString() + "]" }
+          match (Operator(func))
+          {
+            | op when op.StartsWith("unary.+") => value
+            | op when op.StartsWith("unary.-") => "[\"floatNeg\"," + value + "]"
+            | op when op.StartsWith("++") => step("floatAdd")
+            | op when op.StartsWith("--") => step("floatSub")
             | _ => throw Unsupported(node)
           }
         | TExpr.Call(func, [a, b], _) when Operator(func) != null =>
@@ -1199,7 +1279,7 @@ internal module TypedProofExport
           }
         | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && !local.IsMutable && Fold(value).IsSome =>
           FoldStep(Name(local), value)
-        | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && IsNumber(local.Type.Fix()) =>
+        | TExpr.DefValIn(local, value, _) when (arrayMethod || fieldMethod) && IsScalar(local.Type.Fix()) =>
           "[\"local_init\"," + Stringify(Name(local)) + "," + Encode(value, false) + "]"
         | TExpr.Assign(target, value) =>
           match (Plain(target))
@@ -1327,7 +1407,7 @@ internal module TypedProofExport
       }
       def pres = tagged("requires");
       def posts = tagged("ensures");
-      def bodies = tagged("body");
+      def bodies = tagged("body").Map(Unblocked);
       unless (posts.Length == 1 && bodies.Length == 1)
         throw System.NotSupportedException("proof export requires one postcondition");
 

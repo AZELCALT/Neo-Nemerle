@@ -91,6 +91,30 @@ CASES = [
     ('no-small-product', 'Mul(x : ushort, y : ushort) : int { x * y }\nproperty { Mul(x, y) >= 0 }\n' + RUN, ['x = 65535']),
     ('small-negate', 'Neg(x : sbyte) : sbyte { -x }\nproperty { Neg(-128) == -128 }\n' + RUN, None),
     ('small-not', 'Not(x : byte) : int { ~x }\nproperty { Not(255b) == -256; Not(x) == -1 - x }\n' + RUN, None),
+    # floats: NaN, infinity, rounding, casts
+    ('float-order', 'property { (x : float) < 1.0f || x >= 1.0f || x != x }\nproperty { (a : double) >= b || !(a >= b) }\n' + RUN, None),
+    ('no-float-order', 'property { (x : float) < 1.0f || x >= 1.0f }\n' + RUN, ['x = NaN']),
+    ('no-float-reflexive', 'property { (x : double) == x }\n' + RUN, ['x = NaN']),
+    ('float-constants', 'property { 0.1 + 0.2 != 0.3; 0.1 + 0.2 > 0.3; 0.5 + 0.25 == 0.75 }\n' + RUN, None),
+    ('no-float-tenths', 'property { 0.1 + 0.2 == 0.3 }\n' + RUN, ['main.n:1:']),
+    ('float-clamp', 'Clamp(v : float) : float { if (v >= 0.0f) { if (v <= 1.0f) v else 1.0f } else 0.0f }\nproperty { Clamp(x) >= 0.0f; Clamp(x) <= 1.0f }\n' + RUN, None),
+    ('no-float-clamp', 'Clamp(v : float) : float { if (v < 0.0f) 0.0f else if (v > 1.0f) 1.0f else v }\nproperty { Clamp(x) >= 0.0f }\n' + RUN, ['x = NaN']),
+    ('float-average', 'Mid(a : float, b : float) : float { if (a >= 0.0f && a <= 1.0f && b >= 0.0f && b <= 1.0f) (a + b) * 0.5f else 0.0f }\nproperty { Mid(x, y) >= 0.0f; Mid(x, y) <= 1.0f }\n' + RUN, None),
+    ('float-add-order', 'property { !((a : double) >= 0.0 && (b : double) >= 0.0) || a + b >= a }\n' + RUN, None),
+    ('no-float-add', 'property { !((a : float) > 0.0f && a < 1.0E30f) || a + 1.0f > a }\n' + RUN, ['main.n:1:']),
+    ('no-float-overflow', 'property { !((a : float) >= 0.0f && a <= 3.4E38f) || a + a < 3.4E38f }\n' + RUN, ['a = ']),
+    ('float-divide', 'Part(a : float, b : float) : float { if (a >= 0.0f && a <= 1.0f && b >= 1.0f && b <= 1.0E6f) a / b else 0.0f }\nproperty { Part(x, y) >= 0.0f; Part(x, y) <= 1.0f }\n' + RUN, None),
+    ('no-float-divide', 'Part(a : float, b : float) : float { a / b }\nproperty { Part(x, y) == Part(x, y) }\n' + RUN, ['x = 0.0, y = 0.0']),
+    ('fact-with-contract', 'F(a : int) : int requires a >= 0 && a < 9 ensures value > 0 { fact { a + 1 > a } a + 1 }\n' + RUN, None),
+    ('no-fact-with-contract', 'F(a : int) : int requires a >= 0 && a < 9 ensures value > 0 { fact { a > 0 } a + 1 }\n' + RUN, ['the fact']),
+    ('not-in-claims', 'property { !(x > 3) || x >= 4 }\n' + RUN, None),
+    ('no-not-in-claims', 'property { !(x > 3) }\n' + RUN, ['x = ']),
+    ('float-infinity', 'property { (a : double) + double.PositiveInfinity > a || a != a || a >= double.MaxValue || a <= double.MinValue }\n' + RUN, None),
+    ('no-float-infinity', 'property { (a : double) - b == a - b }\n' + RUN, ['main.n:1:']),
+    ('float-cast', 'Cell(x : float) : int { if (x >= 0.0f && x < 100.0f) x :> int else 0 }\nproperty { Cell(x) >= 0; Cell(x) <= 99 }\n' + RUN, None),
+    ('float-from-int', 'property { ((n : int) :> double) >= -2147483648.0 }\nproperty { ((n : int) :> double) == ((n : int) :> double) }\n' + RUN, None),
+    ('no-float-from-int', 'property { ((n : int) :> float) <= 2147483647.0 && (n :> float) :> double == n :> double }\n' + RUN, ['main.n:1:']),
+    ('float-array', 'F(a : array[float], i : int) : float { if (i >= 0 && i < a.Length) { def v = a[i]; if (v >= 0.0f && v <= 1.0f) { fact { v + 1.0f <= 2.0f } v } else 0.0f } else 0.0f }\n' + RUN, None),
     ('unchecked-long', 'using Nemerle.Imperative;\nW(n : long) : long { unchecked { n + 1L } }\nproperty { W(x) > x || x == 9223372036854775807L }\n' + RUN, None),
     ('no-effects', 'public mutable c : int = 0;\nNext() : int { c = c + 1; c }\nproperty { Next() == Next() }\n' + RUN, ['main.n:3:', 'cannot look into']),
     ('no-class-fact-yet', 'public class A { public mutable B : int; fact { B >= 0 } }\n' + RUN, ['whole class or file is not supported yet']),
@@ -147,6 +171,8 @@ d, code, out = build('report-ends', SUM + 'F(n : int) : int { def s = Sum(n); fa
 ends = (work / 'report-ends-out' / 'proof.txt').read_text() if code == 0 else ''
 check('report: a call that is not shown to end is not said to', 'Terminates: not shown' in ends and 'Terminates: yes' not in ends, out + ends[-800:])
 if a.lean and code == 0:
+    r = subprocess.run([a.lean, str(work / 'report-ends-out' / 'proof.lean')], capture_output=True, text=True)
+    check('report-ends: Lean agrees', r.returncode == 0, r.stdout)
     r = subprocess.run([a.lean, str(work / 'report-out' / 'proof.lean')], capture_output=True, text=True)
     check('report: Lean agrees', r.returncode == 0, r.stdout)
 
