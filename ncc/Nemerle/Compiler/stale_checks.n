@@ -56,7 +56,7 @@ internal module StaleChecks
   internal sealed class Store
   {
     public Summaries : SCG.Dictionary[string, Summary] = SCG.Dictionary();
-    public Groups : SCG.List[SCG.List[Unit]] = SCG.List();
+    public Groups : SCG.List[Location * SCG.List[Unit]] = SCG.List();
   }
 
   internal GetStore(manager : ManagerClass) : Store
@@ -96,6 +96,18 @@ internal module StaleChecks
     def functions = SCG.Dictionary.[LocalValue, TFunHeader]();
     def started = SCG.List.[TFunHeader * bool]();
     def startedNames = SCG.List.[LocalValue * bool]();
+    def loops = ["while", "for", "foreach", "repeat", "do", "dowhile"];
+    def callsItself(f : TFunHeader) : bool
+    {
+      mutable found = false;
+      def visit(n : TExpr) : void
+      {
+        match (n) { | TExpr.LocalFunRef(decl, _) when ReferenceEquals(decl, f.Declaration) => found = true | _ => () }
+        unless (found) foreach (child in Children(n)) when (child != null) visit(child)
+      }
+      match (f.body) { | FunBody.Typed(inner) => visit(inner) | _ => () }
+      found
+    }
     def collect(n : TExpr, many : bool) : void
     {
       match (n)
@@ -106,17 +118,25 @@ internal module StaleChecks
       }
       foreach (child in Children(n)) when (child != null) collect(child, many)
     }
-    def find(n : TExpr) : void
+    def find(n : TExpr, looping : bool) : void
     {
       match (n)
       {
-        | TExpr.DefFunctionsIn(funs, _) => foreach (f in funs) functions[f.Declaration] = f
-        | TExpr.Call(func, parms, _) when Starter(func).IsSome => foreach (p in parms) collect(p.expr, Starter(func).Value)
-        | _ => ()
+        | TExpr.MacroEnvelope(_, the_macro, inner, _) when loops.Contains(the_macro.GetName()) => find(inner, true)
+        | TExpr.DefFunctionsIn(funs, rest) =>
+          foreach (f in funs)
+          {
+            functions[f.Declaration] = f;
+            match (f.body) { | FunBody.Typed(inner) => find(inner, looping || callsItself(f)) | _ => () }
+          }
+          find(rest, looping)
+        | TExpr.Call(func, parms, _) when Starter(func).IsSome =>
+          foreach (p in parms) collect(p.expr, Starter(func).Value || looping);
+          foreach (child in Children(n)) when (child != null) find(child, looping)
+        | _ => foreach (child in Children(n)) when (child != null) find(child, looping)
       }
-      foreach (child in Children(n)) when (child != null) find(child)
     }
-    find(body);
+    find(body, false);
     foreach ((decl, many) in startedNames) { mutable f; when (functions.TryGetValue(decl, out f)) started.Add((f, many)) }
     when (started.Count == 0) return;
     // (the locals the started functions share with each other and with the code around them)
@@ -168,7 +188,8 @@ internal module StaleChecks
           group.Add(unit)
         | _ => ()
       }
-    lock (store) store.Groups.Add(group)
+    lock (store) store.Groups.Add((body.Location, group));
+    match (method) { | builder is MethodBuilder when manager.Incremental != null => manager.Incremental.MarkThreads(builder) | _ => () }
   }
 
   /// Once every method is typed (and proved): the summaries through calls, then each group's relies against what runs
@@ -201,7 +222,15 @@ internal module StaleChecks
         Nemerle.Compiler.method_summary.MethodSummary.Put(manager, pair.Value.Method, "races", text);
         when (manager.Incremental != null) manager.Incremental.SaveRaces(pair.Value.Method, text)
       }
-    foreach (group in store.Groups)
+    // (in the order of the code, however the methods were typed)
+    def groups = SCG.List(store.Groups);
+    groups.Sort(fun(x, y)
+    {
+      def (a, _) = x; def (b, _) = y;
+      def c = string.CompareOrdinal(a.File, b.File);
+      if (c != 0) c else if (a.Line != b.Line) a.Line.CompareTo(b.Line) else a.Column.CompareTo(b.Column)
+    });
+    foreach ((_, group) in groups)
     {
       foreach (unit in group) _ = unit.Absorb(manager, store.Summaries);
       foreach (unit in group)

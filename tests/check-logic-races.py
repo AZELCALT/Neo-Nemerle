@@ -36,6 +36,8 @@ CASES = [
      '!an update made there is lost'),
     ('copy-call-write', body('def Copy() : void { def v = acct.Balance; Log("c"); acct.Balance = v + 1 }' + PAYER + TWO.format('Copy', 'Payer')), [],
      '!uses its value read at line'),
+    ('started-in-a-loop', body(WITHDRAW + 'def ts = System.Collections.Generic.List(); foreach (_ in [1, 2, 3]) ts.Add(System.Threading.Thread(Withdraw)); foreach (t in ts) t.Start();'), [],
+     '!another run of'),
     ('started-twice', body(WITHDRAW + TWO.format('Withdraw', 'Withdraw')), [], '!another run of'),
     ('parallel-body', body('_ = System.Threading.Tasks.Parallel.For(0, 4, _ => { when (acct.Balance >= 10) { Log("p"); acct.Balance = acct.Balance - 10 } });'), [],
      '!another run of'),
@@ -86,6 +88,23 @@ ok = r.returncode == 0 and u.returncode != 0 and "`Take' relies on `acct.Balance
 print(('PASS: ' if ok else 'FAIL: ') + 'from-a-dll', flush=True)
 if not ok:
     failed.append('from-a-dll'); print((r.stdout + r.stderr)[-800:]); print((u.stdout + u.stderr)[-1500:])
+
+# (incremental: the file that starts the threads is typed again, so a callee changed in another file is seen)
+inc = work / 'inc'; inc.mkdir()
+(inc / 'bank.n').write_text(PRE + 'public module Bank { public Take(a : Account) : void { a.Balance = a.Balance - 5 } }\n')
+(inc / 'main.n').write_text('using bank;\nRun() : void { def acct = Account(); def Taker() : void { Bank.Take(acct) } def Payer() : void { acct.Balance = 50 } '
+                            + TWO.format('Taker', 'Payer') + ' }\nRun();\n')
+def build():
+    return subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(inc / 'bank.n'), str(inc / 'main.n'), '-out:' + str(inc / 'main.exe'),
+                           '-incremental:' + str(inc / 'cache'), '-target-references:' + str(tc / 'references'), '-no-color'],
+                          capture_output=True, text=True, timeout=300, cwd=inc)
+first = build()
+(inc / 'bank.n').write_text(PRE + TAKE.replace('public module', 'public module') + '\n')
+second = build()
+ok = first.returncode == 0 and second.returncode != 0 and "`Take' relies on `acct.Balance'" in second.stdout + second.stderr
+print(('PASS: ' if ok else 'FAIL: ') + 'incremental-callee-change', flush=True)
+if not ok:
+    failed.append('incremental-callee-change'); print((first.stdout + first.stderr)[-800:]); print((second.stdout + second.stderr)[-1500:])
 
 if failed:
     raise SystemExit(f'{len(failed)} logic race check(s) failed: ' + ', '.join(failed))
