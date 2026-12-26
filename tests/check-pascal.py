@@ -109,6 +109,34 @@ for name, text, at, message in [('fact', BANK % 'if n > 0 then total := total + 
     if at is None and errors or at is not None and (len(errors) != 1 or ('.n:' + at) not in errors[0] or message not in errors[0]):
         failures.append('the claim %s: expected %r at %r; got %r' % (name, message, at, errors))
 
+# claims in a grammar's own code: proved when the grammar is compiled, before its space is read
+for name, claim, says in [('fact', 'fact { n == 3 }', None), ('step', 'mutable k = 0; for (mutable i = 0; i < 3; i++) k += 2; property { k >= 0 }', None),
+                          ('factbroken', 'fact { n == 4 }', "cannot prove the fact `n == 4'"), ('assume', 'assume { n == 4 }', "the assumption `n == 4' does not hold")]:
+    source = work / ('own_' + name + '.n')
+    source.write_text("""grammar Q
+{
+  using Nemerle.Compiler.Parsetree;
+  syntax module M
+  {
+    using Nitra.Core;
+    regex Quoted = "'" ("''" | (Any - '\\''))* "'";
+    [StartRule] syntax Start = "say" Value=Quoted
+    {
+      map PExpr = {
+        mutable n = 0; for (mutable i = 0; i < 3; i++) n += 1;
+        %s
+        <[ System.Console.WriteLine($(n : int)) ]>
+      };
+    }
+  }
+}
+space Q { say 'x' }
+""" % claim)
+    r = ncc(source.name, '-out:own_' + name + '.exe', '-launcher-')
+    errors = [l for l in (r.stdout + r.stderr).splitlines() if 'error:' in l]
+    if says is None and (errors or r.returncode) or says is not None and not any('.n:12:' in l and says in l for l in errors):
+        failures.append("the grammar's own claim %s: expected %r; got %r" % (name, says, (r.stdout + r.stderr)[-400:]))
+
 # the grammar machinery on its own: a space body with another language's quotes (a pre-scan must not read it as
 # Nemerle, as a file and as a script), and a C-style `for' in map code, plain and in a quotation
 machinery = """grammar Q
