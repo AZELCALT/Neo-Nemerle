@@ -78,12 +78,7 @@ internal module ProofFacts
           kept.Of[method] = body;
           if (copy.Unresolved) _ = kept.Unread.Add(method) else _ = kept.Unread.Remove(method)
         }
-        when (method.IsConstructor && !method.IsStatic && !kept.Initializers.ContainsKey(method.DeclaringType))
-          match (method.DeclaringType)
-          {
-            | tb is TypeBuilder => match (tb.init_list) { | [PExpr.Typed(e)] => kept.Initializers[tb] = TypedCopy().Of(e) | _ => () }
-            | _ => ()
-          }
+        First(kept, method);
       }
     }
   }
@@ -165,6 +160,84 @@ internal module ProofFacts
         }
     }
     proved
+  }
+
+  /// Keeps what the fields of a constructor's class start with.
+  First(kept : KeptBodies, method : MethodBuilder) : void
+  {
+    when (method.IsConstructor && !method.IsStatic && !kept.Initializers.ContainsKey(method.DeclaringType))
+      match (method.DeclaringType)
+      {
+        | tb is TypeBuilder => match (tb.init_list) { | [PExpr.Typed(e)] => kept.Initializers[tb] = TypedCopy().Of(e) | _ => () }
+        | _ => ()
+      }
+  }
+
+  /// Keeps a body to look for code that always stops the program.
+  public KeepPlain(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    when (System.Environment.GetEnvironmentVariable("NEMERLE_CRASHES") != null && Follower.Placed(method.Location))
+    {
+      def copy = TypedCopy();
+      def body = copy.Of(body);
+      def kept = Plain(manager);
+      lock (kept)
+      {
+        First(kept, method);
+        unless (copy.Unresolved && kept.Of.ContainsKey(method))
+        {
+          kept.Of[method] = body;
+          if (copy.Unresolved) _ = kept.Unread.Add(method) else _ = kept.Unread.Remove(method)
+        }
+      }
+    }
+  }
+
+  Plain(manager : ManagerClass) : KeptBodies
+  {
+    lock (manager.UserData)
+      match (manager.UserData["Nemerle.PlainBodies"]) { | kept is KeptBodies => kept | _ => def kept = KeptBodies(); manager.UserData["Nemerle.PlainBodies"] = kept; kept }
+  }
+
+  /// Warns where code stops the program whenever it runs. Silent about what it cannot tell.
+  public Crashes(manager : ManagerClass) : void
+  {
+    def kept = Plain(manager);
+    when (kept.Of.Count > 0 && !Message.SeenError)
+    {
+      def clock = System.Diagnostics.Stopwatch.StartNew();
+      def order = SCG.List(kept.Of.Keys);
+      order.Sort((a, b) => { def c = a.Location.CompareTo(b.Location); if (c != 0) c else string.CompareOrdinal(a.Name, b.Name) });
+      mutable (failed, asked) = (0, 0);
+      def count = order.Count;
+      def note(what) { System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("NEMERLE_CRASHES"), $"$what: live $(System.GC.GetTotalMemory(true) / 1000000L) MB\n") }
+      note("start");
+      foreach (m when !kept.Unread.Contains(m) in order)
+      {
+        def one = KeptBodies();
+        one.Of[m] = kept.Of[m];
+        _ = kept.Of.Remove(m);
+        { mutable first; when (kept.Initializers.TryGetValue(m.DeclaringType, out first)) one.Initializers[m.DeclaringType] = first }
+        def follower = Follower(manager, one, m.DeclaringType, false, SCG.List());
+        follower.Trial = SCG.List();
+        follower.Stops = SCG.List();
+        def began = clock.ElapsedMilliseconds;
+        try _ = follower.Method(m, SCG.List())
+        catch { | _ is System.NotSupportedException => failed++ | e is System.Exception => failed++; Message.Warning(m.Location, "CRASHCHECK " + e.GetType().Name + " " + e.Message) }
+        asked += follower.Asked;
+        def took = clock.ElapsedMilliseconds - began;
+        when (took > 300) System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("NEMERLE_CRASHES"), $"SLOW $(m.DeclaringType.FullName).$(m.Name) $took ms $(follower.Asked) asked $(System.GC.GetTotalMemory(false) / 1000000L) MB\n");
+        def told = SCG.HashSet();
+        foreach ((at, what) in follower.Stops) when (told.Add(at.ToString()))
+        {
+          System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("NEMERLE_CRASHES"), at.ToString() + ": " + what + " (in " + m.DeclaringType.FullName + "." + m.Name + ")\n");
+          Message.Warning(at, what)
+        }
+      }
+      System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("NEMERLE_CRASHES"), $"crash check: $count methods, $asked questions, $failed failed, $(clock.ElapsedMilliseconds) ms\n");
+      kept.Of.Clear();
+      note("end")
+    }
   }
 
   /// Follows the code of a function whose record does not prove its claims. What it says against them, or null when it
@@ -682,6 +755,20 @@ internal module ProofFacts
       if (outcome.Proved || !hard || first.Length == all.Length) outcome else prove(all, 400000)
     }
 
+    /// Whether this follows from the short facts near it, asked cheaply.
+    Always(goal : string) : bool
+    {
+      def names = NamesOf(goal);
+      def near = now.Facts.Filter(f => f.Length < 400 && NamesOf(f).Overlaps(names));
+      ProofSolver.Prove(near.Rev().Map(f => ("known", ProofText.Parse(f))), ProofText.Parse(goal), 2000).Proved
+    }
+
+    /// Whether what is known contradicts itself: no run comes here. (A question without names is near no fact: all are asked.)
+    Never() : bool
+    {
+      now.Dead || ProofSolver.Prove(now.Facts.Rev().Map(f => ("known", ProofText.Parse(f))), ProofText.Parse("(1 = 0)"), 100000).Proved
+    }
+
     // ---- the fact of the object being followed -----------------------------------------------------------------
 
     /// The fact must hold here (or, for what only stops the program sometimes, whenever it does: `safe' is when not).
@@ -827,9 +914,25 @@ internal module ProofFacts
       unless (now.Building && !now.Key.Equals(key)) { now.Dirty = true; now.Written = at }
     }
 
-    /// Something that may stop here with an exception, unless `safe' holds; what follows then knows it.
-    MayStop(safe : string, at : Location) : void
+    /// Where the program always stops, when that is what is looked for; inside a `try' with handlers it may be meant.
+    public mutable Stops : SCG.List[Location * string];
+    public mutable Asked : int;
+    mutable handled : int;
+    Stop(safe : string, at : Location, what : string) : void
     {
+      when (Stops != null && !reading && quiet == 0 && handled == 0 && !now.Dead && safe != null && safe != "True" && Placed(at))
+      {
+        {
+          Asked++;
+          when ((safe == "False" || Always(Not(safe))) && !Never()) { Stops.Add((at, what)); now.Dead = true }
+        }
+      }
+    }
+
+    /// Something that may stop here with an exception, unless `safe' holds; what follows then knows it.
+    MayStop(safe : string, at : Location, what : string = "this always stops the program with an exception") : void
+    {
+      Stop(safe, at, what);
       if (reading) if (safe == null) throw System.NotSupportedException("it holds something the prover cannot read") else Assume(safe)
       else unless (safe == "True")
       {
@@ -1456,12 +1559,19 @@ internal module ProofFacts
       if (text == null)
       {
         when (reading) throw System.NotSupportedException("the prover cannot read `" + plain.ToString() + "' [" + string.Join(",", values.Map(v => v.ToString() + ":" + v.Text).ToArray()) + "]");
+        match ((TypedProofExport.Plain(node), values))
+        {
+          | (TExpr.Call(func, _, _), [_, Value.Num(t)]) =>
+            def op = TypedProofExport.Reader.Operator(func);
+            when (op != null && (op.StartsWith("/") || op.StartsWith("%"))) Stop(Settled(Not("(" + t + " = 0)")), node.Location, "this always divides by zero")
+          | _ => ()
+        }
         MayStop(null, node.Location);
         Fresh(ty)
       }
       else
       {
-        foreach (fits in arithmetic) MayStop(Settled("(" + fits + ")"), node.Location);
+        foreach (fits in arithmetic) MayStop(Settled("(" + fits + ")"), node.Location, "this always overflows: the number does not fit in `" + ty.ToString() + "'");
         if (ty.Equals(manager.InternalType.Boolean)) Value.Truth(Settled(text))
         // (a number that is known is written as that number)
         else match (if (NamesOf(text).Count == 0) ProofText.Parse("(" + text + " = 0)") else null)
@@ -1501,7 +1611,7 @@ internal module ProofFacts
       {
         | TExpr.This | TExpr.Base => ()
         | _ when IsSelf(obj) => ()
-        | _ => match (Eval(obj)) { | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", obj.Location) | _ => () }
+        | _ => match (Eval(obj)) { | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", obj.Location, "this is always null here") | _ => () }
       }
     }
 
@@ -1509,7 +1619,7 @@ internal module ProofFacts
     {
       match (Eval(obj))
       {
-        | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", at); Value.Num(t)
+        | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", at, "this is always null here"); Value.Num(t)
         | _ => MayStop(null, at); Fresh(manager.InternalType.Int32)
       }
     }
@@ -1567,7 +1677,7 @@ internal module ProofFacts
     { if (node.Location.IsSourceAvailable) node.Location else if (target.Location.IsSourceAvailable) target.Location
       else if (Placed(node.Location)) node.Location else if (Placed(target.Location)) target.Location else method.Location }
     /// (generated code has the place of what it was made from: a macro's use, a statement of a grammar)
-    static Placed(at : Location) : bool { at.FileIndex > 0 && at.Line > 0 }
+    internal static Placed(at : Location) : bool { at.FileIndex > 0 && at.Line > 0 }
 
     /// The arguments of a call; what is passed by reference may have any value after it.
     Arguments(parms : list[Parm]) : list[Value] { parms.Map(p => if (p.kind == ParmKind.Out) Value.Other() else Eval(p.expr)) }
@@ -1660,7 +1770,7 @@ internal module ProofFacts
               // (it gives its own fields their values, and may let others see the object)
               now.Building = false; now.Side.Clear(); now.Fields = Loose(); now.Dirty = true; now.Exact = false
             }
-            else if (ctor.DeclaringType.Equals(owner)) { now.Building = false; now.Dirty = false; now.Side.Clear(); Open(This) }
+            else if (ctor.DeclaringType.Equals(owner)) { now.Building = false; now.Dirty = false; now.Side.Clear(); now.Key = null; Open(This) } // (it gave every field its value, also those that never change after)
             else unless (ctor.DeclaringType.FullName == "System.Object" || ctor.DeclaringType.FullName == "System.ValueType")
             {
               // (a base constructor may call what this class overrides, and may keep the object)
@@ -1957,7 +2067,9 @@ internal module ProofFacts
           def ty = plain.Type.Fix();
           def since = now.Facts;
           def before = now.Copy();
+          handled++;
           def value = Stored(body, ty);
+          handled--;
           mutable arms = [(now, value, null)];
           foreach (case in cases)
           {
@@ -2009,7 +2121,7 @@ internal module ProofFacts
           foreach (i in items) _ = Eval(i);
           match (dimensions.Map(Eval))
           {
-            | [Value.Num(t)] => MayStop("(0 ≤ " + t + ")", node.Location); Value.Ref(t)
+            | [Value.Num(t)] => MayStop("(0 ≤ " + t + ")", node.Location, "the length of this array is always below 0"); Value.Ref(t)
             | _ => MayStop(null, node.Location); def v = Name(null); Assume("0 ≤ " + v); Value.Ref(v)
           }
         | TExpr.ArrayIndexer(obj, [index]) =>
@@ -2017,7 +2129,7 @@ internal module ProofFacts
           def at = Eval(index);
           match ((items, at))
           {
-            | (Value.Ref(n), Value.Num(i)) => MayStop("(0 ≤ " + i + " ∧ " + i + " < " + n + ")", node.Location)
+            | (Value.Ref(n), Value.Num(i)) => MayStop("(0 ≤ " + i + " ∧ " + i + " < " + n + ")", node.Location, "this index is always outside the array")
             | _ => MayStop(null, node.Location)
           }
           if (reading) throw System.NotSupportedException("it reads an element of an array, which can change without the field") else Fresh(plain.Type.Fix())
@@ -2074,7 +2186,8 @@ internal module ProofFacts
       unless (entry.Dead || quiet > 1)
       {
         now = entry.Copy(); bind(arguments);
-        kept = Relations(loop, now).Filter(shown);
+        // (looking for code that always stops, what a round keeps is not worth its price)
+        kept = if (Stops != null) [] else Relations(loop, now).Filter(shown);
         // (the ways out of blocks around are found again by each round)
         def exits = SCG.List(leaving.Keys).ConvertAll(b => (b, leaving[b].Count));
         def (wasAround, wasIdle) = (around, idle);
@@ -2418,7 +2531,7 @@ internal module ProofFacts
         def state = now;
         now = state.Copy();
         foreach (f in fixedInputs) Assume(f);
-        def broken = fixedInputs.Count > 0 && Proof(Not(goal)).Proved && !Proof("(1 = 0)").Proved;
+        def broken = fixedInputs.Count > 0 && Proof(Not(goal)).Proved && !Never();
         now = state;
         if (broken) string.Join(", ", SCG.List(inputs).FindAll(n => values.ContainsKey(n) && sources.ContainsKey(n)).ConvertAll(n => sources[n] + " = " + values[n])) else null
       }
@@ -2447,7 +2560,7 @@ internal module ProofFacts
       else try
       {
         def goal = Statement(condition);
-        if (general && quiet == 0 && (now.Dead || Proof("(1 = 0)").Proved))
+        if (general && quiet == 0 && (Never()))
           Tell(at, "cannot prove the " + kind + " `" + text + "': it can never be evaluated, so it says nothing")
         else when (proving && quiet == 0)
         {

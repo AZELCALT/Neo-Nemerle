@@ -387,6 +387,9 @@ CASES = [
     ('object-static-sum', 'F(k : int) : int { mutable n = k; n = n + 2; property { n >= k } n }\nSystem.Console.WriteLine(F(1));\n', None),
     ('object-no-static-sum', 'F(k : int) : int { mutable n = k; n = n + 2; property { n > k + 2 } n }\nSystem.Console.WriteLine(F(1));\n', ['main.n:1:', 'n > k + 2']),
     ('object-no-loop-twice', 'F(k : int) : int { mutable n = 0; for (mutable i = 0; i < 3; i++) n += 2; property { n == 3 } n + k }\nSystem.Console.WriteLine(F(1));\n', ['main.n:1:', 'n == 3']),
+    ('object-no-other-constructor', 'public class A { a : int; public this(x : int) { a = x } public this() { this(5); property { a == 0 } } public V : int { get { a } } }\nSystem.Console.WriteLine(A().V);\n', ['main.n:1:', 'a == 0']),
+    ('object-other-constructor', 'public class A { a : int; public this(x : int) { a = x } public this() { this(5); property { a == 5 || a != 5 } } public V : int { get { a } } }\nSystem.Console.WriteLine(A().V);\n', None),
+    ('object-no-property-no-run-returns', 'F(x : int) : int { mutable r = 1; if (x > 5) { when (x >= 3) throw System.Exception() } else throw System.Exception(); r }\nproperty { F(x) == 7 }\nSystem.Console.WriteLine(1);\n', ['main.n:2:', 'can never be evaluated']),
     ('object-no-property-other-input', 'F(x : int, y : int) : int { mutable r = x; when (y != 5) throw System.Exception(); r }\nproperty { F(x, y) <= 5 }\nSystem.Console.WriteLine(F(1, 5));\n', ['main.n:2:', 'x = 6']),
     # fact in a file: about its variables
     ('file-fact', 'mutable total : int = 5;\nmutable cap : int = 10;\nfact { total <= cap }\nAdd(n : int) : void { when (n >= 0 && n <= cap - total) total = total + n }\n'
