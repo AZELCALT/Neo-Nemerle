@@ -1623,6 +1623,46 @@ fact. The whole program is read for this, so it does not matter which file a wri
 A library must not let its users write such a field: give it a property with a private
 setter.
 
+Inside the class's own methods the class's fact is known, so a method can build on it, and
+`requires` and `ensures` work there as in any function. `old(e)` is what `e` was when the
+method started. A caller knows what a method it calls ensures:
+
+```nemerle
+using Nemerle.Assertions;
+
+public class Counter
+{
+  mutable count : int;
+  fact { 0 <= count && count <= 1000 }
+
+  public Step() : void
+    requires count < 1000
+    ensures count == old(count) + 1
+  { count = count + 1 }
+
+  public Twice() : int
+    requires count < 900
+  {
+    def before = count;
+    Step();
+    Step();
+    fact { count == before + 2 }
+    count
+  }
+}
+
+System.Console.WriteLine(Counter().Twice());
+```
+
+```text
+2
+```
+
+A method that a subclass can override promises its callers nothing here, because the override
+need not keep the promise. A fact about a field also has to survive every call in its block: a
+call may change any field, so only what the class's fact or the callee's `ensures` says is
+still known after it.
+
 At the top level of a file, a `fact` is about the file's variables in the same way, from
 the values they start with.
 
@@ -1630,8 +1670,7 @@ An `assume` is a claim to test. One that some input breaks is an error; one that
 neither broken nor proved is kept as a check when the program runs, and the report
 of every proof that uses it says `Proved, assuming`.
 
-A statement the prover cannot read, such as one inside a lambda, is an error, never
-skipped. Each of the three may stand in a method, in a class or in a file. `fact`, `property` and `assume` stay ordinary names
+A statement the prover cannot read is an error, never skipped. Each of the three may stand in a method, in a class or in a file. `fact`, `property` and `assume` stay ordinary names
 everywhere else: `fact(5)` is a call.
 
 ## Values of several types
