@@ -94,6 +94,21 @@ for name, body, at, message in ERRORS:
     if len(errors) != 1 or (':%s:' % at) not in errors[0] or message not in errors[0]:
         failures.append('the %s error: expected one, at %s, saying %r; got %r' % (name, at, message, errors))
 
+# facts about code a grammar makes, written in Nemerle beside the space: the prover follows the code the space became, and
+# an error is at the statement in the space
+BANK = 'fact { total >= 0 }\nspace Pascal\n{\n  program Bank;\n  var total, i : integer;\n  procedure Deposit(n : integer);\n  begin\n    %s\n  end;\n  begin\n    total := 0;\n    for i := 1 to 5 do Deposit(i);\n    writeln(total)\n  end.\n}\n'
+GEO = 'space Pascal\n{\n  unit ClampUnit;\n  interface\n    function Clamp(x : integer) : integer;\n  implementation\n    function Clamp(x : integer) : integer;\n    begin if x > 10 then Clamp := 10 else Clamp := x end;\n  end.\n}\n'
+USE = 'using clampunit;\nproperty { clampunit.Clamp(x) <= %d }\nSystem.Console.WriteLine(clampunit.Clamp(40));\n'
+(work / 'clampunit.n').write_text(GEO)
+for name, text, at, message in [('fact', BANK % 'if n > 0 then total := total + n', None, None), ('factbroken', BANK % 'total := total + n', '8:', "may break the fact `total >= 0'"),
+                                ('property', USE % 10, None, None), ('propertyfalse', USE % 9, '2:', 'it is false for x = 11')]:
+    source = work / ('claim_' + name + '.n')
+    source.write_text(text)
+    r = ncc('-r:pascal.dll', source.name, '-out:claim_' + name + '.exe', '-launcher-')
+    errors = [l for l in (r.stdout + r.stderr).splitlines() if 'error:' in l]
+    if at is None and errors or at is not None and (len(errors) != 1 or ('.n:' + at) not in errors[0] or message not in errors[0]):
+        failures.append('the claim %s: expected %r at %r; got %r' % (name, message, at, errors))
+
 # the grammar machinery on its own: a space body with another language's quotes (a pre-scan must not read it as
 # Nemerle, as a file and as a script), and a C-style `for' in map code, plain and in a quotation
 machinery = """grammar Q
