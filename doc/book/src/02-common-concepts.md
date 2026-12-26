@@ -1658,6 +1658,35 @@ System.Console.WriteLine(Counter().Twice());
 2
 ```
 
+A loop needs nothing extra. The prover finds what every round keeps, such as a counter that
+stays between its start and its limit, or two that move together, and after the loop it
+knows that the condition no longer holds:
+
+```nemerle
+using Nemerle.Assertions;
+
+public class Row
+{
+  mutable filled : int;
+
+  public Fill(n : int) : int
+    requires n >= 0
+    ensures value == n
+  {
+    filled = 0;
+    while (filled < n) filled = filled + 1;
+    fact { filled == n }
+    filled
+  }
+}
+
+System.Console.WriteLine(Row().Fill(4));
+```
+
+```text
+4
+```
+
 A method that a subclass can override promises its callers nothing here, because the override
 need not keep the promise. A fact about a field also has to survive every call in its block: a
 call may change any field, so only what the class's fact or the callee's `ensures` says is

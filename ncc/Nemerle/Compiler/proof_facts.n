@@ -274,6 +274,18 @@ internal module ProofFacts
     { Text = text; Line = line; Condition = condition; Inside = inside; Stable = stable }
   }
 
+  /// A local function that is a loop: called once from outside, and by itself only as the last thing it does.
+  sealed class Loop
+  {
+    public Parameters : list[LocalValue];
+    public Body : TExpr;
+    /// The locals its code writes, and whether that may look at objects or change them.
+    public Written : SCG.HashSet[LocalValue];
+    public Touches : bool;
+    public this(parameters : list[LocalValue], body : TExpr, written : SCG.HashSet[LocalValue], touches : bool)
+    { Parameters = parameters; Body = body; Written = written; Touches = touches }
+  }
+
   sealed class State
   {
     /// What is known, newest first.
@@ -355,6 +367,11 @@ internal module ProofFacts
     referred : SCG.HashSet[LocalValue] = SCG.HashSet();
     /// The names that stand for the method's arguments.
     inputs : SCG.HashSet[string] = SCG.HashSet();
+    /// The local functions that are loops, followed where they are called; those being followed: the states that go on.
+    loops : SCG.Dictionary[LocalValue, Loop] = SCG.Dictionary();
+    running : SCG.Dictionary[LocalValue, SCG.List[State * list[Value]]] = SCG.Dictionary();
+    /// Looking for what a loop keeps: nothing is shown or reported, what must hold is taken to.
+    mutable quiet : int;
     /// What `this' is in the code being read (another object, for the contract of its method).
     mutable here : object = This;
 
@@ -443,8 +460,8 @@ internal module ProofFacts
     /// The fact as a statement about these values of its fields.
     Reads(fact : PlaceFact, values : SCG.Dictionary[string, Value]) : string
     {
-      def (outer, wasReading) = (now, reading);
-      now = State(); now.Key = This; now.Fields = values; reading = true;
+      def (outer, wasReading, wasHere) = (now, reading, here);
+      now = State(); now.Key = This; now.Fields = values; reading = true; here = This;
       try
       {
         match (Eval(fact.Condition))
@@ -453,7 +470,7 @@ internal module ProofFacts
           | _ => throw System.NotSupportedException("it is not a condition the prover can read")
         }
       }
-      finally { now = outer; reading = wasReading }
+      finally { now = outer; reading = wasReading; here = wasHere }
     }
 
     AllFacts(values : SCG.Dictionary[string, Value]) : string { Both(NList.FromArray(facts.ConvertAll(f => Reads(f, values)).ToArray())) }
@@ -594,7 +611,8 @@ internal module ProofFacts
       else Value.Other()
     }
 
-    Proof(goal : string) : ProofOutcome
+    /// (`hard': whether to look long; a relation only tried is not worth it)
+    Proof(goal : string, hard : bool = true) : ProofOutcome
     {
       def prove(given : list[string], effort : long) { ProofSolver.Prove(given.Map(f => ("known", ProofText.Parse(f))), ProofText.Parse(goal), effort) }
       // (first with the short facts near the goal, then with every fact that speaks of the same values)
@@ -603,7 +621,7 @@ internal module ProofFacts
       repeat (2) foreach (f when f.Length < 400 && NamesOf(f).Overlaps(near) in all) near.UnionWith(NamesOf(f));
       def first = all.Filter(f => f.Length < 400 && NamesOf(f).IsSubsetOf(near));
       def outcome = prove(first, 20000);
-      if (outcome.Proved || first.Length == all.Length) outcome else prove(all, 400000)
+      if (outcome.Proved || !hard || first.Length == all.Length) outcome else prove(all, 400000)
     }
 
     // ---- the fact of the object being followed -----------------------------------------------------------------
@@ -612,7 +630,7 @@ internal module ProofFacts
     Check(moment : string, at : Location, safe : string = null) : void
     {
       // (shown for the class already, see `Run')
-      if (proving) when (now.Dirty && !now.Dead && !now.Building && !reading && safe == null) { Assume(AllFacts(now.Fields)); now.Dirty = false }
+      if (proving || quiet > 0) when (now.Dirty && !now.Dead && !now.Building && !reading && safe == null) { Assume(AllFacts(now.Fields)); now.Dirty = false }
       else when (now.Dirty && !now.Dead && !now.Building)
       {
         mutable all = true;
@@ -974,13 +992,15 @@ internal module ProofFacts
       now = State();
       sources.Clear();
       captured.Clear(); clean.Clear(); blocks.Clear(); aliases.Clear();
+      loops.Clear(); running.Clear(); quiet = 0;
       around = []; idle = []; near.Clear(); writers.Clear(); referred.Clear(); inputs.Clear();
       leaving = SCG.Dictionary();
       def body = kept.Of[m];
       Survey(body);
+      Nearby(body);
+      Loops(body);
       when (proving)
       {
-        Nearby(body);
         foreach (p in m.GetParameters())
           when (p.Declaration != null && p.Kind == ParmKind.Normal)
           {
@@ -1049,6 +1069,104 @@ internal module ProofFacts
           | _ => ()
         })
       }
+    }
+
+    /// The local functions that are loops.
+    Loops(body : TExpr) : void
+    {
+      def functions = SCG.Dictionary.[LocalValue, TFunHeader]();
+      def (all, heads) = (SCG.Dictionary.[LocalValue, int](), SCG.Dictionary.[LocalValue, int]());
+      def count(into : SCG.Dictionary[LocalValue, int], l : LocalValue) : void { mutable n; _ = into.TryGetValue(l, out n); into[l] = n + 1 }
+      def uses(e : TExpr) : void
+      {
+        ExprWalker().Walk(e, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | TExpr.DefFunctionsIn(made, _) => foreach (f in made) functions[f.Declaration] = f
+          | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) => count(all, l)
+          | TExpr.Call(func, _, _) | TExpr.SelfTailCall(func, _) => match (TypedProofExport.Plain(func)) { | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) => count(heads, l) | _ => () }
+          | _ => ()
+        })
+      }
+      uses(body);
+      // (its own calls that are the last thing it does)
+      def last(e : TExpr, f : LocalValue) : int
+      {
+        match (TypedProofExport.Plain(e))
+        {
+          | TExpr.Block(_, inner) | TExpr.TypeConversion(inner, _, ConversionKind.Nop, _) | TExpr.TypeConversion(inner, _, ConversionKind.UpCast, _) => last(inner, f)
+          | TExpr.Sequence(_, rest) | TExpr.DefValIn(_, _, rest) | TExpr.DefFunctionsIn(_, rest) => last(rest, f)
+          | TExpr.If(_, yes, no, _, _) => last(yes, f) + last(no, f)
+          | TExpr.Match(_, cases) => cases.FoldLeft(0, (c, n) => n + last(c.body, f))
+          | TExpr.Call(func, _, _) => match (TypedProofExport.Plain(func)) { | TExpr.LocalFunRef(l, _) => if (l.Equals(f)) 1 else 0 | _ => 0 }
+          | mark when TypedProofExport.Tag(mark) != null => last(TypedProofExport.Inside(mark), f)
+          | _ => 0
+        }
+      }
+      foreach (f in functions.Values)
+        match (f.body)
+        {
+          | FunBody.Typed(e) =>
+            mutable (n, h, own) = (0, 0, 0);
+            _ = all.TryGetValue(f.Declaration, out n); _ = heads.TryGetValue(f.Declaration, out h);
+            ExprWalker().Walk(e, info => match (info.Node) { | _ is PExpr => info.Skip() | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) => when (l.Equals(f.Declaration)) own++ | _ => () });
+            when (n == h && n == own + 1 && own > 0 && last(e, f.Declaration) == own && f.Parameters.ForAll(p => p.Kind == ParmKind.Normal && p.Declaration != null))
+              loops[f.Declaration] = Loop(f.Parameters.Map(p => p.Declaration), e, SCG.HashSet(), true)
+          | _ => ()
+        }
+      foreach (name in SCG.List(loops.Keys))
+      {
+        def loop = loops[name];
+        def written = SCG.HashSet();
+        ExprWalker().Walk(loop.Body, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | TExpr.Assign(target, _) => match (TypedProofExport.Plain(target)) { | TExpr.LocalRef(l) => _ = written.Add(l) | _ => () }
+          | TExpr.MultipleAssign(assigns) => foreach ((l, _) in assigns) _ = written.Add(l)
+          | p is Parm when p.kind != ParmKind.Normal => match (TypedProofExport.Plain(p.expr)) { | TExpr.LocalRef(l) => _ = written.Add(l) | _ => () }
+          | _ => ()
+        });
+        loops[name] = Loop(loop.Parameters, loop.Body, written, Touching(loop.Body))
+      }
+    }
+
+    /// Whether code may look at an object of the class or change one: everything not known to be only about values.
+    Touching(body : TExpr) : bool
+    {
+      mutable found = false;
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        // (what is thrown leaves the loop)
+        | TExpr.Throw => info.Skip()
+        | TExpr.DefFunctionsIn(made, _) => unless (made.ForAll(f => loops.ContainsKey(f.Declaration))) found = true
+        | TExpr.Call(func, parms, _) =>
+          match (TypedProofExport.Plain(func))
+          {
+            | _ when parms.Exists(p => p.kind != ParmKind.Normal) => found = true
+            | _ when TypedProofExport.Reader.Operator(func) != null => ()
+            | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) => unless (blocks.Contains(l) || loops.ContainsKey(l)) found = true
+            | TExpr.StaticRef(_, m is IMethod, _) => unless (OnItsOwn(m, parms.Map(p => p.expr))) found = true
+            | TExpr.MethodRef(obj, getter, _, _) => unless (getter.Name == "get_Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix())) found = true
+            | _ => found = true
+          }
+        | TExpr.Assign(target, _) =>
+          match (TypedProofExport.Plain(target))
+          {
+            | TExpr.LocalRef(l) => unless (IsReference(l.Type.Fix()) == false) found = true
+            | TExpr.ArrayIndexer => ()
+            | _ => found = true
+          }
+        | TExpr.PropertyMember(obj, p) => unless (p.Name == "Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix()) || Tracked(Backing(p.GetGetter()))) found = true
+        | TExpr.StaticPropertyRef(_, p) => unless (Tracked(Backing(p.GetGetter()))) found = true
+        | TExpr.TypeConversion(_, _, ConversionKind.MethodCall, _) => found = true
+        | TExpr.This | TExpr.Literal | TExpr.LocalRef | TExpr.LocalFunRef | TExpr.StaticRef | TExpr.MethodRef | TExpr.OpCode | TExpr.FieldMember | TExpr.If | TExpr.Match
+        | TExpr.Sequence | TExpr.DefValIn | TExpr.Block | TExpr.MultipleAssign | TExpr.TypeConversion | TExpr.Tuple | TExpr.TupleIndexer | TExpr.ArrayIndexer
+        | TExpr.Array | TExpr.DefaultValue | TExpr.HasType | TExpr.DebugInfo | TExpr.MacroEnvelope | TExpr.ConstantObjectRef | TExpr.TypeOf => ()
+        | _ is TExpr => found = true
+        | _ => ()
+      });
+      found
     }
 
     /// What the local functions of a body use.
@@ -1406,6 +1524,14 @@ internal module ProofFacts
           else Check("where the code leaves the loop or function", node.Location);
           now.Dead = true;
           Value.Other()
+        // (a loop goes on: what comes after it is what its last round leaves)
+        | TExpr.LocalFunRef(l, _) when !reading && running.ContainsKey(l) =>
+          def values = Arguments(parms);
+          when (loops[l].Touches) { now.Building = false; Check("where a loop or a local function runs", node.Location) }
+          unless (now.Dead) running[l].Add((now.Copy(), values));
+          now.Dead = true;
+          Value.Other()
+        | TExpr.LocalFunRef(l, _) when !reading && loops.ContainsKey(l) => Repeat(l, loops[l], Arguments(parms), node.Location, ty)
         | TExpr.LocalFunRef(l, _) =>
           _ = Arguments(parms);
           now.At = node.Location;
@@ -1600,6 +1726,7 @@ internal module ProofFacts
     {
       match (header.body)
       {
+        | _ when loops.ContainsKey(header.Declaration) => ()
         | FunBody.Typed(e) =>
           def (outer, outerLeaving) = (now, leaving);
           def s = State();
@@ -1802,6 +1929,152 @@ internal module ProofFacts
       }
     }
 
+    // ---- loops -------------------------------------------------------------------------------------------------
+
+    /// A loop, from its first round to what its last one leaves. A round starts from any values of what the loop
+    /// changes that have what every round keeps: relations tried and dropped until those left are kept by all.
+    Repeat(name : LocalValue, loop : Loop, arguments : list[Value], at : Location, ty : FixedType) : Value
+    {
+      when (loop.Touches) { now.Building = false; Check("where a loop or a local function runs", at) }
+      def entry = now;
+      def bind(values : list[Value]) : void { foreach ((p, v) in loop.Parameters.Zip(values)) match (v) { | Value.Other => _ = now.Locals.Remove(p) | _ => now.Locals[p] = v } }
+      def again() : void
+      {
+        now = entry.Copy();
+        now.Exact = false;
+        when (loop.Touches)
+        {
+          now.Side.Clear();
+          foreach (l in SCG.List(now.Locals.Keys)) when (captured.Contains(l)) _ = now.Locals.Remove(l)
+        }
+        match (now.Key)
+        {
+          | l is LocalValue when loop.Written.Contains(l) => now.Key = null; now.Fields = SCG.Dictionary(); now.Dirty = false
+          | null => ()
+          | key => when (loop.Touches) Open(key)
+        }
+        foreach (l in loop.Written) { _ = now.Side.Remove(l); now.Locals[l] = Fresh(l.Type.Fix(), if (l.Name.StartsWith("_N_")) null else l.Name) }
+        foreach (p in loop.Parameters) now.Locals[p] = Fresh(p.Type.Fix(), p.Name)
+      }
+      def round(kept : list[void -> string]) : Value * SCG.List[State * list[Value]]
+      {
+        again();
+        foreach (k in kept) { def t = k(); when (t != null) Assume(t) }
+        foreach (a in around) Hold(a, !idle.Contains(a));
+        def next = SCG.List();
+        running[name] = next;
+        def value = Stored(loop.Body, ty);
+        _ = running.Remove(name);
+        (value, next)
+      }
+      def shown(k : void -> string) : bool { match (k()) { | null => false | t => def t = Settled(t); t == "True" || now.Dead || Proof(t, false).Proved } }
+
+      mutable kept = [];
+      unless (entry.Dead || quiet > 1)
+      {
+        now = entry.Copy(); bind(arguments);
+        kept = Relations(loop, now).Filter(shown);
+        // (the ways out of blocks around are found again by each round)
+        def exits = SCG.List(leaving.Keys).ConvertAll(b => (b, leaving[b].Count));
+        def (wasAround, wasIdle) = (around, idle);
+        quiet++;
+        mutable rounds = 0;
+        mutable more = !kept.IsEmpty;
+        while (more)
+        {
+          rounds++;
+          def (_, next) = round(kept);
+          def ends = SCG.List();
+          foreach ((s, values) in next) { now = s; bind(values); ends.Add(now) }
+          def still = kept.Filter(k => ends.TrueForAll(s => { now = s; shown(k) }));
+          more = still.Length < kept.Length;
+          kept = if (rounds >= 12 && more) [] else still;
+          when (kept.IsEmpty) more = false;
+          foreach ((b, n) in exits) leaving[b].RemoveRange(n, leaving[b].Count - n)
+        }
+        quiet--;
+        around = wasAround; idle = wasIdle
+      }
+      def (value, _) = round(kept);
+      now.Moved = Move.No; now.Within = null;
+      value
+    }
+
+    /// What a loop may keep, each read from the state at hand: a number does not go below (above) where it started,
+    /// two go in step or against each other, a reference is not null, and each comparison of the loop's own condition, its limit included.
+    Relations(loop : Loop, entry : State) : list[void -> string]
+    {
+      def found = SCG.List.[void -> string]();
+      def number(v : Value) : string { match (v) { | Value.Num(t) when t.Length < 400 => t | _ => null } }
+      def local(l : LocalValue) : string { mutable v; if (now.Locals.TryGetValue(l, out v)) number(v) else null }
+      def moving = SCG.List.[(void -> string) * string]();
+      foreach (l in NList.FromArray(SCG.List(loop.Written).ToArray()) + loop.Parameters)
+      {
+        mutable v;
+        when (entry.Locals.TryGetValue(l, out v))
+          match (v)
+          {
+            | Value.Num(t) when t.Length < 400 => moving.Add((() => local(l), t))
+            | Value.Ref => found.Add(() => { mutable r; if (now.Locals.TryGetValue(l, out r)) match (r) { | Value.Ref(t) => "(0 ≤ " + t + ")" | _ => null } else null })
+            | _ => ()
+          }
+      }
+      when (loop.Touches && entry.Key != null)
+        foreach (name in fields.Keys)
+          when (fields[name].IsMutable && entry.Fields.ContainsKey(name) && number(entry.Fields[name]) != null)
+            moving.Add((() => if (now.Key != null && now.Key.Equals(entry.Key)) number(now.Fields[name]) else null, number(entry.Fields[name])));
+      foreach ((read, start) in moving)
+      {
+        found.Add(() => match (read()) { | null => null | t => "(" + start + " ≤ " + t + ")" });
+        found.Add(() => match (read()) { | null => null | t => "(" + t + " ≤ " + start + ")" })
+      }
+      when (moving.Count <= 6)
+        for (mutable i = 0; i < moving.Count; i++)
+          for (mutable j = i + 1; j < moving.Count; j++)
+          {
+            def (one, two) = (moving[i], moving[j]);
+            found.Add(() => match ((one[0](), two[0]())) { | (null, _) | (_, null) => null | (a, b) => "((" + a + " - " + one[1] + ") = (" + b + " - " + two[1] + "))" });
+            found.Add(() => match ((one[0](), two[0]())) { | (null, _) | (_, null) => null | (a, b) => "((" + a + " + " + b + ") = (" + one[1] + " + " + two[1] + "))" })
+          }
+      def value(e : TExpr) : string
+      {
+        def (state, wasReading) = (now, reading);
+        now = state.Copy(); reading = true;
+        try number(Eval(e)) catch { | _ is System.NotSupportedException => null } finally { now = state; reading = wasReading }
+      }
+      def limits(e : TExpr) : void
+      {
+        match (TypedProofExport.Plain(e))
+        {
+          | mark when TypedProofExport.Tag(mark) != null => limits(TypedProofExport.Inside(mark))
+          | TExpr.TypeConversion(inner, _, _, _) => limits(inner)
+          | TExpr.If | TExpr.Match => match (Choice(e)) { | Some((a, b, _)) => limits(a); limits(b) | _ => () }
+          | TExpr.Call(func, [a, b], _) =>
+            def op = TypedProofExport.Reader.Operator(func);
+            when (op != null)
+            {
+              def both(sign) { found.Add(() => match ((value(a.expr), value(b.expr))) { | (null, _) | (_, null) => null | (x, y) => if (sign) "(" + x + " ≤ " + y + ")" else "(" + y + " ≤ " + x + ")" }) }
+              // (a loop goes on while it holds, or ends when it does)
+              when (op.Contains("<") || op.Contains(">") || op.StartsWith("!=") || op.StartsWith("==")) { both(true); both(false) }
+            }
+          | _ => ()
+        }
+      }
+      def condition(e : TExpr) : void
+      {
+        match (TypedProofExport.Plain(e))
+        {
+          | mark when TypedProofExport.Tag(mark) != null => condition(TypedProofExport.Inside(mark))
+          | TExpr.Block(_, inner) | TExpr.TypeConversion(inner, _, _, _) => condition(inner)
+          | TExpr.Sequence(_, rest) | TExpr.DefValIn(_, _, rest) => condition(rest)
+          | TExpr.If | TExpr.Match => match (Choice(e)) { | Some((c, _, _)) => limits(c) | _ => () }
+          | _ => ()
+        }
+      }
+      condition(loop.Body);
+      NList.FromArray(found.ToArray())
+    }
+
     // ---- a method's own claims ---------------------------------------------------------------------------------
 
     /// The number of claims proved.
@@ -1916,7 +2189,7 @@ internal module ProofFacts
       else try
       {
         def goal = Statement(condition);
-        when (proving)
+        when (proving && quiet == 0)
         {
           def outcome = if (goal == "True") null else Proof(goal);
           if (outcome == null || outcome.Proved) proved += 1
@@ -1956,7 +2229,7 @@ internal module ProofFacts
       catch
       {
         | error is System.NotSupportedException =>
-          if (proving) Message.Error(at, "cannot prove the " + kind + " `" + text + "': " + error.Message)
+          if (proving) when (quiet == 0) Message.Error(at, "cannot prove the " + kind + " `" + text + "': " + error.Message)
           else _ = Eval(TypedProofExport.Plain(mark));
           null
       }
@@ -1988,7 +2261,7 @@ internal module ProofFacts
             if (moved == Move.Ran && idle.Contains(standing)) now.Holding[standing] = goal
             else
             {
-              unless (goal == "True" || moved == Move.Ran && (standing.Stable || within != null && near.Contains(within) && standing.Inside.Contains(within)))
+              unless (quiet > 0 || goal == "True" || moved == Move.Ran && (standing.Stable || within != null && near.Contains(within) && standing.Inside.Contains(within)))
               {
                 def outcome = Proof(goal);
                 unless (outcome.Proved)
@@ -2036,15 +2309,15 @@ internal module ProofFacts
         try
         {
           def goal = Statement(TypedProofExport.Inside(mark));
-          unless (goal == "True")
+          unless (goal == "True" || quiet > 0)
           {
             def outcome = Proof(goal);
             unless (outcome.Proved) Message.Error(at, "cannot prove that `" + method.Name + "' ensures `" + Readable(text) + "'" + Failed(goal, outcome))
           }
-          unless (text == "true") proved++;
+          unless (text == "true" || quiet > 0) proved++;
           Assume(goal)
         }
-        catch { | error is System.NotSupportedException => Message.Error(at, "cannot prove that `" + method.Name + "' ensures `" + Readable(text) + "': " + error.Message) }
+        catch { | error is System.NotSupportedException => when (quiet == 0) Message.Error(at, "cannot prove that `" + method.Name + "' ensures `" + Readable(text) + "': " + error.Message) }
     }
 
     /// (the values `old' reads have names of their own by now)
@@ -2189,7 +2462,7 @@ internal module ProofFacts
       }
     }
 
-    static LeftFromInside(exit : LocalValue, body : TExpr) : bool
+    LeftFromInside(exit : LocalValue, body : TExpr) : bool
     {
       mutable found = false;
       def inside(e : TExpr) : void
@@ -2204,7 +2477,7 @@ internal module ProofFacts
       ExprWalker().Walk(body, info => match (info.Node)
       {
         | _ is PExpr => info.Skip()
-        | TExpr.DefFunctionsIn(functions, _) => foreach (f in functions) match (f.body) { | FunBody.Typed(e) => inside(e) | _ => found = true }
+        | TExpr.DefFunctionsIn(functions, _) => foreach (f in functions) unless (loops.ContainsKey(f.Declaration)) match (f.body) { | FunBody.Typed(e) => inside(e) | _ => found = true }
         | _ => ()
       });
       found
