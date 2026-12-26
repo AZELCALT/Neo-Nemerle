@@ -34,7 +34,8 @@ def project(name, settings, files):
     for f, text in files.items(): (d / f).write_text(text)
     return d
 
-def unreachable(out): return 'could not fetch' in out
+# (a package that was fetched and does not fit is a failure, not a feed that cannot be reached)
+def unreachable(out): return 'could not fetch' in out and ' has no ref/' not in out
 
 try:
     if not (tc / 'netstandard2.0/Nemerle.dll').exists():
