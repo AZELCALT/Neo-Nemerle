@@ -78,6 +78,12 @@ public class Incremental
     /// It expanded a user's macro (one not of the compiler or the standard macros): it may do anything.
     public mutable UserMacro : bool;
     public mutable Errors : bool;
+    /// The other files whose code its proofs read (its claims, and its contracts proved out of the code).
+    public ProofReads : SCG.HashSet[string] = SCG.HashSet();
+    /// It has a statement about every value in a method, which the proofs of other files may use.
+    public mutable Lends : bool;
+    /// What each method names and writes, where a class or a file has a `fact' (ProofFacts.Mention).
+    public Mentions : SCG.Dictionary[string,string] = SCG.Dictionary();
     /// A source of the compile (the others are code the compiler writes itself, as its generated source).
     public mutable Source : bool;
     public this(file : string) { File = file }
@@ -167,7 +173,9 @@ public class Incremental
       foreach (m in td.GetMembers())
         match (m)
         {
-          | PT.ClassMember.Function as fn when !(fn.header.ReturnType is <[ _ ]>) && fn.Name != ".cctor" => add(fn.BodyInnerLocation)
+          // (a claim of a class or a file is a declaration: the proofs of other files may use it)
+          | PT.ClassMember.Function as fn when !(fn.header.ReturnType is <[ _ ]>) && fn.Name != ".cctor"
+              && !fn.Name.StartsWith(Nemerle.Compiler.proof_claims.ProofClaims.HostPrefix, System.StringComparison.Ordinal) => add(fn.BodyInnerLocation)
           | PT.ClassMember.TypeDeclaration(td = inner) => members(inner)
           | _ => ()
         }
@@ -239,12 +247,16 @@ public class Incremental
     lines.Add("NEMERLE-INCREMENTAL 1");
     lines.Add("identity\t" + Identity());
     lines.Add("output\t" + Path.GetFileName(output));
+    lines.Add("proving\t" + (if (proving) "1" else "0") + (if (EveryCall) "1" else "0"));
     foreach ((key, index) in contexts) lines.Add("context\t" + index + "\t" + Field(key));
     foreach (r when r.Source in records.Values)
     {
       lines.Add($"file\t$(Field(r.File))\t$(r.TextHash)\t$(r.InterfaceHash)\t$(if (r.TopGenerated) 1 else 0)$(if (r.UserMacro) 1 else 0)$(if (r.Errors) 1 else 0)");
       foreach ((f, l, c, el, ec, text, o) in r.Messages)
         lines.Add($"message\t$(Field(r.File))\t$(Field(f))\t$l\t$c\t$el\t$ec\t$(if (o) 1 else 0)\t$(Field(text))");
+      foreach (read in r.ProofReads) lines.Add($"proof-read\t$(Field(r.File))\t$(Field(read))");
+      when (r.Lends) lines.Add($"proof-lends\t$(Field(r.File))");
+      foreach (entry in r.Mentions) lines.Add($"mention\t$(Field(r.File))\t$(Field(entry.Key))\t$(Field(entry.Value))");
       foreach (key in r.Used) lines.Add($"used\t$(Field(r.File))\t$(Field(key))");
       foreach (key in r.Assigned) lines.Add($"assigned\t$(Field(r.File))\t$(Field(key))");
       foreach (entry in r.Effects) lines.Add($"effect\t$(Field(r.File))\t$(Field(entry.Key))\t$(Field(entry.Value))");
@@ -353,6 +365,81 @@ public class Incremental
   }
   reusedMethods : SCG.HashSet[MethodBuilder] = SCG.HashSet();
 
+  // ---- proofs ----
+
+  /// Whether this compile proves (its claims turned the prover on); the previous one.
+  mutable proving : bool;
+  mutable previousProving : bool;
+  /// A proof used the evidence of every call of a method, which only a compile of every file has.
+  public mutable EveryCall : bool;
+  mutable previousEveryCall : bool;
+  /// The files whose proofs stand: neither their text nor that of a file they read changed since they were made.
+  settled : SCG.HashSet[string] = SCG.HashSet();
+  changed : SCG.HashSet[string] = SCG.HashSet();
+  readForProof : SCG.HashSet[MethodBuilder] = SCG.HashSet();
+
+  public Settled(file : string) : bool { file != null && settled.Contains(file) }
+  /// Whether `file' is a source whose text is what it was.
+  public Unchanged(file : string) : bool { decided && file != null && previous.ContainsKey(file) && records.ContainsKey(file) && records[file].Source && !changed.Contains(file) }
+  public AnyChanged : bool { get { !decided || changed.Count > 0 } }
+  /// (else everything is compiled, and no proof stands)
+  mutable decided : bool;
+
+  /// Notes that a proof of `file' read code of the file `read'.
+  public OnProofRead(file : string, read : string) : void
+  {
+    unless (string.IsNullOrEmpty(file) || string.IsNullOrEmpty(read) || file == read)
+      _ = Record(file).ProofReads.Add(read)
+  }
+
+  /// Types a reused method for a proof to read it (once; false when there is nothing new to read).
+  public ReadForProof(m : MethodBuilder) : bool
+  {
+    if (reusedMethods.Contains(m) && readForProof.Add(m)) { m.TypeForProof(); true } else false
+  }
+  public IsReadForProof(m : MethodBuilder) : bool { readForProof.Contains(m) }
+
+  /// What a reused method names and writes (ProofFacts.Mention), from the compile its code comes from.
+  public PreviousMention(m : MethodBuilder) : string
+  {
+    mutable record;
+    mutable text;
+    if (previous.TryGetValue(m.Location.File, out record) && record.Mentions.TryGetValue(Key(m), out text)) text else null
+  }
+
+  /// Leaves out of the reuse what a proof may see differently now, and finds the files whose proofs stand.
+  DecideProofs(now : SCG.Dictionary[string, FileRecord], debug : bool) : void
+  {
+    decided = true;
+    foreach (r in now.Values) when (previous[r.File].TextHash != r.TextHash) _ = changed.Add(r.File);
+    foreach (r in now.Values)
+    {
+      def p = previous[r.File];
+      def stale = SCG.List(p.ProofReads).Find(read => !Unchanged(read));
+      if (Unchanged(r.File) && !p.Errors && stale == null)
+      {
+        _ = settled.Add(r.File);
+        foreach (read in p.ProofReads) _ = r.ProofReads.Add(read)
+      }
+      else when (stale != null && Reused.Remove(r.File) && debug)
+        System.Console.Error.WriteLine("incremental: " + r.File + " is compiled: its proofs read " + stale);
+      when (p.Lends && Reused.Remove(r.File) && debug)
+        System.Console.Error.WriteLine("incremental: " + r.File + " is compiled: other proofs may use its claims")
+    }
+    match (Manager.UserData["Nemerle.ProofMethods"])
+    {
+      | methods is SCG.HashSet[MethodBuilder] =>
+        // (the effect check asks whether a contract is proved)
+        when (Nemerle.Compiler.effect_analysis.EffectAnalysis.IsEnabled(Manager))
+          foreach (m in methods) _ = Reused.Remove(m.Location.File);
+        // (a changed method whose arguments must be different objects: its proof needs every call)
+        when (SCG.List(methods).Exists(m => m.IsStatic && !Unchanged(m.Location.File)
+              && m.GetParameters().Filter(p => !p.Type.Fix().IsValueType).Length > 1))
+          Reused.Clear()
+      | _ => ()
+    }
+  }
+
   Load() : bool
   {
     def manifest = Path.Combine(Dir, "manifest.txt");
@@ -378,6 +465,10 @@ public class Incremental
           r.TextHash = f[2]; r.InterfaceHash = f[3];
           r.TopGenerated = f[4][0] == '1'; r.UserMacro = f[4][1] == '1'; r.Errors = f[4][2] == '1'
         | "message" => get(f[1]).Messages.Add((f[2], int.Parse(f[3]), int.Parse(f[4]), int.Parse(f[5]), int.Parse(f[6]), f[8], f[7] == "1"))
+        | "proving" => previousProving = f[1][0] == '1'; previousEveryCall = f[1][1] == '1'
+        | "proof-read" => _ = get(f[1]).ProofReads.Add(f[2])
+        | "proof-lends" => get(f[1]).Lends = true
+        | "mention" => get(f[1]).Mentions[f[2]] = f[3]
         | "used" => _ = get(f[1]).Used.Add(f[2])
         | "assigned" => _ = get(f[1]).Assigned.Add(f[2])
         | "effect" => get(f[1]).Effects[f[2]]=f[3]
@@ -408,11 +499,14 @@ public class Incremental
     Time("deciding");
     def debug = System.Environment.GetEnvironmentVariable("NEMERLE_INCREMENTAL_DEBUG") != null;
     def refuse (why : string) { when (debug) System.Console.Error.WriteLine("incremental: everything is compiled: " + why) }
+    proving = Manager.Options.ProofOutput != null;
     def members=MemberIndex();
     Nemerle.Compiler.effect_analysis.EffectAnalysis.CacheMembers(Manager,members);
     when(Manager.UserData.Contains("Nemerle.SourceEffects"))
     {refuse("source computations require the complete stage-two call graph");return;}
-    unless (Load()) { refuse("no previous build in " + Dir); return }
+    unless (Load()) { previous.Clear(); refuse("no previous build in " + Dir); return }
+    unless (previousProving == proving) { previous.Clear(); refuse("the claims turned the prover on or off"); return }
+    when (previousEveryCall) { previous.Clear(); refuse("a proof needs the evidence of every call"); return }
     unless (previousIdentity == Identity()) { refuse("the compiler, options or references changed"); return }
     def now = SCG.Dictionary();
     foreach (r when r.Source in records.Values) now[r.File] = r;
@@ -466,8 +560,7 @@ public class Incremental
           else _=Reused.Remove(method.Location.File);
         | _ => ();
       }
-    // (a class's or file's `fact' is proved over the code of every method)
-    when (Nemerle.Compiler.proof_facts.ProofFacts.Any(Manager)) Reused.Clear();
+    when (proving) DecideProofs(now, debug);
     when (Reused.Count == 0) { reportReuse(); return; }
     mutable freshness : list[MethodBuilder*string]=[];
     def missingFreshness : SCG.HashSet[string]=SCG.HashSet();
@@ -549,6 +642,7 @@ public class Incremental
       foreach(entry in p.Effects) r.Effects[entry.Key]=entry.Value;
       foreach(entry in p.Freshness) r.Freshness[entry.Key]=entry.Value;
       foreach(entry in p.Aliases) r.Aliases[entry.Key]=entry.Value;
+      foreach(entry in p.Mentions) r.Mentions[entry.Key]=entry.Value;
       foreach(entry in p.SnapshotProjections) r.SnapshotProjections[entry.Key]=entry.Value;
       Own(file, fun ()
       {

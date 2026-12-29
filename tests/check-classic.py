@@ -90,6 +90,11 @@ def check(fixture):
 
 # name, program, what it prints (split at white space): classic code that newer features broke once
 CASES = [
+    ('lambdas-in-a-list', r'''class C { public static F(ts : list[int]) : int { mutable last = 0;
+  foreach (t in ts) { def fs = [fun() { last += t }, () => last += 10 * t]; foreach (f in fs) f() }
+  def one = [fun(x) { x + last }]; one.Head(1) } }
+System.Console.WriteLine(C.F([1, 2]));
+''', '34'),
     ('equality-and-hash-code', r'''using Nemerle; using Nemerle.Extensions;
 [Record, StructuralEquality, StructuralHashCode] class Order { public Id : int; public Name : string; }
 def a = Order(1, "x"); def b = Order(1, "x"); def c = Order(2, "x");

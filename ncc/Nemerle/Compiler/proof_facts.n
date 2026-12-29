@@ -40,7 +40,7 @@ internal module ProofFacts
       match (manager.UserData["Nemerle.PlaceFactBodies"])
       {
         | kept is KeptBodies => kept
-        | _ => def kept = KeptBodies(); manager.UserData["Nemerle.PlaceFactBodies"] = kept; kept
+        | _ => def kept = KeptBodies(); kept.Incremental = manager.Incremental; kept.Keeps = m => Contracted(manager, m) || Followable(m); manager.UserData["Nemerle.PlaceFactBodies"] = kept; kept
       }
   }
 
@@ -64,7 +64,7 @@ internal module ProofFacts
     // (with only claims about code: the methods they are in, contracts a caller may use, and accessors that are a field)
     when (Any(manager) || Taken(manager, method) || Contracted(manager, method)
           // (and the functions a property may look into)
-          || ProofClaims.Any(manager) && (method.IsStatic && !method.IsConstructor || method.Name.StartsWith("get_") || method.Name.StartsWith("set_")))
+          || ProofClaims.Any(manager) && Followable(method))
     {
       def kept = Bodies(manager);
       // (lowering changes the typed tree itself, and what the solver resolved late goes with its state)
@@ -83,6 +83,115 @@ internal module ProofFacts
     }
   }
 
+  Followable(method : MethodBuilder) : bool { method.IsStatic && !method.IsConstructor || method.Name.StartsWith("get_") || method.Name.StartsWith("set_") }
+
+  /// Reads the code of the functions the records speak of, where it was taken from the last build, and notes for the
+  /// next one what each file's records rest on.
+  public Gather(manager : ManagerClass) : void
+  {
+    def incremental = manager.Incremental;
+    when (incremental != null)
+    {
+      def kept = Bodies(manager);
+      def seen = SCG.HashSet();
+      def files = SCG.HashSet();
+      def visit(e : TExpr) : void
+      {
+        def called = SCG.HashSet();
+        ExprWalker().Walk(e, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | TExpr.StaticRef(_, m is MethodBuilder, _) => _ = called.Add(m)
+          | TExpr.StaticPropertyRef(_, p) => match (p.GetGetter()) { | m is MethodBuilder => _ = called.Add(m) | _ => () }
+          | _ => ()
+        });
+        foreach (m in called) when (kept.Has(m) && seen.Add(kept.Reader + "|" + Nemerle.Compiler.incremental.Incremental.Key(m))) visit(kept.Of[m])
+      }
+      foreach (m in SCG.List(kept.Of.Keys))
+        when (m.IsStatic && !m.IsConstructor && !incremental.IsReadForProof(m) && (Contracted(manager, m) || ProofClaims.Of(manager, m).Count > 0))
+        {
+          kept.Reader = m.Location.File;
+          _ = files.Add(kept.Reader);
+          visit(kept.Of[m])
+        }
+      def lending = SCG.HashSet();
+      foreach (claim when claim.General != null && claim.Kind != "fact" in SCG.List(ProofClaims.All(manager)))
+      {
+        def file = claim.Method.Location.File;
+        kept.Reader = file;
+        _ = files.Add(file);
+        _ = lending.Add(file);
+        unless (string.IsNullOrEmpty(file) || claim.Method.IsClaimHost) incremental.Record(file).Lends = true;
+        when (kept.Facts.ContainsKey(claim)) visit(kept.Facts[claim])
+      }
+      kept.Reader = null;
+      // (a record's proof may use any statement about every value)
+      foreach (file in files) foreach (lender in lending) incremental.OnProofRead(file, lender)
+    }
+  }
+
+  /// What a method names, the static fields it uses and what it writes, for a later compile that does not read its code.
+  sealed class Mention
+  {
+    public Names : SCG.HashSet[string] = SCG.HashSet();
+    public Statics : SCG.HashSet[string] = SCG.HashSet();
+    public Writes : SCG.HashSet[string] = SCG.HashSet();
+    public this() {}
+    public static Static(f : IField) : string { (if (f.DeclaringType == null) "" else f.DeclaringType.FullName) + "::" + f.Name }
+
+    public static Of(body : TExpr) : Mention
+    {
+      def m = Mention();
+      def write(target : TExpr)
+      {
+        match (TypedProofExport.Plain(target))
+        {
+          | TExpr.FieldMember(_, f) => _ = m.Writes.Add(f.Name)
+          | TExpr.StaticRef(_, f is IField, _) => _ = m.Writes.Add(f.Name)
+          | TExpr.PropertyMember(_, p) | TExpr.StaticPropertyRef(_, p) => _ = m.Writes.Add(p.Name)
+          | _ => ()
+        }
+      }
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.StaticRef(_, f is IField, _) => _ = m.Statics.Add(Static(f))
+        | TExpr.StaticRef(_, c, _) => _ = m.Names.Add(c.Name); when (c.DeclaringType != null) _ = m.Names.Add(c.DeclaringType.FullName + "..cctor")
+        | TExpr.MethodRef(_, c, _, _) => _ = m.Names.Add(c.Name)
+        | TExpr.PropertyMember(_, p) | TExpr.StaticPropertyRef(_, p) => _ = m.Names.Add("get_" + p.Name); _ = m.Names.Add("set_" + p.Name)
+        | TExpr.TypeOf(ty) => match (ty.Fix()) { | FixedType.Class(t, _) => _ = m.Names.Add(t.FullName + "..cctor") | _ => () }
+        | TExpr.Assign(target, _) => write(target)
+        | p is Parm when p.kind != ParmKind.Normal => write(p.expr)
+        | _ => ()
+      });
+      m
+    }
+
+    public Format() : string { string.Join("	", array[string.Join(" ", Names), string.Join(" ", Statics), string.Join(" ", Writes)]) }
+    public static Parse(text : string) : Mention
+    {
+      def m = Mention();
+      def parts = text.Split('\t');
+      foreach ((into, part) in [(m.Names, parts[0]), (m.Statics, parts[1]), (m.Writes, parts[2])])
+        foreach (word in part.Split(' ')) when (word != "") _ = into.Add(word);
+      m
+    }
+  }
+
+  /// Notes what each method names and writes, and gives that of the methods whose code was taken from the last build.
+  Mentions(manager : ManagerClass, kept : KeptBodies) : void
+  {
+    def incremental = manager.Incremental;
+    when (incremental != null)
+    {
+      foreach (pair in kept.Of)
+        when (!string.IsNullOrEmpty(pair.Key.Location.File))
+          incremental.Record(pair.Key.Location.File).Mentions[Nemerle.Compiler.incremental.Incremental.Key(pair.Key)] = Mention.Of(pair.Value).Format();
+      foreach (m in incremental.ReusedMethods)
+        match (incremental.PreviousMention(m)) { | null => () | text => kept.Reused[m] = Mention.Parse(text) }
+    }
+  }
+
   /// Proves every class's and file's facts: an error at each write that may break one. The number proved.
   public Prove(manager : ManagerClass) : int
   {
@@ -90,6 +199,7 @@ internal module ProofFacts
     when (Any(manager))
     {
       def kept = Bodies(manager);
+      Mentions(manager, kept);
       def places = SCG.Dictionary();
       def order = SCG.List();
       foreach (claim when claim.Kind == "fact" && claim.General != null && kept.Facts.ContainsKey(claim) in SCG.List(ProofClaims.All(manager)))
@@ -114,7 +224,9 @@ internal module ProofFacts
           when (facts.Count > 0)
           {
             def errors = Message.ErrorCount;
+            kept.Reader = tb.Location.File;
             Follower(manager, kept, tb, isStatic, facts).Run();
+            kept.Reader = null;
             when (Message.ErrorCount == errors) { proved += facts.Count; unless (isStatic) kept.Proved[tb] = facts }
           }
       }
@@ -129,8 +241,17 @@ internal module ProofFacts
     def kept = Bodies(manager);
     def (parameters, mark) = TypedProofExport.Marked(kept.Facts[claim]);
     def owner = claim.Method.DeclaringType;
-    Follower(manager, kept, owner, false, SCG.List()).General(claim.Method, parameters, mark)
+    if (Stands(manager, claim.Method)) 1
+    else
+    {
+      kept.Reader = claim.Method.Location.File;
+      try Follower(manager, kept, owner, false, SCG.List()).General(claim.Method, parameters, mark)
+      finally kept.Reader = null
+    }
   }
+
+  /// Whether the last build proved what is claimed there, and nothing the proof read changed since.
+  Stands(manager : ManagerClass, method : MethodBuilder) : bool { manager.Incremental != null && manager.Incremental.Settled(method.Location.File) }
 
   /// Notes one, to be proved once every method is typed.
   public Postpone(manager : ManagerClass, claim : Claim) : void { def kept = Bodies(manager); lock (kept) kept.General.Add(claim) }
@@ -143,7 +264,7 @@ internal module ProofFacts
     def kept = Bodies(manager);
     def order = SCG.List(kept.Taken);
     order.Sort((a, b) => { def c = a.Location.CompareTo(b.Location); if (c != 0) c else string.CompareOrdinal(a.Name, b.Name) });
-    foreach (m in order)
+    foreach (m when manager.Incremental == null || !manager.Incremental.IsReadForProof(m) in order)
     {
       def claims = ProofClaims.Of(manager, m).FindAll(c => c.General == null);
       // (a contract alone stays a check at run time unless `-prove' asks for its proof)
@@ -155,8 +276,14 @@ internal module ProofFacts
           for (mutable ty = m.DeclaringType : TypeInfo; ty != null; ty = match (ty.SuperClass()) { | Some(up) => up | _ => null })
           { mutable own; when (kept.Proved.TryGetValue(ty, out own)) facts.AddRange(own) }
           foreach (claim in claims) claim.Seen = true;
-          def follower = Follower(manager, kept, m.DeclaringType, false, facts);
-          proved += follower.Method(m, claims)
+          if (Stands(manager, m)) proved += claims.Count
+          else
+          {
+            kept.Reader = m.Location.File;
+            def follower = Follower(manager, kept, m.DeclaringType, false, facts);
+            proved += follower.Method(m, claims);
+            kept.Reader = null
+          }
         }
     }
     proved
@@ -230,7 +357,10 @@ internal module ProofFacts
         | _ is System.Exception when System.Environment.GetEnvironmentVariable("NEMERLE_CRASH_CHECK_DEBUG") == null => ()
       }
       def told = SCG.HashSet();
-      foreach ((at, what) in follower.Stops) when (told.Add(at.ToString())) Message.Warning(AlwaysStops, at, what)
+      foreach ((at, what) in follower.Stops)
+        when (told.Add(at.ToString()))
+          // (kept with its file: a later -incremental compile that reuses the file says it again)
+          Nemerle.Compiler.incremental.Incremental.Own(m.Location.File, fun() { Message.Warning(AlwaysStops, at, what) })
     }
     kept.Of.Clear()
   }
@@ -249,7 +379,9 @@ internal module ProofFacts
         {
           def follower = Follower(manager, kept, found[0].DeclaringType, false, SCG.List());
           follower.Trial = SCG.List();
+          kept.Reader = found[0].Location.File;
           _ = follower.Method(found[0], claims);
+          kept.Reader = null;
           follower.Trial
         }
       | _ => null
@@ -271,7 +403,24 @@ internal module ProofFacts
     public General : SCG.List[Claim] = SCG.List();
     /// What a class's facts say, once they are proved.
     public Proved : SCG.Dictionary[TypeInfo, SCG.List[PlaceFact]] = SCG.Dictionary();
+    /// (-incremental) What the methods taken from the last build name and write, the file whose proof is being made, and
+    /// which methods a proof may look into.
+    public mutable Incremental : Nemerle.Compiler.incremental.Incremental;
+    public Reused : SCG.Dictionary[MethodBuilder, Mention] = SCG.Dictionary();
+    public mutable Reader : string;
+    public mutable Keeps : MethodBuilder -> bool;
     public this() {}
+
+    /// Whether there is a body to read: of a method taken from the last build, its code is typed for it now.
+    public Has(m : MethodBuilder) : bool
+    {
+      when (Incremental != null)
+      {
+        when (!Of.ContainsKey(m) && Keeps(m)) _ = Incremental.ReadForProof(m);
+        when (Reader != null && Keeps(m)) Incremental.OnProofRead(Reader, m.Location.File)
+      }
+      Of.ContainsKey(m)
+    }
   }
 
   /// A copy of a typed tree that later stages cannot change: every node, parameter, case and local function of its own,
@@ -570,7 +719,7 @@ internal module ProofFacts
       }
       match (accessor)
       {
-        | builder is MethodBuilder when (builder.IsStatic || builder.IsFinal || !(builder.Attributes %&& (NemerleModifiers.Virtual %| NemerleModifiers.Override %| NemerleModifiers.Abstract))) && kept.Of.ContainsKey(builder) =>
+        | builder is MethodBuilder when (builder.IsStatic || builder.IsFinal || !(builder.Attributes %&& (NemerleModifiers.Virtual %| NemerleModifiers.Override %| NemerleModifiers.Abstract))) && kept.Has(builder) =>
           match (bare(kept.Of[builder]))
           {
             | TExpr.Assign(target, source) => match (bare(source)) { | TExpr.LocalRef(l) when l.Name == "value" => field(target) | _ => null }
@@ -1066,6 +1215,12 @@ internal module ProofFacts
         mentions[pair.Key] = named;
         when (direct) _ = found.Add(pair.Key)
       }
+      def statics = SCG.HashSet(SCG.List(fields.Values).ConvertAll(Mention.Static));
+      foreach (pair when !kept.Of.ContainsKey(pair.Key) in kept.Reused)
+      {
+        mentions[pair.Key] = pair.Value.Names;
+        when (pair.Value.Statics.Overlaps(statics)) _ = found.Add(pair.Key)
+      }
       def callName(m : MethodBuilder) { if (m.Name == ".cctor") m.DeclaringType.FullName + "..cctor" else m.Name }
       foreach (m in found) _ = names.Add(callName(m));
       mutable more = true;
@@ -1093,7 +1248,9 @@ internal module ProofFacts
       {
         match (if (setting) property.GetSetter() else property.GetGetter())
         {
-          | builder is MethodBuilder when !setting || inlined.Contains(builder) => match (Backing(builder)) { | f when Tracked(f) => f | _ => null }
+          | builder is MethodBuilder when !setting || inlined.Contains(builder)
+              // (following a method's own claims, every setter of a field is followed where it is used)
+              || proving && builder.Name.StartsWith("set_") && Tracked(Backing(builder)) => match (Backing(builder)) { | f when Tracked(f) => f | _ => null }
           | _ => null
         }
       }
@@ -1120,12 +1277,38 @@ internal module ProofFacts
       found
     }
 
+    /// Types a method taken from the last build, whatever it is.
+    Read(m : MethodBuilder) : void { unless (kept.Of.ContainsKey(m)) _ = kept.Incremental.ReadForProof(m) }
+
+    /// The names the fields are written by.
+    Written() : SCG.HashSet[string]
+    {
+      def names = SCG.HashSet(fields.Keys);
+      foreach (m in SCG.List(kept.Of.Keys)) when (m.IsPrivate && m.Name.StartsWith("set_") && Tracked(Backing(m))) _ = names.Add(m.Name.Substring(4));
+      names
+    }
+
+    /// Whether the last build proved the facts and nothing their proof read changed since, nor any code that writes the fields.
+    Stand() : bool
+    {
+      if (isStatic) !kept.Incremental.AnyChanged
+      else kept.Incremental.Settled(owner.Location.File)
+        && { def names = Written(); SCG.List(kept.Of).TrueForAll(pair => kept.Incremental.Unchanged(pair.Key.Location.File) || !Mention.Of(pair.Value).Writes.Overlaps(names)) }
+    }
+
     public Run() : void
     {
       _ = facts.RemoveAll(f => !Collect(f));
-      when (facts.Count > 0)
+      when (facts.Count > 0 && !(kept.Incremental != null && Stand()))
       {
-        foreach (m in kept.Of.Keys)
+        // (what was taken from the last build and may write the fields is read again)
+        when (kept.Incremental != null)
+        {
+          foreach (m when m.DeclaringType.Equals(owner) in SCG.List(kept.Reused.Keys)) Read(m);
+          def names = Written();
+          foreach (pair when pair.Value.Writes.Overlaps(names) in SCG.List(kept.Reused)) Read(pair.Key)
+        }
+        foreach (m in SCG.List(kept.Of.Keys))
           when (m.IsPrivate && m.Name.StartsWith("set_") && Tracked(Backing(m))) _ = inlined.Add(m);
         reaching = if (isStatic) Reach() else SCG.HashSet();
         foreach (m in kept.Unread)
@@ -1133,7 +1316,7 @@ internal module ProofFacts
         def starts = SCG.HashSet();
         if (isStatic)
         {
-          def named(name : string) { foreach (m in kept.Of.Keys) when (m.Name == name && m.IsStatic && m.DeclaringType.Equals(owner)) _ = starts.Add(m) }
+          def named(name : string) { foreach (m in SCG.List(kept.Of.Keys)) when (m.Name == name && m.IsStatic && m.DeclaringType.Equals(owner)) _ = starts.Add(m) }
           named(".cctor");
           when (starts.Count == 0) named("_N_top_level");
           when (starts.Count == 0) named("Main")
@@ -1154,6 +1337,7 @@ internal module ProofFacts
           def writes = Writes(kept.Of[m]);
           when (starts.Contains(m) || writes.Count > 0 && !inlined.Contains(m))
           {
+            when (kept.Incremental != null) kept.Incremental.OnProofRead(kept.Reader, m.Location.File);
             Follow(m, starts.Contains(m));
             foreach ((target, write) in writes)
               unless (visited.Contains(target))
@@ -1822,7 +2006,7 @@ internal module ProofFacts
             }
           }
           Value.Other()
-        | TExpr.StaticRef(_, m is MethodBuilder, _) when general && !reading && m.IsStatic && !m.IsConstructor && kept.Of.ContainsKey(m)
+        | TExpr.StaticRef(_, m is MethodBuilder, _) when general && !reading && m.IsStatic && !m.IsConstructor && kept.Has(m)
                                                         && parms.ForAll(p => p.kind == ParmKind.Normal) => Followed(m, Arguments(parms), ty)
         // (`==' and `!=' that a type declares, as String does: only the comparison with null is read)
         | TExpr.StaticRef(_, m is IMethod, _) when (m.Name == "op_Equality" || m.Name == "op_Inequality") && m.DeclaringType.FullName == "System.String" && operands.Length == 2 =>
@@ -2372,7 +2556,7 @@ internal module ProofFacts
           | _ is PExpr => info.Skip()
           | TExpr.FieldMember(_, field) => note(field)
           | TExpr.PropertyMember(_, p) => note(Backing(p.GetGetter())); note(Backing(p.GetSetter()))
-          | TExpr.MethodRef(_, callee is MethodBuilder, _, _) when kept.Of.ContainsKey(callee) && Contract(callee).IsSome =>
+          | TExpr.MethodRef(_, callee is MethodBuilder, _, _) when kept.Has(callee) && Contract(callee).IsSome =>
             def (condition, snapshots) = Contract(callee).Value;
             foreach (part in condition :: snapshots.Map((_, e) => e))
               ExprWalker().Walk(part, inner => match (inner.Node) { | _ is PExpr => inner.Skip() | TExpr.FieldMember(_, field) => note(field) | TExpr.PropertyMember(_, p) => note(Backing(p.GetGetter())) | _ => () })
@@ -2381,7 +2565,6 @@ internal module ProofFacts
       }
       foreach (fact in facts) notes(fact.Condition);
       notes(body);
-      foreach (accessor in kept.Of.Keys) when (accessor.Name.StartsWith("set_") && Tracked(Backing(accessor))) _ = inlined.Add(accessor);
       Follow(m, m.IsConstructor && !m.IsStatic);
       whole = true;
       proved
@@ -2447,7 +2630,7 @@ internal module ProofFacts
         | TExpr.Call(func, _, _) as call =>
           match (TypedProofExport.Plain(func))
           {
-            | TExpr.StaticRef(_, m is MethodBuilder, _) when m.IsStatic && kept.Of.ContainsKey(m) => given[call] = Eval(call); info.Skip()
+            | TExpr.StaticRef(_, m is MethodBuilder, _) when m.IsStatic && kept.Has(m) => given[call] = Eval(call); info.Skip()
             | _ => ()
           }
         | _ => ()
@@ -2811,7 +2994,7 @@ internal module ProofFacts
     {
       match (callee)
       {
-        | m is MethodBuilder when proving && !reading && !now.Dead && kept.Of.ContainsKey(m) && values.Length == m.GetParameters().Length && parms.ForAll(p => p.kind == ParmKind.Normal) =>
+        | m is MethodBuilder when proving && !reading && !now.Dead && kept.Has(m) && values.Length == m.GetParameters().Length && parms.ForAll(p => p.kind == ParmKind.Normal) =>
           match (Contract(m))
           {
             | Some((condition, snapshots)) =>

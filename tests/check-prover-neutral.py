@@ -153,14 +153,9 @@ for name, args in corpora.items():
     ways = [('off', [*args, claim], ['-nowarn:10015']), ('on', [*args, claim], [])]
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         prints = list(pool.map(lambda w: others(normalized(build(name, w[1], order + w[2], w[0])[0])), ways))
-    if name == 'Nemerle':
-        # (a known gap: the library declares the attributes the compiler writes, and with a claim in it one of them is
-        # asked for before its type is made, which stops the compiler)
-        print('NOT COVERED: Nemerle: a claim inside Nemerle.dll itself stops the compiler', flush=True)
-    else:
-        with open(claim, 'a') as f: f.write('property { Clamped(x) <= 10 }\n')
-        ways.append(('claimed', ways[1][1], []))
-        prints.append(others(normalized(build(name, ways[2][1], order, 'claimed')[0])))
+    with open(claim, 'a') as f: f.write('property { Clamped(x) <= 10 }\n')
+    ways.append(('claimed', ways[1][1], []))
+    prints.append(others(normalized(build(name, ways[2][1], order, 'claimed')[0])))
     for (label, _, _), text in list(zip(ways, prints))[1:]:
         if text != prints[0]:
             failed = True

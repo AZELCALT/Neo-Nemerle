@@ -156,6 +156,8 @@ internal sealed class EffectAnalysis
 {
   static instances : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, EffectAnalysis] =
     System.Runtime.CompilerServices.ConditionalWeakTable();
+  static asked : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, EffectAnalysis] =
+    System.Runtime.CompilerServices.ConditionalWeakTable();
   manager : ManagerClass;
   methods : SCG.Dictionary[TFunHeader, EffectMethod] = SCG.Dictionary();
   locals : SCG.Dictionary[TFunHeader, EffectTerm] = SCG.Dictionary();
@@ -302,12 +304,17 @@ internal sealed class EffectAnalysis
 
   public static Enable(manager : ManagerClass) : void { _=Get(manager); }
 
+  /// To ask about one method. Asking does not turn the effect check on: in a compile without it (the runtime's own),
+  /// the answers come from an analysis that checks nothing.
+  static Asked(manager : ManagerClass) : EffectAnalysis
+  { mutable analysis; if(instances.TryGetValue(manager,out analysis)) analysis else asked.GetValue(manager, value=>EffectAnalysis(value)) }
+
   /// Whether calling `method' can touch state (or leave its frame): unless its written effect is at most IO and throwing,
   /// or it is a CLR method that is given no function to call (a CLR call is IO).
   public static MayTouchState(manager : ManagerClass, method : IMethod) : bool
   {
     when(method==null) return true;
-    def analysis=Get(manager);
+    def analysis=Asked(manager);
     lock(analysis.methods)
     {
       def owner=method.DeclaringType;
@@ -339,7 +346,7 @@ internal sealed class EffectAnalysis
   public static MaySuspend(manager : ManagerClass, method : IMethod) : bool
   {
     when(method==null) return true;
-    def analysis=Get(manager);
+    def analysis=Asked(manager);
     lock(analysis.methods)
     {
       def owner=method.DeclaringType;
@@ -2371,9 +2378,11 @@ internal sealed class EffectAnalysis
       | EffectTerm.Returned(factory,boundArguments) => ReturnedEffect(factory,boundArguments,arguments)
       | EffectTerm.Local(header) =>
         mutable value;
+        Reads(header);
         if(localEffects.TryGetValue(header,out value)) Specialize(value,Rows(header),arguments) else Evaluate(EffectTerm.Unknown())
       | EffectTerm.CachedLocal(key) =>
         mutable bindings;
+        Reads(key);
         Specialize(cachedEffects[key],if(cachedRows.TryGetValue(key,out bindings)) bindings else [],arguments)
       | EffectTerm.Join(children) =>
         def result=EffectSet(); foreach(child in children) result.Include(EvaluateCallable(child,arguments)); result
@@ -2622,12 +2631,18 @@ internal sealed class EffectAnalysis
     def annotation=Contract(method);
     def virtualCall=OpenDispatch(method) && !exact;
     mutable source;
-    if(!virtualCall && methods.TryGetValue(method.Header,out source)) Specialize(source.Inferred,Rows(method.Header),arguments)
+    if(!virtualCall && methods.TryGetValue(method.Header,out source)) { Reads(source); Specialize(source.Inferred,Rows(method.Header),arguments) }
     else if(annotation!=null)
       try
       {
         def bindings=ContractRows(method);
-        Specialize(Value(EffectFormulaParser.Parse(annotation,bindings.Map(pair=>pair[1]))),bindings,arguments)
+        mutable written;
+        unless(solving && contractEffects.TryGetValue(method,out written))
+        {
+          written=Value(EffectFormulaParser.Parse(annotation,bindings.Map(pair=>pair[1])));
+          when(solving) contractEffects[method]=written
+        }
+        Specialize(written,bindings,arguments)
       }
       catch
       {
@@ -2956,32 +2971,58 @@ internal sealed class EffectAnalysis
     }
   }
 
+  /// While the summaries are solved: which others the one being evaluated reads, when each last changed, and what each
+  /// read when it was last evaluated. One is evaluated again only when something it read has changed since: evaluated
+  /// on the same values it gives the same effects.
+  mutable solving : bool;
+  mutable reading : SCG.HashSet[object];
+  mutable clock : int;
+  changedAt : SCG.Dictionary[object,int] = SCG.Dictionary();
+  evaluated : SCG.Dictionary[object,int * SCG.HashSet[object]] = SCG.Dictionary();
+  /// The effects written on the methods called (nothing registers an effect any more by then).
+  contractEffects : SCG.Dictionary[IMethod,EffectSet] = SCG.Dictionary();
+
+  Reads(key : object) : void { when(reading!=null) _=reading.Add(key) }
+
+  /// Evaluates one summary if it may have changed: whether it did (`keep' stores it).
+  Again(key : object, term : EffectTerm, current : EffectSet, keep : EffectSet -> void) : bool
+  {
+    mutable last;
+    mutable at;
+    if(evaluated.TryGetValue(key,out last)
+      && SCG.List(last[1]).TrueForAll(read => !changedAt.TryGetValue(read,out at) || at<=last[0])) false
+    else
+    {
+      def started=clock;
+      reading=SCG.HashSet();
+      def next=Evaluate(term);
+      evaluated[key]=(started,reading);
+      reading=null;
+      if(Same(next,current)) false
+      else { keep(next); clock++; changedAt[key]=clock; true }
+    }
+  }
+
   Finish() : void
   {
     SolveGenericSafety();
     // Ordinary code remains valid without annotations. Summaries are solved
     // together so forward calls and mutually recursive methods see the same
     // least fixed point, independent of parallel typing order.
+    solving=true;
     mutable changed=true;
     while(changed)
     {
       changed=false;
       foreach(entry in locals)
-      {
-        def next=Evaluate(entry.Value);
-        unless(Same(next,localEffects[entry.Key])) { localEffects[entry.Key]=next; changed=true; }
-      }
+        when(Again(entry.Key,entry.Value,localEffects[entry.Key],next=>localEffects[entry.Key]=next)) changed=true;
       foreach(entry in cachedLocals)
-      {
-        def next=Evaluate(entry.Value);
-        unless(Same(next,cachedEffects[entry.Key])) { cachedEffects[entry.Key]=next; changed=true; }
-      }
+        when(Again(entry.Key,entry.Value,cachedEffects[entry.Key],next=>cachedEffects[entry.Key]=next)) changed=true;
       foreach(summary in methods.Values)
-      {
-        def next=Evaluate(summary.Body);
-        unless(Same(next,summary.Inferred)) { summary.Inferred=next; changed=true; }
-      }
+        when(Again(summary,summary.Body,summary.Inferred,next=>summary.Inferred=next)) changed=true;
     }
+    solving=false;
+    contractEffects.Clear(); changedAt.Clear(); evaluated.Clear();
     foreach(summary in methods.Values)
     {
       CheckGenericCalls(summary);

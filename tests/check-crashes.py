@@ -81,6 +81,20 @@ try:
         check('-nowarn:10015', code == 0 and 'N10015' not in out, out)
         _, code, out = build('aserror', source, '-warnaserror')
         check('-warnaserror', code != 0 and 'N10015' in out, out)
+        # a file whose code is reused says its warnings again
+        d = work / 'incremental'; d.mkdir()
+        (d / 'alpha.n').write_text('public class Alpha { public static Bad(k : int) : int { def z = 0; k / z } }\n')
+        (d / 'beta.n').write_text('public class Beta { public static Good(k : int) : int { k + 1 } }\n')
+        def again():
+            r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), 'alpha.n', 'beta.n', '-target:library', '-out:x.dll', '-incremental:state',
+                                '-target-references:' + str(tc / 'references'), '-no-color'], cwd=d, capture_output=True, text=True,
+                               timeout=300, env=dict(os.environ, NEMERLE_INCREMENTAL_DEBUG='1'))
+            return r.stdout + r.stderr
+        outs = [again(), again()]
+        (d / 'beta.n').write_text((d / 'beta.n').read_text().replace('k + 1', 'k + 2')); outs.append(again())
+        (d / 'alpha.n').write_text((d / 'alpha.n').read_text().replace('z = 0', 'z = 3')); outs.append(again())
+        check('incremental: said again when reused', [o.count('N10015') for o in outs] == [1, 1, 1, 0]
+              and '2 of 2 files reused' in outs[1] and '1 of 2 files reused' in outs[2], '\n----\n'.join(outs))
 finally:
     shutil.rmtree(work, ignore_errors=True)
 print('Failed: ' + ', '.join(failed) if failed else 'All crash checks passed.')
