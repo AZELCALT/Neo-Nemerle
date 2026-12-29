@@ -18,6 +18,8 @@ using SCG = System.Collections.Generic;
 /// writing it at that call. Nothing has to be declared, with or without -prove:
 ///  - every method's summary says what it writes through its parameters and what it relies on (a check or a read
 ///    before a call, a write after it; a proof that keeps a fact across a call);
+/// Storage is named by the path that reaches it: a parameter's or a shared local's name, `this', or for a static field
+/// `static:', its type and `::' before its name.
 ///  - where code runs on several threads (a function handed to Thread, Task.Run, Parallel, ...), each rely is held
 ///    against everything that runs at the same time: when none of it writes that storage the rely holds; when some
 ///    of it does, the warning names the writer.
@@ -56,7 +58,10 @@ internal module StaleChecks
   internal sealed class Store
   {
     public Summaries : SCG.Dictionary[string, Summary] = SCG.Dictionary();
-    public Groups : SCG.List[Location * SCG.List[Unit]] = SCG.List();
+    public Groups : SCG.List[string * Location * SCG.List[Unit]] = SCG.List();
+    /// What a proof relies on about an object that only a local name reaches: (method, the rely).
+    public Near : SCG.List[string * Rely] = SCG.List();
+    public Told : SCG.HashSet[string] = SCG.HashSet();
   }
 
   internal GetStore(manager : ManagerClass) : Store
@@ -84,18 +89,19 @@ internal module StaleChecks
           unless (p.Type.Fix().IsValueType) { _ = parameters.Add(p.Declaration); names.Add(p.Name) }
       | _ => ()
     }
+    unless (method.IsStatic || method.DeclaringType.IsValueType) names.Insert(0, "this");
     def summary = Summary(names);
     summary.Method = match (method) { | b is MethodBuilder => b | _ => null };
-    when (parameters.Count > 0)
-    {
-      def analysis = Analysis(parameters, summary, SCG.Dictionary());
-      analysis.Run(body);
-    }
+    // (every local too, for the threads that a method called here leaves running)
+    def whole = Analysis(method.DeclaringType, parameters, summary, SCG.Dictionary());
+    whole.Locals = true;
+    whole.Run(body);
     lock (store) store.Summaries[FullName(method)] = summary;
     // (functions handed to a thread starter, and the code around them)
     def functions = SCG.Dictionary.[LocalValue, TFunHeader]();
     def started = SCG.List.[TFunHeader * bool]();
     def startedNames = SCG.List.[LocalValue * bool]();
+    def startedMethods = SCG.List.[IMethod * TExpr * bool * Location]();
     def loops = ["while", "for", "foreach", "repeat", "do", "dowhile"];
     def callsItself(f : TFunHeader) : bool
     {
@@ -113,10 +119,15 @@ internal module StaleChecks
       match (n)
       {
         | TExpr.LocalFunRef(decl, _) => startedNames.Add((decl, many))
-        | TExpr.DefFunctionsIn(funs, _) => foreach (f in funs) started.Add((f, many))
+        // (made here and given by name)
+        | TExpr.DefFunctionsIn(funs, rest) => foreach (f in funs) functions[f.Declaration] = f; collect(rest, many)
+        | TExpr.MethodRef(obj, m, _, _) => startedMethods.Add((m, obj, many, n.Location))
+        | TExpr.StaticRef(_, m is IMethod, _) when !m.IsConstructor => startedMethods.Add((m, null, many, n.Location))
+        // (what it is given is started, as in `ThreadStart(Work)', not what makes the delegate)
+        | TExpr.Call(_, parms, _) => foreach (p in parms) collect(p.expr, many)
         | _ => ()
       }
-      foreach (child in Children(n)) when (child != null) collect(child, many)
+      unless (n is TExpr.Call || n is TExpr.DefFunctionsIn) foreach (child in Children(n)) when (child != null) collect(child, many)
     }
     def find(n : TExpr, looping : bool) : void
     {
@@ -133,12 +144,16 @@ internal module StaleChecks
         | TExpr.Call(func, parms, _) when Starter(func).IsSome =>
           foreach (p in parms) collect(p.expr, Starter(func).Value || looping);
           foreach (child in Children(n)) when (child != null) find(child, looping)
+        // (a function given to another may be run any number of times)
+        | TExpr.Call(func, parms, _) =>
+          find(func, looping);
+          foreach (p in parms) match (Plain(p.expr)) { | TExpr.DefFunctionsIn => find(p.expr, true) | _ => find(p.expr, looping) }
         | _ => foreach (child in Children(n)) when (child != null) find(child, looping)
       }
     }
     find(body, false);
     foreach ((decl, many) in startedNames) { mutable f; when (functions.TryGetValue(decl, out f)) started.Add((f, many)) }
-    when (started.Count == 0) return;
+    when (started.Count == 0 && startedMethods.Count == 0) return;
     // (the locals the started functions share with each other and with the code around them)
     def roots = SCG.HashSet.[LocalValue]();
     foreach ((f, _) in started)
@@ -171,10 +186,13 @@ internal module StaleChecks
         | _ => ()
       }
     def group = SCG.List();
-    def outer = Unit("the code that starts them", 1);
+    foreach ((_, obj, _, _) in startedMethods)
+      match (Plain(obj)) { | TExpr.LocalRef(decl) when !(decl.ValKind is LocalValue.Kind.Function) => _ = roots.Add(decl) | _ => () }
+    def outer = Unit("the code that starts them", 1, null);
     // (the code around them runs at the same time only from the first start on)
-    def around = Analysis(roots, outer, functions);
+    def around = Analysis(method.DeclaringType, roots, outer, functions);
     around.Waiting = true;
+    around.Outer = true;
     around.Run(body);
     group.Add(outer);
     def counts = SCG.Dictionary.[TFunHeader, int]();
@@ -183,12 +201,32 @@ internal module StaleChecks
       match (pair.Key.body)
       {
         | FunBody.Typed(inner) =>
-          def unit = Unit("`" + pair.Key.Name + "'", pair.Value);
-          Analysis(roots, unit, functions).Run(inner);
+          def unit = Unit(if (pair.Key.Name.StartsWith("_N_")) "the function started at line " + pair.Key.Location.Line.ToString() else "`" + pair.Key.Name + "'", pair.Value, inner);
+          Analysis(method.DeclaringType, roots, unit, functions).Run(inner);
           group.Add(unit)
         | _ => ()
       }
-    lock (store) store.Groups.Add((body.Location, group));
+    // (a method started by its name: what its summary says)
+    def named = SCG.Dictionary.[string, Unit]();
+    foreach ((m, obj, many, at) in startedMethods)
+    {
+      def path = if (obj == null) null else around.Path(obj);
+      def key = FullName(m) + " " + path;
+      mutable unit;
+      if (named.TryGetValue(key, out unit)) unit.Count = 2
+      else
+      {
+        unit = Unit("`" + m.Name + "'", if (many) 2 else 1, null);
+        def arguments = SCG.List();
+        when (obj != null) arguments.Add(path);
+        unit.Calls.Add(Passing(FullName(m), m, m.Name, arguments, obj != null, at, 0));
+        named[key] = unit;
+        group.Add(unit)
+      }
+    }
+    // (those not waited for go on when this method ends)
+    when (around.Alive) summary.Own = group.FindAll(u => !ReferenceEquals(u, outer));
+    lock (store) store.Groups.Add((FullName(method), body.Location, group));
     match (method) { | builder is MethodBuilder when manager.Incremental != null => manager.Incremental.MarkThreads(builder) | _ => () }
   }
 
@@ -208,15 +246,21 @@ internal module StaleChecks
     // (a method writes and relies on what its callees write and rely on through the arguments it gives them)
     mutable changed = true;
     mutable rounds = 0;
-    while (changed && rounds < 20)
+    while (changed && rounds < 100)
     {
       changed = false;
       rounds++;
-      foreach (pair in SCG.List(store.Summaries)) when (pair.Value != null && pair.Value.Absorb(manager, store.Summaries)) changed = true
+      foreach (pair in SCG.List(store.Summaries))
+        when (pair.Value != null)
+        {
+          foreach (unit in pair.Value.Own) when (unit.Absorb(manager, store.Summaries)) changed = true;
+          when (pair.Value.Absorb(manager, store.Summaries)) changed = true;
+          when (pair.Value.Leave(store.Summaries)) changed = true
+        }
     }
     // (the summaries go into the DLL, for the callers in other compiles)
     foreach (pair in store.Summaries)
-      when (pair.Value != null && pair.Value.Method != null && (pair.Value.Writes.Count > 0 || pair.Value.Relies.Count > 0))
+      when (pair.Value != null && pair.Value.Method != null && (pair.Value.Writes.Count > 0 || pair.Value.Relies.Count > 0 || pair.Value.Threads.Count > 0 || pair.Value.Waits))
       {
         def text = pair.Value.Encode();
         Nemerle.Compiler.method_summary.MethodSummary.Put(manager, pair.Value.Method, "races", text);
@@ -226,37 +270,108 @@ internal module StaleChecks
     def groups = SCG.List(store.Groups);
     groups.Sort(fun(x, y)
     {
-      def (a, _) = x; def (b, _) = y;
+      def (_, a, _) = x; def (_, b, _) = y;
       def c = string.CompareOrdinal(a.File, b.File);
       if (c != 0) c else if (a.Line != b.Line) a.Line.CompareTo(b.Line) else a.Column.CompareTo(b.Column)
     });
-    foreach ((_, group) in groups)
+    foreach ((owner, _, group) in groups)
     {
+      foreach ((where_, rely) in store.Near)
+        when (where_ == owner)
+        {
+          mutable unit = group[0];
+          foreach (u in group) when (u.Holds(rely.At)) unit = u;
+          _ = unit.AddProved(rely)
+        }
       foreach (unit in group) _ = unit.Absorb(manager, store.Summaries);
       foreach (unit in group)
-        foreach (rely in unit.Relies)
+        foreach (rely in unit.Kept())
+          Against(manager, rely, unit, group, Location.Default)
+    }
+    // (threads that a called method leaves running, against what the caller does and starts after that call)
+    def callers = SCG.List();
+    foreach (pair in store.Summaries) when (pair.Value != null && pair.Value.Method != null) callers.Add(pair.Value);
+    callers.Sort(fun(x, y)
+    {
+      def (a, b) = (x.Method.Location, y.Method.Location);
+      def c = string.CompareOrdinal(a.File, b.File);
+      if (c != 0) c else if (a.Line != b.Line) a.Line.CompareTo(b.Line) else a.Column.CompareTo(b.Column)
+    });
+    foreach (caller in callers)
+    {
+      def running = SCG.List.[Unit]();
+      foreach (call in caller.Calls)
+      {
+        mutable callee;
+        when (store.Summaries.TryGetValue(call.Callee, out callee) && callee != null)
         {
-          def writers = SCG.List();
-          foreach (other in group)
-            when (!ReferenceEquals(other, unit) || unit.Count > 1)
-              foreach ((key, at) in other.Writes)
-                when (key == rely.Key && !writers.Exists((w, _) => ReferenceEquals(w, other))) writers.Add((other, at));
-          match (Nemerle.Collections.NList.FromArray(writers.ToArray()))
+          def ended = caller.EndAfter(call.Order, store.Summaries);
+          def left = callee.Threads.ConvertAll(t => t.Seen(call, callee, call.Order, ended));
+          foreach (unit in left)
           {
-            | (other, at) :: _ =>
-              def who = if (ReferenceEquals(other, unit)) "another run of " + unit.Name + " (it is started more than once)" else other.Name;
-              // (not a data race: each access is locked; the operation as a whole is not)
-              def report = if (manager.Options.LogicRaces == "warning") Message.Warning : Location * string -> void else Message.Error;
-              report(rely.At, "logic race: " + rely.Text + "; " + who + " writes `" + rely.Key + "' at line " + at.Line.ToString()
-                              + " and can run in between (each access is locked, the operation as a whole is not): hold an explicit `lock ("
-                              + Root(rely.Key) + ")' around it (-logic-races:warning makes this a warning)")
-            | _ => ()
+            // (what the caller itself does while it runs)
+            def rest = Unit("`" + caller.Method.Name + "'", 1, null);
+            foreach ((key, at) in caller.Writes) when (caller.Within(key, call.Order, ended)) _ = rest.AddWrite(key, at);
+            foreach (rely in unit.Kept()) Against(manager, rely, unit, SCG.List([rest, unit]), caller.Method.Location);
+            foreach (rely in caller.Kept()) when (rely.Order > call.Order && rely.Order < ended) Against(manager, rely, rest, SCG.List([unit]), caller.Method.Location);
+            // (and the threads that others left before)
+            foreach (other in running)
+              when (other.Until > call.Order)
+              {
+                foreach (rely in unit.Kept()) Against(manager, rely, unit, SCG.List([other]), caller.Method.Location);
+                foreach (rely in other.Kept()) Against(manager, rely, other, SCG.List([unit]), caller.Method.Location)
+              }
           }
+          running.AddRange(left);
+          when (left.Count > 0 && manager.Incremental != null) manager.Incremental.MarkThreads(caller.Method)
         }
+      }
     }
   }
 
-  internal Root(key : string) : string { def dot = key.IndexOf('.'); if (dot < 0) key else key.Substring(0, dot) }
+  /// Reports the rely when something that runs at the same time as `unit' writes what it is about.
+  Against(manager : ManagerClass, rely : Rely, unit : Unit, group : SCG.List[Unit], place : Location) : void
+  {
+    def writers = SCG.List();
+    foreach (other in group)
+      when (!ReferenceEquals(other, unit) || unit.Count > 1)
+        foreach ((key, at) in other.Writes)
+          when (key == rely.Key && !writers.Exists((w, _) => ReferenceEquals(w, other))) writers.Add((other, at));
+    match (Nemerle.Collections.NList.FromArray(writers.ToArray()))
+    {
+      | (other, at) :: _ =>
+        def who = if (ReferenceEquals(other, unit)) "another run of " + unit.Name + " (it is started more than once)" else other.Name;
+        def at_ = if (rely.At.Line > 0) rely.At else place;
+        // (not a data race: each access is locked; the operation as a whole is not)
+        def report = if (manager.Options.LogicRaces == "warning") Message.Warning : Location * string -> void else Message.Error;
+        def store = GetStore(manager);
+        when (store.Told.Add(at_.ToString() + rely.Key))
+          report(at_, "logic race: " + rely.Text + "; " + who + " writes `" + Shown(rely.Key) + "'" + (if (at.Line > 0) " at line " + at.Line.ToString() else "")
+                      + " and can run in between (each access is locked, the operation as a whole is not): hold an explicit "
+                      + (if (IsStatic(rely.Key) && !Local(rely.Key).Contains(".")) "`lock'" else "`lock (" + Root(rely.Key) + ")'")
+                      + " around it (-logic-races:warning makes this a warning)")
+      | _ => ()
+    }
+  }
+
+  internal IsStatic(key : string) : bool { key.StartsWith("static:", System.StringComparison.Ordinal) }
+  internal OfStatic(field : IField) : string { "static:" + field.DeclaringType.FullName + "::" + field.Name }
+
+  /// A path as the source writes it (an automatic property's field has a made-up name).
+  internal Shown(key : string) : string
+  {
+    def last(name : string) : string { if (name.StartsWith("_N_")) name.Substring(3).Split('_')[0] else name }
+    def parts = Local(key).Split('.');
+    string.Join(".", System.Array.ConvertAll(if (parts.Length > 1 && parts[0] == "this") Local(key).Substring(5).Split('.') else parts, last))
+  }
+
+  /// What a path says after the type a static field belongs to.
+  static Local(key : string) : string { if (IsStatic(key) || IsLocal(key)) key.Substring(key.IndexOf("::") + 2) else key }
+
+  /// A local of the method, which nobody outside it can name (`local:', its number, `::' and its name).
+  internal IsLocal(key : string) : bool { key.StartsWith("local:", System.StringComparison.Ordinal) }
+
+  internal Root(key : string) : string { Local(key).Split('.')[0] }
 
   /// A rely: `Key' must not be written by another thread at a call (`Text' says where and why), reported at `At'.
   [Record]
@@ -265,6 +380,10 @@ internal module StaleChecks
     public Key : string;
     public Text : string;
     public mutable At : Location;
+    /// How many calls came before it (the last time, when there are several).
+    [RecordIgnore] public mutable Order : int;
+    /// Another one stands for it now.
+    [RecordIgnore] public mutable Gone : bool;
   }
 
   /// A call that passes shared storage: the callee, and the path each of its reference parameters is given.
@@ -275,7 +394,13 @@ internal module StaleChecks
     public Method : IMethod;
     public CalleeName : string;
     public Arguments : SCG.List[string];
+    /// The first of them is the object it is called on.
+    public OnObject : bool;
     public mutable At : Location;
+    public mutable Order : int;
+    /// How much of what the callee writes and relies on was taken in.
+    [RecordIgnore] public mutable TakenWrites : int;
+    [RecordIgnore] public mutable TakenRelies : int;
   }
 
   /// What some code writes and relies on, keyed by the paths it reaches through its roots.
@@ -284,15 +409,61 @@ internal module StaleChecks
     public Writes : SCG.List[string * Location] = SCG.List();
     public Relies : SCG.List[Rely] = SCG.List();
     public Calls : SCG.List[Passing] = SCG.List();
+    /// The calls made so far, and how many when each path was last written.
+    public mutable Now : int;
+    public Last : SCG.Dictionary[string, int] = SCG.Dictionary();
+    written : SCG.HashSet[string] = SCG.HashSet();
+    relied : SCG.Dictionary[string, Rely] = SCG.Dictionary();
 
     public AddWrite(key : string, at : Location) : bool
     {
-      if (Writes.Exists((k, _) => k == key)) false else { Writes.Add((key, at)); true }
+      { mutable last; _ = Last.TryGetValue(key, out last); Last[key] = System.Math.Max(last, Now) }
+      if (Deep(key) || !written.Add(key)) false else { Writes.Add((key, at)); true }
     }
+
+    /// Code that calls itself along a chain of objects would name `this.next.next...' without end: a path that long
+    /// says nothing about which object it is.
+    static Deep(key : string) : bool { mutable dots = 0; foreach (c in Local(key)) when (c == '.') dots++; dots > 3 }
 
     public AddRely(rely : Rely) : bool
     {
-      if (Relies.Exists(r => r.Key == rely.Key && r.Text == rely.Text)) false else { Relies.Add(rely); true }
+      if (Deep(rely.Key)) false else
+      {
+        // (one for each path from the methods it calls, and each of its own)
+        def id = if (rely.Text.Contains("' relies on `")) rely.Key else rely.Key + " " + rely.Text;
+        mutable known;
+        def found = relied.TryGetValue(id, out known);
+        // (of several paths the same one each time, whichever is met first: a reused file's are there from the start)
+        def order = if (found) string.CompareOrdinal(rely.Text, known.Text) else -1;
+        rely.Order = if (found) System.Math.Max(known.Order, Now) else Now;
+        if (order < 0)
+        {
+          when (found) known.Gone = true;
+          relied[id] = rely; Relies.Add(rely); true
+        }
+        else
+        {
+          known.Order = rely.Order;
+          when (order == 0 && Earlier(rely.At, known.At)) known.At = rely.At;
+          false
+        }
+      }
+    }
+
+    static Earlier(a : Location, b : Location) : bool
+    {
+      a.Line > 0 && string.CompareOrdinal(a.File, b.File) == 0 && (a.Line < b.Line || a.Line == b.Line && a.Column < b.Column)
+    }
+
+    /// The relies, without those that another one stands for (`Relies' only grows: callers take in what is new).
+    public Kept() : SCG.List[Rely] { Relies.FindAll(r => !r.Gone) }
+
+    /// A rely found by a proof, which is about a call of this code.
+    public AddProved(rely : Rely) : bool
+    {
+      def now = Now;
+      match (Calls.Find(c => c.At.Line == rely.At.Line && c.At.Column == rely.At.Column)) { | null => match (Calls.Find(c => c.At.Line == rely.At.Line)) { | null => () | call => Now = call.Order + 1 } | call => Now = call.Order + 1 }
+      try AddRely(rely) finally Now = now
     }
 
     /// Takes in what the callees write and rely on through the arguments; true when something was added.
@@ -301,6 +472,7 @@ internal module StaleChecks
       mutable added = false;
       foreach (call in Calls)
       {
+        Now = call.Order;
         mutable callee;
         // (a callee from a library: its summary from the DLL)
         when (!summaries.TryGetValue(call.Callee, out callee) && call.Method != null && !(call.Method is MethodBuilder))
@@ -308,28 +480,41 @@ internal module StaleChecks
           callee = Summary.Decode(Nemerle.Compiler.method_summary.MethodSummary.Of(manager, call.Method, "races"));
           summaries[call.Callee] = callee
         }
-        when (callee != null && !ReferenceEquals(callee, this))
-          for (mutable i = 0; i < System.Math.Min(callee.Parameters.Count, call.Arguments.Count); i++)
-            when (call.Arguments[i] != null)
+        when (callee != null && !ReferenceEquals(callee, this) && (call.TakenWrites < callee.Writes.Count || call.TakenRelies < callee.Relies.Count))
+        {
+          def writes = callee.Writes.GetRange(call.TakenWrites, callee.Writes.Count - call.TakenWrites);
+          def relies = callee.Relies.GetRange(call.TakenRelies, callee.Relies.Count - call.TakenRelies);
+          call.TakenWrites = callee.Writes.Count; call.TakenRelies = callee.Relies.Count;
+          // (a summary made before objects were counted has no `this')
+          def named = callee.Parameters.Count > 0 && callee.Parameters[0] == "this";
+          def skip = if (call.OnObject && !named) 1 else 0;
+          def shift = if (named && !call.OnObject) 1 else 0;
+          for (mutable i = skip - 1; i < System.Math.Min(callee.Parameters.Count - shift + skip, call.Arguments.Count); i++)
+            when (i == skip - 1 || call.Arguments[i] != null)
             {
-              def formal = callee.Parameters[i];
-              def mapped(key : string) : string
+              // (one round for the static fields, which every caller names alike)
+              def fixed_ = i == skip - 1;
+              def formal = if (fixed_) null else callee.Parameters[i - skip + shift];
+              def mapped(key : string) : string // (see Summary.Map)
               {
+                if (fixed_) if (IsStatic(key)) key else null
+                else if (IsStatic(key)) null else
                 if (key == formal) call.Arguments[i]
                 else if (key.StartsWith(formal + ".", System.StringComparison.Ordinal)) call.Arguments[i] + key.Substring(formal.Length)
                 else null
               }
-              foreach ((key, _) in callee.Writes.ToArray())
+              foreach ((key, _) in writes)
               {
                 def m = mapped(key);
-                when (m != null && AddWrite(m, call.At)) added = true
+                when (m != null && (AddWrite(m, call.At))) added = true
               }
-              foreach (rely in callee.Relies.ToArray())
+              foreach (rely in relies)
               {
                 def m = mapped(rely.Key);
-                when (m != null && AddRely(Rely(m, "`" + call.CalleeName + "' relies on `" + m + "': " + rely.Text, call.At))) added = true
+                when (m != null && AddRely(Rely(m, (if (rely.Text.Contains("' relies on `")) "" else "`" + call.CalleeName + "' relies on `" + Shown(m) + "': ") + rely.Text, call.At))) added = true
               }
             }
+        }
       }
       added
     }
@@ -340,18 +525,104 @@ internal module StaleChecks
   {
     public Parameters : SCG.List[string];
     public mutable Method : MethodBuilder;
+    /// The threads it starts itself and leaves running, and all it leaves running: also those of the methods it calls.
+    public mutable Own : SCG.List[Unit] = SCG.List();
+    public Threads : SCG.List[Unit] = SCG.List();
+    /// It waits for a thread, a task or a signal: what was running may have ended.
+    public mutable Waits : bool;
+
+    /// What a path of this method's is to a caller, or null.
+    public Map(key : string, call : Passing) : string
+    {
+      if (IsStatic(key)) key
+      else
+      {
+        def dot = key.IndexOf('.');
+        def root = if (dot < 0) key else key.Substring(0, dot);
+        def named = Parameters.Count > 0 && Parameters[0] == "this";
+        def at = Parameters.IndexOf(root) + (if (named && !call.OnObject) -1 else if (!named && call.OnObject) 1 else 0);
+        if (!Parameters.Contains(root) || at < 0 || at >= call.Arguments.Count || call.Arguments[at] == null) null
+        else call.Arguments[at] + key.Substring(root.Length)
+      }
+    }
+
+    /// The first call after this one that waits.
+    public EndAfter(order : int, summaries : SCG.Dictionary[string, Summary]) : int
+    {
+      mutable first = int.MaxValue;
+      foreach (call in Calls)
+      {
+        mutable callee;
+        when (call.Order > order && call.Order < first && (Analysis.Ends(call.Method) || summaries.TryGetValue(call.Callee, out callee) && callee != null && callee.Waits))
+          first = call.Order
+      }
+      first
+    }
+    public Within(key : string, from : int, to : int) : bool { mutable n; Last.TryGetValue(key, out n) && n > from && n < to }
+
+    /// Takes in the threads that the methods it calls leave running.
+    public Leave(summaries : SCG.Dictionary[string, Summary]) : bool
+    {
+      mutable added = false;
+      def leave(unit : Unit) : void
+      {
+        match (Threads.Find(t => t.Name == unit.Name))
+        {
+          | null => Threads.Add(unit); added = true
+          | known =>
+            foreach ((key, at) in unit.Writes) when (known.AddWrite(key, at)) added = true;
+            foreach (rely in unit.Kept()) when (known.AddRely(rely)) added = true
+        }
+      }
+      foreach (unit in Own) leave(unit.Outside(this));
+      foreach (call in Calls)
+      {
+        mutable callee;
+        when (summaries.TryGetValue(call.Callee, out callee) && callee != null && !ReferenceEquals(callee, this))
+        {
+          when (callee.Waits && !Waits) { Waits = true; added = true }
+          when (callee.Threads.Count > 0 && EndAfter(call.Order, summaries) == int.MaxValue)
+            foreach (thread in callee.Threads.ToArray()) leave(thread.Seen(call, callee, 0, 0).Outside(this))
+        }
+        when (!Waits && Analysis.Ends(call.Method)) { Waits = true; added = true }
+      }
+      added
+    }
     public this(parameters : SCG.List[string]) { Parameters = parameters }
 
     static FieldMark : string = ((31 : int) :> char).ToString();
     static EntryMark : string = ((30 : int) :> char).ToString();
 
-    /// One line: the parameters, then each write and rely (fields split by \u001f, entries by \u001e).
+    /// One line: the parameters, then each write and rely (fields split by \u001f, entries by \u001e), in an order that
+    /// does not depend on what was compiled first.
     public Encode() : string
     {
       def entries = SCG.List();
+      def sorted(some : SCG.List[string]) : void { some.Sort(string.CompareOrdinal); entries.AddRange(some) }
+      def writes(of_ : Effects, mark : string) : void
+      {
+        def some = SCG.List();
+        foreach ((key, _) in of_.Writes) unless (IsLocal(key)) some.Add(mark + FieldMark + key);
+        sorted(some)
+      }
+      def relies(of_ : Effects, mark : string) : void
+      {
+        def some = SCG.List();
+        foreach (rely in of_.Kept()) unless (IsLocal(rely.Key)) some.Add(mark + FieldMark + rely.Key + FieldMark + rely.Text);
+        sorted(some)
+      }
       entries.Add("p" + FieldMark + string.Join(FieldMark, Parameters));
-      foreach ((key, _) in Writes) entries.Add("w" + FieldMark + key);
-      foreach (rely in Relies) entries.Add("r" + FieldMark + rely.Key + FieldMark + rely.Text);
+      writes(this, "w");
+      relies(this, "r");
+      when (Waits) entries.Add("e");
+      def threads = SCG.List(Threads);
+      threads.Sort(fun(a, b) { string.CompareOrdinal(a.Name, b.Name) });
+      foreach (unit in threads)
+      {
+        entries.Add("t" + FieldMark + unit.Name + FieldMark + unit.Count.ToString());
+        writes(unit, "tw");
+        relies(unit, "tr")
+      }
       string.Join(EntryMark, entries)
     }
 
@@ -367,6 +638,10 @@ internal module StaleChecks
           match (parts[0])
           {
             | "p" => for (mutable i = 1; i < parts.Length; i++) when (parts[i].Length > 0) summary.Parameters.Add(parts[i])
+            | "e" => summary.Waits = true
+            | "t" when parts.Length > 2 => summary.Threads.Add(Unit(parts[1], int.Parse(parts[2]), null))
+            | "tw" when parts.Length > 1 && summary.Threads.Count > 0 => _ = summary.Threads[summary.Threads.Count - 1].AddWrite(parts[1], Location.Default)
+            | "tr" when parts.Length > 2 && summary.Threads.Count > 0 => _ = summary.Threads[summary.Threads.Count - 1].AddRely(Rely(parts[1], parts[2], Location.Default))
             | "w" when parts.Length > 1 => _ = summary.AddWrite(parts[1], Location.Default)
             | "r" when parts.Length > 2 => _ = summary.AddRely(Rely(parts[1], parts[2], Location.Default))
             | _ => ()
@@ -381,13 +656,49 @@ internal module StaleChecks
   internal sealed class Unit : Effects
   {
     public Name : string;
-    public Count : int;
-    public this(name : string, count : int) { Name = name; Count = count }
+    public mutable Count : int;
+    code : TExpr;
+    /// The call by which it has surely ended.
+    public mutable Until : int = int.MaxValue;
+
+    /// The thread as a caller of the method that leaves it running names things.
+    public Seen(call : Passing, callee : Summary, order : int, until : int) : Unit
+    {
+      def seen = Unit(if (Name.Contains(" that `")) Name else Name + " that `" + call.CalleeName + "' leaves running", Count, null);
+      seen.Now = order; seen.Until = until;
+      foreach ((key, at) in Writes) { def m = callee.Map(key, call); when (m != null) _ = seen.AddWrite(m, at) }
+      foreach (rely in Kept()) { def m = callee.Map(rely.Key, call); when (m != null) _ = seen.AddRely(Rely(m, rely.Text, rely.At)) }
+      seen
+    }
+    /// Without what no caller can name.
+    public Outside(of_ : Summary) : Unit
+    {
+      def seen = Unit(Name, Count, null);
+      def known(key : string) { IsStatic(key) || !IsLocal(key) && of_.Parameters.Contains(key.Split('.')[0]) }
+      foreach ((key, at) in Writes) when (known(key)) _ = seen.AddWrite(key, at);
+      foreach (rely in Kept()) when (known(rely.Key)) _ = seen.AddRely(Rely(rely.Key, rely.Text, rely.At));
+      seen
+    }
+
+    public this(name : string, count : int, code : TExpr) { Name = name; Count = count; this.code = code }
+
+    /// Whether this place is in its code.
+    public Holds(at : Location) : bool
+    {
+      mutable (first, last) = (int.MaxValue, 0);
+      def look(n : TExpr) : void
+      {
+        when (n.Location.FileIndex == at.FileIndex && n.Location.Line > 0) { first = System.Math.Min(first, n.Location.Line); last = System.Math.Max(last, System.Math.Max(n.Location.Line, n.Location.EndLine)) }
+        foreach (child in Children(n)) when (child != null) look(child)
+      }
+      when (code != null) look(code);
+      first <= at.Line && at.Line <= last
+    }
   }
 
   /// One function's code in evaluation order: where each root path was read and checked, and how many calls (each
   /// lets the lock go) came since.
-  sealed class Analysis
+  internal sealed class Analysis
   {
     roots : SCG.HashSet[LocalValue];
     into : Effects;
@@ -404,9 +715,19 @@ internal module StaleChecks
     mutable locked : int;
     /// Before the first thread start: nothing here runs at the same time as the started code yet.
     public mutable Waiting : bool;
+    /// Threads started and not waited for yet (their end is where the code goes on alone again).
+    mutable alive : int;
+    public Alive : bool { get { alive > 0 } }
+    /// Every local has a path, not only the shared ones.
+    public mutable Locals : bool;
+    Named(decl : LocalValue) : string { if (IsThis(decl)) "this" else if (roots.Contains(decl)) decl.Name else "local:" + decl.Id.ToString() + "::" + decl.Name }
+    static IsThis(decl : LocalValue) : bool { decl.ValueKind is LocalValue.Kind.ClosurisedThisPointer || decl.Name == "_N_closurised_this_ptr" }
+    Knows(decl : LocalValue) : bool { IsThis(decl) || roots.Contains(decl) || Locals && !(decl.ValKind is LocalValue.Kind.Function) }
+    mutable deep : int;
+    owner : TypeInfo;
 
-    public this(roots : SCG.HashSet[LocalValue], into : Effects, functions : SCG.Dictionary[LocalValue, TFunHeader])
-    { this.roots = roots; this.into = into; this.functions = functions; calls.Add(("", Location.Default)) }
+    public this(owner : TypeInfo, roots : SCG.HashSet[LocalValue], into : Effects, functions : SCG.Dictionary[LocalValue, TFunHeader])
+    { this.owner = owner; this.roots = roots; this.into = into; this.functions = functions; calls.Add(("", Location.Default)) }
 
     public Run(body : TExpr) : void { Visit(body) }
 
@@ -415,20 +736,52 @@ internal module StaleChecks
     {
       match (Plain(node))
       {
-        | TExpr.LocalRef(decl) when roots.Contains(decl) && decl.IsMutable => decl.Name
+        | TExpr.LocalRef(decl) when Knows(decl) && decl.IsMutable => Named(decl)
         | TExpr.FieldMember(obj, field) when field.IsMutable => def root = Path(obj); if (root == null) null else root + "." + field.Name
+        | TExpr.StaticRef(_, field is IField, _) when field.IsMutable => OfStatic(field)
+        | TExpr.PropertyMember(obj, p) => def field = Automatic(p); if (field == null) null else { def root = Path(obj); if (root == null) null else root + "." + field.Name }
+        | TExpr.StaticPropertyRef(_, p) => def field = Automatic(p); if (field == null) null else OfStatic(field)
         | _ => null
       }
     }
 
-    Path(node : TExpr) : string
+    static Automatic(p : IProperty) : IField
+    {
+      match (p.GetGetter()) { | b is MethodBuilder when b.AutoField != null && b.AutoField.IsMutable => b.AutoField | _ => null }
+    }
+
+    public Path(node : TExpr) : string
     {
       match (Plain(node))
       {
-        | TExpr.LocalRef(decl) when roots.Contains(decl) => decl.Name
+        | TExpr.LocalRef(decl) when Knows(decl) => Named(decl)
+        | TExpr.This => "this"
+        | TExpr.StaticRef(_, field is IField, _) => OfStatic(field)
         | TExpr.FieldMember(obj, field) => def root = Path(obj); if (root == null) null else root + "." + field.Name
         | _ => null
       }
+    }
+
+    /// A call that lets the lock go; `obj' is what it is called on.
+    LetGo(m : IMethod, obj : TExpr, parms : list[Parm], at : Location) : void
+    {
+      def arguments = SCG.List();
+      def path(e : TExpr) : string { if (e.Type.Fix().IsValueType) null else Path(e) }
+      when (obj != null) arguments.Add(path(obj));
+      foreach (p in parms) arguments.Add(path(p.expr));
+      unless (Waiting) into.Calls.Add(Passing(FullName(m), m, Nice(m), arguments, obj != null, at, into.Now));
+      Next(m, at)
+    }
+    static Nice(m : IMethod) : string { if (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) m.Name.Substring(4) else m.Name }
+    Next(m : IMethod, at : Location) : void { segment++; into.Now++; calls.Add((Nice(m), at)) }
+
+    /// A property read or written through its accessor.
+    Accessor(m : IMethod, obj : TExpr, at : Location, key : string, use_ : void -> void) : void
+    {
+      if (m == null || Nemerle.Compiler.lock_keeping.LockKeeping.Keeps(m) || Nemerle.Compiler.lock_keeping.LockKeeping.Direct(m, owner) != null) use_()
+      // (an automatic one: the field, with the lock of its own)
+      else if (key != null) { Next(m, at); use_(); Next(m, at) }
+      else { use_(); LetGo(m, obj, [], at) }
     }
 
     Read(key : string, at : Location) : void { foreach (c in collectors) c.Add((key, segment, at)) }
@@ -442,7 +795,7 @@ internal module StaleChecks
       {
         | Some((_, s, seen)) =>
           def (name, callAt) = calls[s + 1];
-          _ = into.AddRely(Rely(key, "`" + key + "' is checked at line " + seen.Line.ToString() + " and written at line "
+          _ = into.AddRely(Rely(key, "`" + Shown(key) + "' is checked at line " + seen.Line.ToString() + " and written at line "
                                 + at.Line.ToString() + ", but the call to `" + name + "' at line " + callAt.Line.ToString()
                                 + " in between lets the automatic lock go", at))
         | _ =>
@@ -450,7 +803,7 @@ internal module StaleChecks
           {
             | Some((_, s, seen)) =>
               def (name, callAt) = calls[s + 1];
-              _ = into.AddRely(Rely(key, "the write to `" + key + "' at line " + at.Line.ToString() + " uses its value read at line "
+              _ = into.AddRely(Rely(key, "the write to `" + Shown(key) + "' at line " + at.Line.ToString() + " uses its value read at line "
                                     + seen.Line.ToString() + ", but the call to `" + name + "' at line " + callAt.Line.ToString()
                                     + " in between lets the automatic lock go (an update made there is lost)", at))
             | _ => ()
@@ -513,39 +866,57 @@ internal module StaleChecks
             | _ => ()
           }
           def sources = Collecting(source);
-          when (key != null) Write(key, node.Location, sources)
+          match (Plain(target))
+          {
+            | TExpr.PropertyMember(obj, p) => Visit(obj); Accessor(p.GetSetter(), obj, node.Location, key, () => when (key != null) Write(key, node.Location, sources))
+            | TExpr.StaticPropertyRef(_, p) => Accessor(p.GetSetter(), null, node.Location, key, () => when (key != null) Write(key, node.Location, sources))
+            | _ => when (key != null) Write(key, node.Location, sources)
+          }
         | TExpr.DefValIn(name, value, rest) =>
           def read = Collecting(value);
           when (read.Count > 0) copies[name] = read[0];
           Visit(rest)
         | TExpr.Call(func, parms, _) as call =>
           foreach (child in Children(call)) Visit(child);
-          when (Starter(func).IsSome) Waiting = false;
+          when (Starter(func).IsSome && !FullName(Called(func)).StartsWith("System.Threading.Tasks.Parallel")) { Waiting = false; alive++ }
           match (Plain(func))
           {
             // (a local function called here runs here: its code is part of this code, once)
             | TExpr.LocalFunRef(decl, _) =>
               mutable f;
               when (functions.TryGetValue(decl, out f) && inlined.Add(f))
-                match (f.body) { | FunBody.Typed(inner) => Visit(inner) | _ => () }
-            | _ =>
+                match (f.body) { | FunBody.Typed(inner) => deep++; Visit(inner); deep-- | _ => () }
+            | plain =>
               def m = Called(func);
-              // (an operator keeps the lock; any other call lets it go)
-              when (m != null && m.BuiltinKind is BuiltinMethodKind.NotBuiltin && !(Plain(func) is TExpr.OpCode))
+              when (Ends(m)) Ended(deep > 0 || m.Name != "Join" && m.Name != "Wait" && m.Name != "get_Result" && m.Name != "GetResult");
+              // (`ts.Iter(t => t.Join())')
+              when (alive > 0 && parms.Exists(p => match (Plain(p.expr)) { | TExpr.DefFunctionsIn as made => Joins(made) | _ => false })) Ended(true);
+              // (an operator keeps the lock, and what LockKeeping names; any other call lets it go)
+              when (m != null && m.BuiltinKind is BuiltinMethodKind.NotBuiltin && !(plain is TExpr.OpCode) && !Nemerle.Compiler.lock_keeping.LockKeeping.Keeps(m))
               {
-                def arguments = SCG.List();
-                mutable passes = false;
-                foreach (p in parms)
+                def obj = match (plain) { | TExpr.MethodRef(obj, _, _, _) => obj | _ => null };
+                match (m)
                 {
-                  def path = if (p.expr.Type.Fix().IsValueType) null else Path(p.expr);
-                  when (path != null) passes = true;
-                  arguments.Add(path)
+                  // (an automatic property: its field is read or written)
+                  | builder is MethodBuilder when builder.AutoField != null && builder.AutoField.IsMutable =>
+                    def field = builder.AutoField;
+                    def key = if (obj == null) OfStatic(field) else { def root = Path(obj); if (root == null) null else root + "." + field.Name }
+                    match (parms)
+                    {
+                      | [value] => def sources = Collecting(value.expr); Accessor(m, obj, node.Location, key, () => when (key != null) Write(key, node.Location, sources))
+                      | _ => Accessor(m, obj, node.Location, key, () => when (key != null) Read(key, node.Location))
+                    }
+                  | _ => LetGo(m, obj, parms, node.Location)
                 }
-                when (passes) into.Calls.Add(Passing(FullName(m), m, m.Name, arguments, node.Location));
-                segment++;
-                calls.Add((m.Name, node.Location))
               }
           }
+        | TExpr.PropertyMember(obj, p) as plain =>
+          Visit(obj);
+          def key = Key(plain);
+          Accessor(p.GetGetter(), obj, node.Location, key, () => when (key != null) Read(key, node.Location))
+        | TExpr.StaticPropertyRef(_, p) as plain =>
+          def key = Key(plain);
+          Accessor(p.GetGetter(), null, node.Location, key, () => when (key != null) Read(key, node.Location))
         | plain =>
           def key = Key(plain);
           when (key != null) Read(key, node.Location);
@@ -558,8 +929,31 @@ internal module StaleChecks
       }
     }
 
+    /// Waiting for a thread or a task to end.
+    internal static Ends(m : IMethod) : bool
+    {
+      m != null && !(m is MethodBuilder) && (m.DeclaringType.FullName.StartsWith("System.Threading.") || m.DeclaringType.FullName.StartsWith("System.Runtime.CompilerServices."))
+      && ["Join", "Wait", "WaitAll", "WaitAny", "WaitOne", "WhenAll", "SignalAndWait", "GetResult", "get_Result"].Contains(m.Name)
+    }
+    static Joins(node : TExpr) : bool
+    {
+      match (node)
+      {
+        | TExpr.DefFunctionsIn(funs, rest) => funs.Exists(f => match (f.body) { | FunBody.Typed(inner) => Joins(inner) | _ => false }) || Joins(rest)
+        | TExpr.Call(func, _, _) when Ends(Called(func)) => true
+        | _ => Children(node).Exists(child => child != null && Joins(child))
+      }
+    }
+    Ended(every : bool) : void
+    {
+      alive = if (every) 0 else System.Math.Max(0, alive - 1);
+      when (alive == 0 && Outer) { Waiting = true; checks = []; copies.Clear() }
+    }
+    /// The code that starts the threads, not one of them.
+    public mutable Outer : bool;
+
     /// A `finally' that lets go of an explicit lock (`lock (x) { ... }').
-    static Exits(handler : TExpr) : bool
+    internal static Exits(handler : TExpr) : bool
     {
       mutable found = false;
       def visit(n : TExpr) : void

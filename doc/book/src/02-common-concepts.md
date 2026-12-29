@@ -910,7 +910,11 @@ When one of them writes that storage, it is a *logic race*. It is not a data
 race, since each access is locked, but the operation as a whole is not. A logic
 race is an error by default; `-logic-races:warning` makes it a warning and
 `-logic-races:off` turns the check off. An explicit `lock` around the operation,
-or storage that nothing else writes, keeps it quiet. Explicit locks use the same object monitors. Automatic protection is
+or storage that nothing else writes, keeps it quiet. A thread that a method starts and
+does not wait for is held against what its callers do afterwards, until one of them waits
+(`Join`, `Wait` and the like). Explicit locks use the same object monitors. The lock is
+kept over an operator, `Math`, the length and comparison of strings, and a class's use of
+its own automatic properties, since none of them runs other code. Automatic protection is
 released on exceptional exits and physical async/iterator suspension; it does
 not infer transaction boundaries.
 
@@ -1691,6 +1695,12 @@ A method that a subclass can override promises its callers nothing here, because
 need not keep the promise. A fact about a field also has to survive every call in its block: a
 call may change any field, so only what the class's fact or the callee's `ensures` says is
 still known after it.
+
+Threads are part of this. The automatic lock is let go at a call, so a class's fact must
+hold again by then, and another thread never sees it broken. A proof that needs a field
+to stay as it is during a call says so in the method's summary. That is an error, a logic
+race, only where a thread that runs at the same time can write the field; the message
+names the writer, and an explicit `lock` around the operation settles it.
 
 At the top level of a file, a `fact` is about the file's variables in the same way, from
 the values they start with.

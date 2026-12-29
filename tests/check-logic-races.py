@@ -4,6 +4,7 @@ it relies on no other thread writing that storage at the call. Each method's sum
 and relies on through its parameters; where code runs on several threads, each rely is held against everything that runs
 at the same time. A writer there is a logic race: an error by default, `-logic-races:warning' or `off' lowers it."""
 import argparse
+import concurrent.futures
 import pathlib
 import shutil
 import subprocess
@@ -26,6 +27,22 @@ TAKE = 'public module Bank { public Take(a : Account) : void { when (a.Balance >
 
 def body(code):
     return PRE + 'Run() : void { def acct = Account(); acct.Balance = 100; ' + code + ' }\nRun();\n'
+
+OBJECT = (PRE + 'class Bank { public mutable Money : int = 50; public Take(n : int) : void { when (Money >= n) { Note(); Money = Money - n } } Note() : void { Log("n") } }\n'
+          'Run() : void { def b = Bank(); def taker() : void { b.Take(5) } def putter() : void { b.Money = 7 } putter(); taker(); USE }\nRun();\n')
+TWICE = ('using Nemerle.Assertions;\n' + PRE + 'class Counter { mutable count : int; fact { 0 <= count && count <= 1000 }\n'
+         'public Step() : void requires count < 1000 ensures count == old(count) + 1 { count = count + 1 }\n'
+         'public Twice() : int requires count < 900 { def before = count; Step(); Step(); fact { count == before + 2 } count } }\n'
+         'Run() : void { def c = Counter(); def w() : void { _ = c.Twice() } USE }\nRun();\n')
+LEFT = (PRE + 'class Job { public mutable Money : int = 50; mutable t : System.Threading.Thread;\n'
+        'public Take(n : int) : void { when (Money >= n) { Log("t"); Money = Money - n } }\n'
+        'public Start() : void { t = System.Threading.Thread(() => Money = 7); t.Start() }\npublic Stop() : void { t.Join() }\n'
+        'public StartTaker() : void { t = System.Threading.Thread(() => Take(2)); t.Start() }\n'
+        'public Whole() : void { def w = System.Threading.Thread(() => Money = 7); w.Start(); w.Join() } }\n'
+        'Begin(j : Job) : void { j.Start() }\nRun() : void { def j = Job(); USE }\nRun();\n')
+FACT = (PRE + 'class Span { mutable lo : int; mutable hi : int; fact { lo <= hi }\n'
+        'public Lift(n : int) : void { when (n >= lo && n < 1000) hi = n }\npublic Lower(n : int) : void { when (n <= hi) { System.Console.Write(""); lo = n } } }\n'
+        'Run() : void { def s = Span(); def up() : void { s.Lift(5) } def down() : void { s.Lower(3) } USE }\nRun();\n')
 
 # (name, source, extra options, `!' and a part of the error, `~' and a part of a warning, or '' for a clean compile)
 CASES = [
@@ -50,6 +67,51 @@ CASES = [
     ('no-call-between', body('def Fine() : void { when (acct.Balance >= 10) acct.Balance = acct.Balance - 10 }' + PAYER + TWO.format('Fine', 'Payer')), [], ''),
     ('one-thread', PRE + 'Run() : void { def acct = Account(); when (acct.Balance >= 10) { Log("s"); acct.Balance = acct.Balance - 10 } }\nRun();\n', [], ''),
     ('as-warning', body(WITHDRAW + PAYER + TWO.format('Withdraw', 'Payer')), ['-logic-races:warning'], '~logic race:'),
+    # (methods of an object, with what they rely on about its fields)
+    ('object-method', OBJECT.replace('USE', TWO.format('taker', 'putter')), [], "!`Take' relies on `b.Money'"),
+    ('object-method-one-thread', OBJECT.replace('USE', 'taker(); putter();'), [], ''),
+    ('started-from-map', OBJECT.replace('USE', 'def ts = [1, 2].Map(_ => System.Threading.Thread(taker)); ts.Iter(t => t.Start()); putter();'), [], '!relies on'),
+    ('started-once', OBJECT.replace('USE', 'def t = System.Threading.Thread(() => b.Take(3)); t.Start(); t.Join(); putter();'), [], ''),
+    ('after-join', OBJECT.replace('USE', 'def ts = [1, 2].Map(_ => System.Threading.Thread(putter)); ts.Iter(t => t.Start()); ts.Iter(t => t.Join()); '
+                                         'when (b.Money > 3) { Log("j"); b.Money = b.Money - 1 }'), [], ''),
+    ('static-field', PRE + 'mutable total : int = 0;\nAdd(n : int) : void { when (total + n < 100) { Log("s"); total = total + n } }\n'
+                     'Run() : void { ' + TWO.format('() => Add(3)', '() => Add(4)') + ' }\nRun();\n', [], "!`Add' relies on `total'"),
+    ('by-method-name', PRE + 'mutable total : int = 0;\nAdd() : void { when (total < 100) { Log("s"); total = total + 1 } }\nClear() : void { total = 0 }\n'
+                       'Run() : void { ' + TWO.format('Add', 'Clear') + ' }\nRun();\n', [], "!`Add' relies on `total'"),
+    ('kept-over-length', PRE + 'mutable total : int = 0;\nmutable name : string = "ab";\nAdd() : void { when (total < 100) { def n = name.Length; total = total + n } }\n'
+                         'Run() : void { ' + TWO.format('Add', 'Add') + ' }\nRun();\n', [], ''),
+    ('own-property', PRE + 'class P { public N : int { get; set; } public Up() : void { when (N < 9) N = N + 1 } }\n'
+                     'Run() : void { def p = P(); def u() : void { p.Up() } ' + TWO.format('u', 'u') + ' }\nRun();\n', [], ''),
+    ('property-from-outside', PRE + 'class P { public N : int { get; set; } }\n'
+                              'Run() : void { def p = P(); def u() : void { when (p.N < 9) p.N = p.N + 1 } ' + TWO.format('u', 'u') + ' }\nRun();\n', [], "!`p.N'"),
+    ('fact-after-two-calls', PRE + 'class C { mutable v : int; public Put(n : int) : void { v = n } public Work() : void { System.Console.Write(""); v = 5; System.Console.Write(""); fact { v == 5 } } }\n'
+                             'Run() : void { def c = C(); def w() : void { c.Work() } def p() : void { c.Put(1) } ' + TWO.format('w', 'p') + ' }\nRun();\n', [],
+     "!the proof of the fact `v == 5' needs `v'"),
+    ('promise-between-calls', TWICE.replace('USE', TWO.format('w', 'w')), [], "!the proof of the fact `count == before + 2' needs `count'"),
+    ('promise-one-thread', TWICE.replace('USE', 'w(); w();'), [], ''),
+    # (objects in a chain: the paths must not grow for ever)
+    ('chain', PRE + 'class Node { public mutable a : Node; public mutable b : Node; public mutable n : int;\n'
+              'public Up() : void { when (n > 0) { Log("u"); n = n - 1 } when (a != null) a.Down(); when (b != null) b.Up() }\n'
+              'public Down() : void { when (n < 9) { Log("d"); n = n + 1 } when (a != null) a.Up(); when (b != null) b.Down(); Turn(a, b) }\n'
+              'public Turn(x : Node, y : Node) : void { when (x != null) x.Turn(y.a, x.b); when (y != null) y.Turn(x, y.b); a = y } }\n'
+              'Run() : void { def n = Node(); n.Up(); n.Down() }\nRun();\n', [], ''),
+    # (threads that a method leaves running when it ends)
+    ('left-running', LEFT.replace('USE', 'j.Start(); j.Take(5)'), [], "!that `Start' leaves running writes `j.Money'"),
+    ('left-running-relies', LEFT.replace('USE', 'j.StartTaker(); j.Money = 3'), [], "!`Run' writes `j.Money'"),
+    ('left-running-both', LEFT.replace('USE', 'j.Start(); j.StartTaker()'), [], "!leaves running writes `j.Money'"),
+    ('left-running-deeper', LEFT.replace('USE', 'Begin(j); j.Take(5)'), [], "!leaves running writes `j.Money'"),
+    ('left-running-before', LEFT.replace('USE', 'j.Take(5); j.Start()'), [], ''),
+    ('left-running-waited', LEFT.replace('USE', 'j.Start(); j.Stop(); j.Take(5)'), [], ''),
+    ('left-running-other-object', LEFT.replace('USE', 'def k = Job(); j.Start(); k.Take(5)'), [], ''),
+    ('waited-inside', LEFT.replace('USE', 'j.Whole(); j.Take(5)'), [], ''),
+    # (facts: what a proof keeps about a field over a call that only another thread can change it in)
+    ('fact-over-a-library-call', FACT.replace('USE', TWO.format('up', 'down')), [], "!the proof of the fact `lo <= hi' needs `hi'"),
+    ('fact-one-thread', FACT.replace('USE', 'up(); down();'), [], ''),
+    ('fact-in-a-lock', FACT.replace('{ when (n <= hi) { System.Console.Write(""); lo = n } }', '{ lock (this) { when (n <= hi) { System.Console.Write(""); lo = n } } }')
+                       .replace('USE', TWO.format('up', 'down')), [], ''),
+    ('standing-fact', PRE + 'class C { mutable v : int; public Put(n : int) : void { v = n } public Work() : void { v = 5; fact { v == 5 } System.Console.Write(""); } }\n'
+                      'Run() : void { def c = C(); def w() : void { c.Work() } def p() : void { c.Put(1) } ' + TWO.format('w', 'p') + ' }\nRun();\n', [],
+     "!the proof of the fact `v == 5' needs `v'"),
     ('off', body(WITHDRAW + PAYER + TWO.format('Withdraw', 'Payer')), ['-logic-races:off'], ''),
 ]
 
@@ -62,8 +124,9 @@ def compile(name, source, options):
                        capture_output=True, text=True, timeout=300, cwd=work)
     return r.returncode, r.stdout + r.stderr
 
-for name, source, options, want in CASES:
-    code, text = compile(name, source, options)
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    results = list(pool.map(lambda case: compile(*case[:3]), CASES))
+for (name, source, options, want), (code, text) in zip(CASES, results):
     if want.startswith('!'):
         ok = code != 0 and want[1:] in text
     elif want.startswith('~'):
@@ -89,6 +152,17 @@ print(('PASS: ' if ok else 'FAIL: ') + 'from-a-dll', flush=True)
 if not ok:
     failed.append('from-a-dll'); print((r.stdout + r.stderr)[-800:]); print((u.stdout + u.stderr)[-1500:])
 
+# (and so do the threads its methods leave running)
+(work / 'jobs.n').write_text(LEFT[:LEFT.index('Begin(')].replace('Log(text', 'public Log(text').replace('class Job', 'public class Job').replace('class Account', 'public class Account'))
+r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(work / 'jobs.n'), '-target:library', '-out:' + str(work / 'jobs.dll'),
+                    '-target-references:' + str(tc / 'references'), '-no-color'], capture_output=True, text=True, timeout=300, cwd=work)
+for name, use, want in [('left-running-from-a-dll', 'j.Start(); j.Take(5)', True), ('left-running-from-a-dll-waited', 'j.Start(); j.Stop(); j.Take(5)', False)]:
+    code, text = compile(name, 'using jobs;\nRun() : void { def j = Job(); ' + use + ' }\nRun();\n', ['-r:' + str(work / 'jobs.dll')])
+    ok = r.returncode == 0 and (code != 0 and "leaves running writes `j.Money'" in text if want else code == 0)
+    print(('PASS: ' if ok else 'FAIL: ') + name, flush=True)
+    if not ok:
+        failed.append(name); print((r.stdout + r.stderr)[-800:]); print(text[-1500:])
+
 # (incremental: the file that starts the threads is typed again, so a callee changed in another file is seen)
 inc = work / 'inc'; inc.mkdir()
 (inc / 'bank.n').write_text(PRE + 'public module Bank { public Take(a : Account) : void { a.Balance = a.Balance - 5 } }\n')
@@ -105,6 +179,32 @@ ok = first.returncode == 0 and second.returncode != 0 and "`Take' relies on `acc
 print(('PASS: ' if ok else 'FAIL: ') + 'incremental-callee-change', flush=True)
 if not ok:
     failed.append('incremental-callee-change'); print((first.stdout + first.stderr)[-800:]); print((second.stdout + second.stderr)[-1500:])
+
+# (the lock is kept over what runs no code of the program: another thread never sees a fact half way)
+SEEN = """public class Pair {
+  mutable lo : int; mutable hi : int; mutable name : string = "ab"; public Tag : int { get; set; }
+  fact { lo <= hi }
+  public Set(a : int, b : int) : void { when (a <= b && a >= 0 && b < 1000000) { lo = a; USE; hi = b } }
+  public Bad() : bool { lo > hi }
+}
+def p = Pair(); mutable bad = 0; mutable stop = false;
+def writer() { for (mutable i = 0; i < 400000; i++) if (i % 2 == 0) p.Set(900, 1000) else p.Set(1, 2); stop = true }
+def reader() { while (!stop) when (p.Bad()) bad++ }
+def t = System.Threading.Thread(writer); def r = System.Threading.Thread(reader); t.Start(); r.Start(); t.Join(); r.Join();
+System.Console.WriteLine(bad == 0);
+"""
+def seen(case):
+    name, use = case
+    code, text = compile(name, SEEN.replace('USE', use), [])
+    if code != 0:
+        return name, text
+    return name, subprocess.run(['dotnet', str(work / (name.replace('-', '_') + '.exe'))], capture_output=True, text=True, timeout=120, cwd=work).stdout.strip()
+with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    for name, text in pool.map(seen, [('lock-over-length', 'def n = "abc".Length; _ = n'), ('lock-over-text-equality', 'def q = name == "abc"; _ = q'),
+                                      ('lock-over-own-property', 'def q = Tag; _ = q')]):
+        print(('PASS: ' if text == 'True' else 'FAIL: ') + name, flush=True)
+        if text != 'True':
+            failed.append(name); print(text[-800:])
 
 if failed:
     raise SystemExit(f'{len(failed)} logic race check(s) failed: ' + ', '.join(failed))
