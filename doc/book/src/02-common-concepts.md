@@ -1692,9 +1692,32 @@ System.Console.WriteLine(Row().Fill(4));
 ```
 
 A method that a subclass can override promises its callers nothing here, because the override
-need not keep the promise. A fact about a field also has to survive every call in its block: a
-call may change any field, so only what the class's fact or the callee's `ensures` says is
-still known after it.
+need not keep the promise.
+
+A call changes only the fields that the method, or anything it calls, can write:
+
+```nemerle
+public class Meter
+{
+  mutable total : int;
+  mutable calls : int;
+  Note() : void { calls = calls + 1 }
+  public Reset() : void
+  {
+    total = 0;
+    Note();
+    fact { total == 0 }
+  }
+}
+def m = Meter();
+m.Reset();
+System.Console.WriteLine("reset");
+```
+
+If `Note` wrote `total` too, only what the class's fact or an `ensures` of `Note` says would still be known, and
+the error would say that `total` may be changed by the call to `Note`, and at which line. Some calls can run code that nobody
+can see here: a method a subclass can override, a function passed in, a library method that may call
+back. After those every field is unknown, and the error says which call it was and why.
 
 Threads are part of this. The automatic lock is let go at a call, so a class's fact must
 hold again by then, and another thread never sees it broken. A proof that needs a field

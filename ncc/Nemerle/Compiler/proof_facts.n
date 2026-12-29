@@ -5,6 +5,7 @@ using Nemerle.Compiler.AST;
 using Nemerle.Compiler.ClassMembers;
 using Nemerle.Compiler.Parsetree;
 using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.call_frames;
 using Nemerle.Compiler.expr_walker;
 using Nemerle.Compiler.fixed_type;
 using Nemerle.Compiler.local_value;
@@ -61,6 +62,8 @@ internal module ProofFacts
   /// Keeps a typed body (and a class's field initializers), before it is lowered.
   public Keep(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
   {
+    // (what any method may change matters to the claims after a call of it)
+    when (Any(manager) || ProofClaims.Any(manager)) Frame(manager, method, body);
     // (with only claims about code: the methods they are in, contracts a caller may use, and accessors that are a field)
     when (Any(manager) || Taken(manager, method) || Contracted(manager, method)
           // (and the functions a property may look into)
@@ -81,6 +84,31 @@ internal module ProofFacts
         First(kept, method);
       }
     }
+  }
+
+  /// Keeps what a method's own code does.
+  Frame(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
+  {
+    def kept = Bodies(manager);
+    def copy = TypedCopy();
+    def body = copy.Of(body);
+    def own = CallFrames.Read(manager, method, method.DeclaringType, body);
+    foreach (p in method.GetParameters()) when (p.Declaration != null) _ = own.Locals.Add(p.Declaration);
+    when (method.IsConstructor && !method.IsStatic)
+      match (method.DeclaringType)
+      {
+        | tb is TypeBuilder =>
+          lock (kept)
+            unless (kept.Starts.ContainsKey(tb))
+              kept.Starts[tb] = match (tb.init_list)
+              {
+                | [] => OwnEffects()
+                | [PExpr.Typed(e)] => CallFrames.Read(manager, method, tb, TypedCopy().Of(e))
+                | _ => def none = OwnEffects(); none.Unknown = "which gives fields first values the prover has not read"; none
+              }
+        | _ => ()
+      }
+    lock (kept) unless (copy.Unresolved && kept.Own.ContainsKey(method)) kept.Own[method] = own
   }
 
   Followable(method : MethodBuilder) : bool { method.IsStatic && !method.IsConstructor || method.Name.StartsWith("get_") || method.Name.StartsWith("set_") }
@@ -411,6 +439,82 @@ internal module ProofFacts
     public mutable Keeps : MethodBuilder -> bool;
     public this() {}
 
+    /// What each method's own code does, and the first values of each class's fields.
+    public Own : SCG.Dictionary[MethodBuilder, OwnEffects] = SCG.Dictionary();
+    public Starts : SCG.Dictionary[TypeInfo, OwnEffects] = SCG.Dictionary();
+    frames : SCG.Dictionary[MethodBuilder, CallFrame * SCG.HashSet[string]] = SCG.Dictionary();
+
+    OwnOf(m : MethodBuilder, files : SCG.HashSet[string]) : OwnEffects
+    {
+      when (Incremental != null && !Own.ContainsKey(m)) _ = Incremental.ReadForProof(m);
+      unless (string.IsNullOrEmpty(m.Location.File)) _ = files.Add(m.Location.File);
+      mutable own;
+      // (an automatic property's accessor)
+      if (m.AutoField != null) { def field = OwnEffects(); unless (m.Name.StartsWith("get_")) _ = field.Writes.Add(CallFrames.Key(m.AutoField)); field }
+      else if (Unread.Contains(m) || !Own.TryGetValue(m, out own)) null
+      else
+      {
+        mutable start;
+        if (m.IsConstructor && !m.IsStatic && Starts.TryGetValue(m.DeclaringType, out start))
+        {
+          def both = OwnEffects();
+          foreach (part in [own, start])
+          {
+            both.Writes.UnionWith(part.Writes); both.Calls.AddRange(part.Calls); both.Types.UnionWith(part.Types); both.Locals.UnionWith(part.Locals);
+            when (part.Locks) both.Locks = true;
+            when (both.Unknown == null) both.Unknown = part.Unknown
+          }
+          both
+        }
+        else own
+      }
+    }
+
+    /// What code may change, with everything it calls.
+    public FrameOf(own : OwnEffects, name : string) : CallFrame
+    {
+      def files = SCG.HashSet();
+      def frame = CallFrames.Follow(own, name, m => OwnOf(m, files));
+      Note(files);
+      frame
+    }
+    /// What a call of this method may change.
+    public FrameOf(m : MethodBuilder) : CallFrame
+    {
+      mutable known;
+      unless (frames.TryGetValue(m, out known))
+      {
+        def files = SCG.HashSet();
+        def start = OwnEffects();
+        start.Calls.Add((m, Location.Default));
+        when (m.IsStatic || m.IsConstructor) match (m.DeclaringType) { | tb is TypeBuilder => _ = start.Types.Add(tb) | _ => () }
+        known = (CallFrames.Follow(start, null, m => OwnOf(m, files)), files);
+        frames[m] = known
+      }
+      def (frame, files) = known;
+      Note(files);
+      frame
+    }
+    /// What the first use of a type's static members may change: it gives them their first values.
+    public StartOf(tb : TypeBuilder) : CallFrame
+    {
+      mutable known;
+      unless (starts.TryGetValue(tb, out known))
+      {
+        def files = SCG.HashSet();
+        def start = OwnEffects();
+        _ = start.Types.Add(tb);
+        known = (CallFrames.Follow(start, null, m => OwnOf(m, files)), files);
+        starts[tb] = known
+      }
+      def (frame, files) = known;
+      Note(files);
+      frame
+    }
+    starts : SCG.Dictionary[TypeBuilder, CallFrame * SCG.HashSet[string]] = SCG.Dictionary();
+    // (the proof being made rests on those files)
+    Note(files : SCG.HashSet[string]) : void { when (Incremental != null && Reader != null) foreach (file in files) Incremental.OnProofRead(Reader, file) }
+
     /// Whether there is a body to read: of a method taken from the last build, its code is typed for it now.
     public Has(m : MethodBuilder) : bool
     {
@@ -541,6 +645,8 @@ internal module ProofFacts
     public Touches : bool;
     /// Whether it calls something that lets the automatic lock go.
     public LetsGo : bool;
+    /// What a round may change (found when first asked for).
+    public mutable Frame : CallFrame;
     public this(parameters : list[LocalValue], body : TExpr, written : SCG.HashSet[LocalValue], touches : bool)
     {
       Parameters = parameters; Body = body; Written = written; Touches = touches;
@@ -1023,14 +1129,53 @@ internal module ProofFacts
     }
     static FieldName(name : string) : string { if (name.StartsWith("_N_")) { def parts = name.Substring(3).Split('_'); parts[0] } else name }
 
-    /// Something else ran: the fields have any values the fact allows, and so has what local functions write.
-    Ran(within : LocalValue = null) : void
+    /// Something else ran: the fields have any values the fact allows, and so has what local functions write. `why' says
+    /// that of a field, for the error of a claim that needs its value.
+    Ran(within : LocalValue = null, why : string -> string = null) : void
     {
       now.Exact = false; now.Moved = Move.Ran; now.Within = within;
       now.Side.Clear();
       foreach (local in SCG.List(now.Locals.Keys)) when (captured.Contains(local)) _ = now.Locals.Remove(local);
-      when (now.Key != null && !now.Building) Open(now.Key)
+      when (now.Key != null && !now.Building)
+      {
+        def before = now.Fields;
+        Open(now.Key);
+        when (why != null)
+          foreach (pair in now.Fields) unless (before.ContainsKey(pair.Key) && ReferenceEquals(before[pair.Key], pair.Value)) Origin(pair.Value, why(FieldName(pair.Key)))
+      }
     }
+
+    /// Known code ran: only the fields it may write have other values. Another thread may have run too (`LetGo').
+    Changed(frame : CallFrame, what : string, at : Location, why : string * string -> string) : void
+    {
+      now.Exact = false; now.Moved = Move.Ran; now.At = at; now.Within = null; now.Quiet = null;
+      def after(values : SCG.Dictionary[string, Value]) : SCG.Dictionary[string, Value]
+      {
+        def next = SCG.Dictionary(values);
+        mutable changed = false;
+        foreach (pair in values)
+        {
+          mutable field;
+          mutable by;
+          when (fields.TryGetValue(pair.Key, out field) && frame.Writes.TryGetValue(CallFrames.Key(field), out by))
+          {
+            def value = Fresh(field.GetMemType().Fix(), FieldName(pair.Key));
+            Origin(value, why(FieldName(pair.Key), by));
+            next[pair.Key] = value;
+            changed = true
+          }
+        }
+        when (changed) Assume(AllFacts(next));
+        next
+      }
+      when (now.Key != null) now.Fields = after(now.Fields);
+      foreach (key in SCG.List(now.Side.Keys)) now.Side[key] = after(now.Side[key]);
+      LetGo(what, at)
+    }
+
+    /// Where a value nothing is known of comes from, by its name.
+    origins : SCG.Dictionary[string, string] = SCG.Dictionary();
+    Origin(value : Value, text : string) : void { when (value.Text != null) foreach (n in NamesOf(value.Text)) origins[n] = text }
 
     /// What a value read after the automatic lock was let go has to be the one from before for: (path, called, where).
     releases : SCG.Dictionary[string, string * string * string * Location] = SCG.Dictionary();
@@ -1068,7 +1213,11 @@ internal module ProofFacts
               | (Value.Truth(s), Value.Truth(t)) => Either([Both([s, t]), Both([Not(s), Not(t)])])
               | _ => "(" + next.Text + " = " + value.Text + ")"
             }
-            foreach (n in NamesOf(next.Text)) releases[n] = (same, at_, what, at);
+            foreach (n in NamesOf(next.Text))
+            {
+              releases[n] = (same, at_, what, at);
+              foreach (old in NamesOf(value.Text)) { mutable from; when (origins.TryGetValue(old, out from)) origins[n] = from }
+            }
             changed = true;
             next
           }
@@ -1275,7 +1424,7 @@ internal module ProofFacts
     }
 
     /// A call: the callee may look at every object, and change them.
-    Called(callee : IMethod, at : Location, arguments : list[TExpr]) : void
+    Called(callee : IMethod, at : Location, arguments : list[TExpr], direct : bool = false, function : string = null) : void
     {
       now.At = at;
       if (reading) throw System.NotSupportedException("it calls " + (if (callee == null) "a function" else "`" + callee.Name + "'") + (if (proving) ", and the prover reads only values and what is computed from them here" else ": a fact is about the fields and what is computed from them"))
@@ -1287,45 +1436,50 @@ internal module ProofFacts
       {
         now.Building = false;
         Check(if (callee == null) "where a function is called" else if (callee.IsConstructor) "where a new " + callee.DeclaringType.Name + " is made" else "where `" + callee.Name + "' is called", at);
-        Ran()
+        def name = if (callee == null) (if (function == null) "a function" else "`" + function + "'") else if (callee.IsConstructor) "`" + callee.DeclaringType.Name + "'" else "`" + CallFrames.Shown(callee.Name) + "'";
+        def place = "the call to " + name + (if (at.Line > 0) " at line " + at.Line.ToString() else "");
+        def frame = match (callee) { | b is MethodBuilder when Stops == null && (direct || CallFrames.Fixed(b)) => kept.FrameOf(b) | _ => null };
+        def unknown = match (callee)
+        {
+          | _ when frame != null => if (frame.Unknown == null && frame.Locks && !now.Held.IsEmpty) "which may leave a lock held here" else frame.Unknown
+          | null => "whose code is not known here"
+          | _ is MethodBuilder => if (callee.DeclaringType.IsInterface) "which each class writes its own way" else "which a subclass can override"
+          | _ => "library code that may call back into the program"
+        }
+        if (unknown == null)
+          Changed(frame, if (callee.IsConstructor) callee.DeclaringType.Name else callee.Name, at,
+                  (field, by) => "`" + field + "' may be changed by " + place + (if (by == null || by == callee.Name) "" else ", through `" + CallFrames.Shown(by) + "'"))
+        else Ran(null, field => "`" + field + "' is unknown after " + place + ", " + unknown)
       }
     }
 
-    /// Whether a library's method runs no code of the program: it is given nothing that could (an object's `ToString').
-    OnItsOwn(callee : IMethod, arguments : list[TExpr]) : bool
+    /// What the first use of this member's type may change of what is followed here, or null: nothing.
+    Begins(member : IMember) : CallFrame
     {
-      def plainValue(e : TExpr)
+      match (member.DeclaringType)
       {
-        def ty = match (TypedProofExport.Plain(e)) { | TExpr.TypeConversion(inner, _, ConversionKind.UpCast, _) | TExpr.TypeConversion(inner, _, ConversionKind.Boxing, _) => TypedProofExport.Plain(inner).Type.Fix() | p => p.Type.Fix() }
-        ty.IsPrimitive || ty.Equals(manager.InternalType.String) || ty.Equals(manager.InternalType.Boolean) || ty.Equals(FixedType.Void())
-        || match (ty) { | FixedType.Array(item, _) => def item = item.Fix(); item.IsPrimitive || item.Equals(manager.InternalType.String) | _ => false }
-      }
-      callee != null && !(callee is MethodBuilder) && callee.IsStatic && arguments.ForAll(plainValue)
-      && match (callee.DeclaringType.FullName)
-         {
-           | "System.Math" | "System.MathF" | "System.String" | "System.Convert" => true
-           // (what is written may go to a writer of the program's)
-           | "System.Console" => callee.Name.StartsWith("Write") && !OwnWriter
-           | _ => false
-         }
-    }
-    mutable ownWriter : option[bool] = None();
-    OwnWriter : bool
-    {
-      get
-      {
-        match (ownWriter)
-        {
-          | Some(known) => known
-          | _ =>
-            mutable found = false;
-            def writes(ty : TypeInfo) : bool { ty != null && (ty.FullName.StartsWith("System.IO.") || writes(match (ty.SuperClass()) { | Some(up) => up | _ => null })) }
-            manager.Hierarchy.Iter(tb => when (writes(tb)) found = true);
-            ownWriter = Some(found);
-            found
-        }
+        | tb is TypeBuilder when Stops == null && method != null && !tb.Equals(method.DeclaringType) =>
+          def frame = kept.StartOf(tb);
+          if (frame.Unknown != null || SCG.List(fields.Values).Exists(f => frame.Writes.ContainsKey(CallFrames.Key(f)))) frame else null
+        | _ => null
       }
     }
+    /// A static member is used: if that is its type's first use, the code that gives the static fields their first values runs.
+    Touch(member : IMember, at : Location) : void
+    {
+      def frame = if (reading || now.Dead) null else Begins(member);
+      unless (frame == null || now.Building && !(isStatic && SCG.List(reaching).Exists(m => m.Name == ".cctor" && m.DeclaringType.Equals(member.DeclaringType))))
+      {
+        now.Building = false; now.At = at;
+        def place = "the first use of `" + member.DeclaringType.Name + "'" + (if (at.Line > 0) " at line " + at.Line.ToString() else "") + ", which gives its static fields their first values";
+        Check("where a member of `" + member.DeclaringType.Name + "' is used, which may run the code for its first values", at);
+        if (frame.Unknown != null) Ran(null, field => "`" + field + "' is unknown after " + place)
+        else Changed(frame, member.DeclaringType.Name, at, (field, _) => "`" + field + "' may be changed by " + place)
+      }
+    }
+
+    /// Whether a library's method runs no code of the program.
+    OnItsOwn(callee : IMethod, arguments : list[TExpr]) : bool { CallFrames.RunsNothing(manager, callee, arguments) }
 
     /// Whether a call made while a file's variables get their first values may look at them.
     Sees(callee : IMethod, arguments : list[TExpr]) : bool
@@ -1519,7 +1673,7 @@ internal module ProofFacts
     {
       method = m;
       now = State();
-      sources.Clear(); releases.Clear(); relied.Clear();
+      sources.Clear(); releases.Clear(); relied.Clear(); origins.Clear();
       captured.Clear(); uses.Clear(); clean.Clear(); blocks.Clear(); aliases.Clear();
       loops.Clear(); running.Clear(); quiet = 0;
       around = []; idle = []; near.Clear(); writers.Clear(); referred.Clear(); inputs.Clear();
@@ -1720,6 +1874,8 @@ internal module ProofFacts
         | TExpr.PropertyMember(obj, p) => unless (p.Name == "Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix()) || Tracked(Backing(p.GetGetter()))) found = true
         | TExpr.StaticPropertyRef(_, p) => unless (Tracked(Backing(p.GetGetter()))) found = true
         | TExpr.TypeConversion(_, _, ConversionKind.MethodCall, _) => found = true
+        | Pattern.Record(parts) => when (parts.Exists((member, _) => member is IProperty)) found = true
+        | TExpr.StaticRef(_, member is IField, _) => when (Begins(member) != null) found = true
         | TExpr.This | TExpr.Literal | TExpr.LocalRef | TExpr.LocalFunRef | TExpr.StaticRef | TExpr.MethodRef | TExpr.OpCode | TExpr.FieldMember | TExpr.If | TExpr.Match
         | TExpr.Sequence | TExpr.DefValIn | TExpr.Block | TExpr.MultipleAssign | TExpr.TypeConversion | TExpr.Tuple | TExpr.TupleIndexer | TExpr.ArrayIndexer
         | TExpr.Array | TExpr.DefaultValue | TExpr.HasType | TExpr.DebugInfo | TExpr.MacroEnvelope | TExpr.ConstantObjectRef | TExpr.TypeOf => ()
@@ -2000,6 +2156,7 @@ internal module ProofFacts
     Getter(node : TExpr, obj : TExpr, getter : IMethod, ty : FixedType) : Value
     {
       def field = Backing(getter);
+      when (field != null && getter.IsStatic) Touch(getter, node.Location);
       def called = field != null && Lets(getter);
       if (Tracked(field))
       {
@@ -2039,7 +2196,7 @@ internal module ProofFacts
               now.Locals[l] = value
             | TExpr.PropertyMember(obj, p) => Object(obj); _ = Eval(source); Called(p.GetSetter(), node.Location, [])
             | TExpr.StaticPropertyRef(_, p) => _ = Eval(source); Called(p.GetSetter(), node.Location, [])
-            | TExpr.StaticRef => _ = Eval(source)
+            | TExpr.StaticRef(_, member, _) => _ = Eval(source); Touch(member, node.Location)
             | TExpr.FieldMember(obj, _) => Object(obj); _ = Eval(source)
             | TExpr.ArrayIndexer(obj, args) =>
               Object(obj); foreach (a in args) _ = Eval(a);
@@ -2147,7 +2304,7 @@ internal module ProofFacts
           After(parms, node.Location);
           Fresh(ty)
         | TExpr.MethodRef(obj, getter, _, _) when getter.Name == "get_Length" && operands.IsEmpty && HasLength(TypedProofExport.Plain(obj).Type.Fix()) => LengthOf(obj, node.Location)
-        | TExpr.MethodRef(obj, m, _, _) =>
+        | TExpr.MethodRef(obj, m, _, notvirtual) =>
           def own = IsSelf(obj) || TypedProofExport.Plain(obj) is TExpr.Base;
           when (own && !isStatic) now.Building = false;
           Object(obj);
@@ -2156,7 +2313,7 @@ internal module ProofFacts
           when (proving && Promising(m)) LetGo(m.Name, node.Location);
           def before = now;
           def before = if (proving) before.Copy() else before;
-          Called(m, node.Location, operands);
+          Called(m, node.Location, operands, notvirtual || TypedProofExport.Plain(obj) is TExpr.Base);
           After(parms, node.Location);
           def result = Fresh(ty);
           def known = now.Facts;
@@ -2187,6 +2344,7 @@ internal module ProofFacts
         | TExpr.StaticRef(_, m is MethodBuilder, _) when general && !reading && m.IsStatic && !m.IsConstructor && kept.Has(m)
                                                         && parms.ForAll(p => p.kind == ParmKind.Normal) =>
           def values = Arguments(parms);
+          Touch(m, node.Location);
           LetGo(m.Name, node.Location);
           def value = Followed(m, values, ty);
           LetGo(m.Name, node.Location);
@@ -2218,13 +2376,27 @@ internal module ProofFacts
             when (proving && !ReferenceEquals(known, now.Facts)) LetGo(m.Name, node.Location);
             result
           }
+        // (a variant's option without fields: one object for all, as the empty list)
+        | TExpr.ConstantObjectRef(_, member) when !reading => Touch(member, node.Location); def v = Name(null); Assume("0 ≤ " + v); Value.Ref(v)
         | _ =>
           _ = Eval(func);
           _ = Arguments(parms);
-          Called(null, node.Location, operands);
+          Called(null, node.Location, operands, false, match (plain) { | TExpr.LocalRef(l) => l.Name | _ => null });
           After(parms, node.Location);
           Fresh(ty)
       }
+    }
+
+    /// The properties a pattern reads.
+    static Asked(pattern : Pattern) : list[IProperty]
+    {
+      def found = SCG.List.[IProperty]();
+      ExprWalker().Walk(pattern, info => match (info.Node)
+      {
+        | Pattern.Record(parts) => foreach ((member, _) in parts) match (member) { | p is IProperty => found.Add(p) | _ => () }
+        | _ => ()
+      });
+      NList.FromArray(found.ToArray())
     }
 
     /// When a pattern matches this value; its names get theirs.
@@ -2269,6 +2441,11 @@ internal module ProofFacts
     {
       def ty = node.Type.Fix();
       def value = Eval(scrutinee);
+      // (a property in a pattern: its getter runs while the cases are tried)
+      foreach (case in cases)
+        foreach ((pattern, _, _) in case.patterns)
+          foreach (p in Asked(pattern))
+            when (Backing(p.GetGetter()) == null) Called(p.GetGetter(), node.Location, []);
       def since = now.Facts;
       mutable arms = [];
       // (when the code comes to the case at hand)
@@ -2438,6 +2615,7 @@ internal module ProofFacts
           Object(obj); Fresh(plain.Type.Fix())
         | TExpr.StaticRef(_, f is IField, _) when Tracked(f) => Read(This, f.Name, node.Location)
         | _ when Known(plain) && TypedProofExport.Reader.ScalarRange(plain.Type.Fix()).IsSome => Computed(plain, [])
+        | TExpr.StaticRef(_, member, _) when !reading => when (member is IField) Touch(member, node.Location); Fresh(plain.Type.Fix())
         | TExpr.StaticRef | TExpr.ConstantObjectRef => if (reading) throw System.NotSupportedException("it uses something other than the fields") else Fresh(plain.Type.Fix())
         | TExpr.MethodRef(obj, _, _, _) => _ = Eval(obj); Value.Other()
         | TExpr.PropertyMember(obj, p) when p.Name == "Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix()) => LengthOf(obj, node.Location)
@@ -2591,13 +2769,16 @@ internal module ProofFacts
     Repeat(name : LocalValue, loop : Loop, arguments : list[Value], at : Location, ty : FixedType) : Value
     {
       when (loop.Touches) { now.Building = false; Check("where a loop or a local function runs", at) }
+      when (loop.Touches && loop.Frame == null && Stops == null)
+        loop.Frame = kept.FrameOf(CallFrames.Read(manager, null, method.DeclaringType, loop.Body, l => l.Equals(name) || running.ContainsKey(l) || blocks.Contains(l)), null);
+      def known = loop.Frame != null && loop.Frame.Unknown == null && !(loop.Frame.Locks && !now.Held.IsEmpty);
       def entry = now;
       def bind(values : list[Value]) : void { foreach ((p, v) in loop.Parameters.Zip(values)) match (v) { | Value.Other => _ = now.Locals.Remove(p) | _ => now.Locals[p] = v } }
       def again() : void
       {
         now = entry.Copy();
         now.Exact = false;
-        when (loop.Touches)
+        when (loop.Touches && !known)
         {
           now.Side.Clear();
           foreach (l in SCG.List(now.Locals.Keys)) when (captured.Contains(l)) _ = now.Locals.Remove(l)
@@ -2606,8 +2787,10 @@ internal module ProofFacts
         {
           | l is LocalValue when loop.Written.Contains(l) => now.Key = null; now.Fields = SCG.Dictionary(); now.Dirty = false
           | null => ()
-          | key => when (loop.Touches) Open(key)
+          | key => when (loop.Touches && !known) Open(key)
         }
+        when (loop.Touches && known)
+          Changed(loop.Frame, "the loop's calls", at, (field, _) => "`" + field + "' may be changed by the loop" + (if (at.Line > 0) " at line " + at.Line.ToString() else ""));
         when (loop.LetsGo) LetGo("the loop's calls", at);
         now.Moved = Move.No;
         foreach (l in loop.Written) { _ = now.Side.Remove(l); now.Locals[l] = Fresh(l.Type.Fix(), if (l.Name.StartsWith("_N_")) null else l.Name) }
@@ -2986,6 +3169,25 @@ internal module ProofFacts
     }
 
     Failed(goal : string, outcome : ProofOutcome) : string
+    {
+      // (a value nothing is known of says nothing: where it comes from does)
+      def from = SCG.List.[string]();
+      def seen = SCG.HashSet();
+      def names(text : string) : void
+      {
+        foreach (n in NamesOf(text))
+          when (seen.Add(n))
+          {
+            mutable text;
+            if (origins.TryGetValue(n, out text)) unless (from.Contains(text)) from.Add(text)
+            else { mutable release; when (releases.TryGetValue(n, out release)) { def (same, _, _, _) = release; names(same) } }
+          }
+      }
+      names(goal);
+      if (from.Count > 0 && Breaks(goal, outcome) == null) ": " + string.Join("; ", from)
+      else FailedPlain(goal, outcome)
+    }
+    FailedPlain(goal : string, outcome : ProofOutcome) : string
     {
       def shown(of : ProofOutcome) { def values = Example(of); if (values.Count > 0) ": it could not rule out " + string.Join(", ", values) else "" }
       if (computed != "True" && goal != computed && !Proof(computed).Proved) ": computing it may stop the program (a number that does not fit, or a null)" + shown(Proof(computed)).Replace(": it", "; it")

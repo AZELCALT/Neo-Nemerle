@@ -1,0 +1,277 @@
+using Nemerle.Collections;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.proof_typed;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_var;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// What a call can change: the fields that the callee, and everything it calls, may write. A field counts as written
+/// whichever object it is written on, so two names for one object need no care. Every kind of code is unknown unless it
+/// is listed here: a write missed would let a false claim pass, a write too many only asks for an `ensures'.
+
+/// What the code of one method does by itself.
+internal sealed class OwnEffects
+{
+  public Writes : SCG.HashSet[string] = SCG.HashSet();
+  public Calls : SCG.List[MethodBuilder * Location] = SCG.List();
+  /// The types whose static members it uses: their first use runs their initializers.
+  public Types : SCG.HashSet[TypeBuilder] = SCG.HashSet();
+  /// Its variables: one that owns a value disposes of it at its end.
+  public Locals : SCG.HashSet[LocalValue] = SCG.HashSet();
+  /// It takes and leaves explicit locks.
+  public mutable Locks : bool;
+  /// Why nothing is known of what it changes (as `, which ...' goes on after the call's name), or null.
+  public mutable Unknown : string;
+  public this() {}
+}
+
+/// What a call may change, with everything it leads to.
+internal sealed class CallFrame
+{
+  /// The fields, each with the method whose code writes it.
+  public Writes : SCG.Dictionary[string, string] = SCG.Dictionary();
+  public mutable Locks : bool;
+  public mutable Unknown : string;
+  public this() {}
+}
+
+internal module CallFrames
+{
+  public Key(f : IField) : string { (if (f.DeclaringType == null) "" else f.DeclaringType.FullName) + "::" + f.Name }
+
+  /// A method's name as the source has it: a property without its accessor, an operator by its sign.
+  public Shown(name : string) : string
+  {
+    match (name)
+    {
+      | "op_Addition" => "+" | "op_Subtraction" => "-" | "op_Multiply" => "*" | "op_Division" => "/" | "op_Modulus" => "%"
+      | "op_Equality" => "==" | "op_Inequality" => "!=" | "op_LessThan" => "<" | "op_GreaterThan" => ">" | "op_LessThanOrEqual" => "<=" | "op_GreaterThanOrEqual" => ">="
+      | "op_Implicit" | "op_Explicit" => "a conversion"
+      | ".cctor" => "first values"
+      | _ => if (name.StartsWith("get_") || name.StartsWith("set_")) name.Substring(4) else name
+    }
+  }
+
+  /// Whether a call of it runs its own code: nothing overrides it.
+  public Fixed(m : IMethod) : bool
+  {
+    !(m.Attributes %&& (NemerleModifiers.Virtual %| NemerleModifiers.Override %| NemerleModifiers.Abstract))
+    || match (m) { | b is MethodBuilder => b.IsFinal && !(m.Attributes %&& NemerleModifiers.Abstract) | _ => false }
+  }
+
+  // (a type not settled yet stays as it is: this is read while methods are being typed)
+  Known(ty : TypeVar) : FixedType { if (ty != null && ty.IsFixed) ty.FixedValue else null }
+
+  Plain(e : TExpr) : TExpr { TypedProofExport.Plain(e) }
+
+  IsSelf(e : TExpr) : bool
+  {
+    match (Plain(e))
+    {
+      | TExpr.This | TExpr.Base => true
+      | TExpr.LocalRef(l) => l.ValueKind is LocalValue.Kind.ClosurisedThisPointer || l.Name == "_N_closurised_this_ptr"
+      | _ => false
+    }
+  }
+
+  /// Whether using this value runs no code of the program: a number, a text, or an array of them.
+  PlainValue(manager : ManagerClass, e : TExpr) : bool
+  {
+    def plainType(ty : FixedType) : bool { ty != null && (ty.IsPrimitive || ty.Equals(manager.InternalType.String) || ty.Equals(manager.InternalType.Boolean) || ty.Equals(FixedType.Void())) }
+    match (Plain(e))
+    {
+      | TExpr.TypeConversion(inner, _, ConversionKind.UpCast, _) | TExpr.TypeConversion(inner, _, ConversionKind.Boxing, _) => PlainValue(manager, inner)
+      | TExpr.Array(items, _) => items.ForAll(i => PlainValue(manager, i))
+      | plain => match (Known(plain.Type)) { | FixedType.Array(item, _) => plainType(Known(item)) | ty => plainType(ty) }
+    }
+  }
+
+  IsException(ty : TypeInfo) : bool { ty != null && (ty.FullName == "System.Exception" || IsException(match (ty.SuperClass()) { | Some(up) => up | _ => null })) }
+
+  /// Whether a library's method runs no code of the program: it is given nothing that could (an object's `ToString'),
+  /// or only stores what it is given.
+  public RunsNothing(manager : ManagerClass, callee : IMethod, arguments : list[TExpr]) : bool
+  {
+    callee != null && !(callee is MethodBuilder) && callee.DeclaringType != null
+    && (Nemerle.Compiler.lock_keeping.LockKeeping.Keeps(callee) || match (System.Text.RegularExpressions.Regex.Replace(callee.DeclaringType.FullName.Replace('+', '.'), "`[0-9]+", ""))
+       {
+         | "System.Math" | "System.MathF" | "System.String" | "System.Convert" => callee.IsStatic && arguments.ForAll(a => PlainValue(manager, a))
+         // (what is written may go to a writer of the program's)
+         | "System.Console" => callee.IsStatic && callee.Name.StartsWith("Write") && !OwnWriter(manager) && arguments.ForAll(a => PlainValue(manager, a))
+         | "System.Object" => callee.IsConstructor
+         | "System.Text.StringBuilder" => (callee.IsConstructor || ["Append", "AppendLine", "Clear", "ToString", "get_Length"].Contains(callee.Name)) && arguments.ForAll(a => PlainValue(manager, a))
+         // (its elements are kept as they are; what compares them, or calls a function, is not here)
+         | "System.Collections.Generic.List" =>
+           callee.IsConstructor && (arguments.IsEmpty || arguments.ForAll(a => match (Known(Plain(a).Type)) { | null => false | ty => ty.IsPrimitive }))
+           || ["Add", "Clear", "Insert", "RemoveAt", "ToArray", "get_Count", "get_Item", "set_Item"].Contains(callee.Name)
+         | "Nemerle.Core.list" => ["get_IsEmpty", "get_Head", "get_Tail", "get_Length"].Contains(callee.Name)
+         // (a list's cell, as the compiler names it)
+         | "Nemerle.Cons[T]" | "Nemerle.Nil[T]" => callee.IsConstructor
+         | _ =>
+           callee.IsConstructor && IsException(callee.DeclaringType)
+           && arguments.ForAll(a => PlainValue(manager, a) || match (Known(Plain(a).Type)) { | FixedType.Class(info, _) => IsException(info) | _ => false })
+       })
+  }
+
+  /// Whether the program has a writer of its own, which `Console.Write' may then call.
+  OwnWriter(manager : ManagerClass) : bool
+  {
+    mutable found = false;
+    def writes(ty : TypeInfo) : bool { ty != null && (ty.FullName.StartsWith("System.IO.") || writes(match (ty.SuperClass()) { | Some(up) => up | _ => null })) }
+    lock (manager.UserData)
+      match (manager.UserData["Nemerle.OwnWriter"])
+      {
+        | known is bool => found = known
+        | _ => manager.Hierarchy.Iter(tb => when (writes(tb)) found = true); manager.UserData["Nemerle.OwnWriter"] = found
+      }
+    found
+  }
+
+  /// Reads what this code does. `method' is null for a part of a method's code; `mine' are then the local functions
+  /// around that a call of leaves this code for.
+  public Read(manager : ManagerClass, method : MethodBuilder, owner : TypeInfo, body : TExpr, mine : LocalValue -> bool = null) : OwnEffects
+  {
+    def own = OwnEffects();
+    def functions = SCG.HashSet.[LocalValue]();
+    def making = method != null && method.IsConstructor && !method.IsStatic;
+    def unknown(why : string) : void { when (own.Unknown == null) own.Unknown = why }
+    def line(at : Location) : string { if (at.Line > 0) " at line " + at.Line.ToString() else "" }
+    def uses(member : IMember) : void
+    { match (member.DeclaringType) { | tb is TypeBuilder => unless (tb.Equals(owner)) _ = own.Types.Add(tb) | _ => () } }
+
+    def isStruct(e : TExpr) : bool { match (Known(Plain(e).Type)) { | null => true | ty => ty.IsValueType } }
+    def call(m : IMethod, direct : bool, arguments : list[TExpr], at : Location) : void
+    {
+      match (m)
+      {
+        | null => unknown("which runs code" + line(at) + " that the prover cannot read")
+        | b is MethodBuilder =>
+          when (b.IsStatic || b.IsConstructor) uses(b);
+          if (!direct && !Fixed(b)) unknown("which gets to a call of `" + Shown(b.Name) + "'" + line(at) + (if (b.DeclaringType.IsInterface) ", and each class writes that its own way" else ", and a subclass can override that"))
+          else if (b.AutoField != null) when (b.Name.StartsWith("set_") || !b.Name.StartsWith("get_")) _ = own.Writes.Add(Key(b.AutoField))
+          else own.Calls.Add((b, at))
+        | _ when m.DeclaringType != null && m.DeclaringType.FullName == "System.Threading.Monitor" && (m.Name == "Enter" || m.Name == "Exit") => own.Locks = true
+        | _ when RunsNothing(manager, m, arguments) => ()
+        | _ => unknown("which gets to a call of `" + (if (m.DeclaringType == null) "" else m.DeclaringType.Name + ".") + Shown(m.Name) + "'" + line(at) + ", library code that may call back into the program")
+      }
+    }
+    // (a struct in a field is part of it)
+    def write(target : TExpr) : void
+    {
+      match (Plain(target))
+      {
+        | TExpr.FieldMember(obj, f) =>
+          // (an object being made is no object the caller knows)
+          unless (making && IsSelf(obj)) _ = own.Writes.Add(Key(f));
+          inside(obj)
+        | TExpr.StaticRef(_, f is IField, _) => _ = own.Writes.Add(Key(f))
+        | TExpr.LocalRef(l) =>
+          // (a parameter by reference is the caller's to look at; another reference may be to anything)
+          match (Known(l.Type)) { | FixedType.Ref | FixedType.Out => unless (l.ValKind is LocalValue.Kind.FunParm) unknown("which writes through the reference `" + l.Name + "'") | _ => () }
+        | TExpr.ArrayIndexer(obj, _) => inside(obj)
+        | TExpr.PropertyMember(obj, p) =>
+          match (p.GetSetter())
+          {
+            | b is MethodBuilder when making && IsSelf(obj) && b.AutoField != null => ()
+            | m => call(m, IsSelf(obj) && Plain(obj) is TExpr.Base || isStruct(obj), [], target.Location)
+          }
+          inside(obj)
+        | TExpr.StaticPropertyRef(_, p) => call(p.GetSetter(), true, [], target.Location)
+        | TExpr.This => ()
+        | _ => unknown("which writes a place" + line(target.Location) + " that the prover cannot name")
+      }
+    }
+    and inside(obj : TExpr) : void
+    {
+      when (isStruct(obj))
+        match (Plain(obj)) { | TExpr.FieldMember | TExpr.StaticRef(_, _ is IField, _) => write(obj) | _ => () }
+    }
+    def local(l : LocalValue, at : Location) : void
+    {
+      unless (functions.Contains(l) || mine != null && mine(l)) unknown("which calls the function `" + l.Name + "'" + line(at) + ", whose code is not known here")
+    }
+
+    ExprWalker().Walk(body, info => match (info.Node)
+    {
+      | _ is PExpr => info.Skip()
+      | TExpr.Delayed(d) => unless (d.IsResolved) unknown("which has a part whose type was never settled")
+      | TExpr.Block(exit, _) => _ = functions.Add(exit)
+      | TExpr.DefFunctionsIn(made, _) => foreach (f in made) _ = functions.Add(f.Declaration)
+      | TExpr.DefValIn(l, _, _) => _ = own.Locals.Add(l)
+      | TExpr.Call(func, parms, _) as node =>
+        def at = node.Location;
+        def arguments = parms.Map(p => p.expr);
+        when (node.SourceEffectOperation != null || node.HigherKindOperation != null) unknown("which performs an effect" + line(at) + " that its caller handles");
+        match (Plain(func))
+        {
+          | _ when TypedProofExport.Reader.Operator(func) != null => ()
+          | TExpr.OpCode | TExpr.ImplicitValueTypeCtor => ()
+          | TExpr.ConstantObjectRef(_, member) => uses(member)
+          | TExpr.StaticRef(_, m is IMethod, _) => call(m, true, arguments, at)
+          | TExpr.MethodRef(obj, m, _, notvirtual) => call(m, notvirtual || Plain(obj) is TExpr.Base || isStruct(obj), arguments, at); when (m is MethodBuilder) inside(obj)
+          | TExpr.Base(ctor) => call(ctor, true, arguments, at)
+          | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) => local(l, at)
+          | _ => unknown("which calls a function value" + line(at) + ", whose code is not known here")
+        }
+      | TExpr.Assign(target, _) => write(target)
+      | p is Parm => when (p.kind != ParmKind.Normal) write(p.expr)
+      | TExpr.PropertyMember(obj, p) as node => when (p.GetGetter() != null) call(p.GetGetter(), Plain(obj) is TExpr.Base || isStruct(obj), [], node.Location)
+      | TExpr.StaticPropertyRef(_, p) as node => when (p.GetGetter() != null) call(p.GetGetter(), true, [], node.Location)
+      | TExpr.StaticRef(_, member, _) => uses(member)
+      | TExpr.TypeConversion(_, _, ConversionKind.MethodCall(sr), _) as node => match (sr.mem) { | m is IMethod => call(m, true, [], node.Location) | _ => unknown("which converts a value" + line(node.Location) + " in a way the prover cannot read") }
+      | Pattern.Record(parts) as node =>
+        foreach ((member, _) in parts) match (member) { | p is IProperty => call(p.GetGetter(), false, [], node.Location) | _ => () }
+      | TExpr.This | TExpr.Base | TExpr.Literal | TExpr.LocalRef | TExpr.LocalFunRef | TExpr.MethodRef | TExpr.OpCode | TExpr.FieldMember | TExpr.If | TExpr.Match
+      | TExpr.Sequence | TExpr.MultipleAssign | TExpr.TypeConversion | TExpr.Tuple | TExpr.TupleIndexer | TExpr.ArrayIndexer | TExpr.Array | TExpr.DefaultValue
+      | TExpr.HasType | TExpr.DebugInfo | TExpr.MacroEnvelope | TExpr.ConstantObjectRef | TExpr.TypeOf | TExpr.Throw | TExpr.Try | TExpr.TryFinally
+      | TExpr.SelfTailCall | TExpr.Cache | TExpr.CacheRef | TExpr.ImplicitValueTypeCtor => ()
+      | _ is TExpr => unknown("which does something the prover cannot read")
+      | _ => ()
+    });
+    own
+  }
+
+  /// Everything a call that runs this code may change. `read' gives what a method does by itself, or null.
+  public Follow(start : OwnEffects, name : string, read : MethodBuilder -> OwnEffects) : CallFrame
+  {
+    def frame = CallFrame();
+    def seen = SCG.HashSet.[MethodBuilder]();
+    def begun = SCG.HashSet.[TypeBuilder]();
+    def queue = SCG.Queue.[OwnEffects * string]();
+    def next(m : MethodBuilder, at : Location, by : string) : void
+    {
+      when (seen.Add(m))
+        match (read(m))
+        {
+          | null => when (frame.Unknown == null) frame.Unknown = (if (by == null) "whose code" else "which gets to `" + m.Name + "'" + (if (at.Line > 0) " at line " + at.Line.ToString() else "") + ", whose code") + " the prover has not read"
+          | own => queue.Enqueue((own, m.Name))
+        }
+    }
+    queue.Enqueue((start, name));
+    while (queue.Count > 0 && frame.Unknown == null)
+    {
+      def (own, by) = queue.Dequeue();
+      foreach (f in own.Writes) unless (frame.Writes.ContainsKey(f)) frame.Writes[f] = by;
+      when (own.Locks) frame.Locks = true;
+      when (own.Unknown != null) frame.Unknown = own.Unknown;
+      foreach (l in own.Locals)
+        when (l.BindingOwnership != null && l.BindingOwnership.Mode == "owned" && frame.Unknown == null) frame.Unknown = "which disposes of `" + l.Name + "' at its end";
+      foreach ((m, at) in own.Calls) next(m, at, by);
+      foreach (tb in own.Types)
+        when (begun.Add(tb))
+          foreach (c in tb.GetConstructors(System.Reflection.BindingFlags.Static %| System.Reflection.BindingFlags.Public %| System.Reflection.BindingFlags.NonPublic))
+            match (c) { | b is MethodBuilder => next(b, b.Location, by) | _ => () }
+    }
+    frame
+  }
+}

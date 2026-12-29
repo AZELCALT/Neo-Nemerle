@@ -107,7 +107,8 @@ System.Console.WriteLine(plain.Text(3));
 STEPS = [
     ('nothing changes', None, None, ['contract.n', 'account.n', 'counter.n', 'use.n', 'plain.n']),
     ('a file no proof reads', ('plain.n', 'x + n', 'x - n'), None, ['math.n', 'contract.n', 'counter.n', 'use.n']),
-    ('a function under a contract', ('math.n', '2000', '1999'), None, ['use.n', 'plain.n']),
+    # (use.n's proof looks at what `t.Next' may change, and that goes on into math.n)
+    ('a function under a contract', ('math.n', '2000', '1999'), None, ['plain.n']),
     ('a function under a contract, wrongly', ('math.n', 'if (x < 0) 0 else', 'if (x < 0) x else'), None, ['plain.n']),
     ('and back', ('math.n', 'if (x < 0) x else', 'if (x < 0) 0 else'), None, ['plain.n']),
     ('a fact two calls away is broken', ('math.n', 'if (n < 0) 0', 'if (n < 0) n'), 'math.Step(x) >= 1', None),
