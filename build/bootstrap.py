@@ -213,6 +213,8 @@ suites = [
     ('slot-policies', ['check-slot-policies.py', '--toolchain', T]),
     ('logic-races', ['check-logic-races.py', '--toolchain', T]),
     ('claims', ['check-claims.py', '--toolchain', T]),
+    ('crashes', ['check-crashes.py', '--toolchain', T]),
+    ('prover-neutral', ['check-prover-neutral.py', '--toolchain', T, '--references', R]),
     ('split-borrows', ['check-split-borrows.py', '--toolchain', T]),
     ('rule-parts', ['check-rule-parts.py', '--toolchain', T]),
     ('function-contracts', ['check-function-contracts.py', '--toolchain', T]),

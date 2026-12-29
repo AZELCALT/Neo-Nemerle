@@ -1702,6 +1702,11 @@ of every proof that uses it says `Proved, assuming`.
 A statement the prover cannot read is an error, never skipped. Each of the three may stand in a method, in a class or in a file. `fact`, `property` and `assume` stay ordinary names
 everywhere else: `fact(5)` is a call.
 
+Without any of the three, the compiler still warns (`N10015`) where code always stops the program
+whenever it runs: an index outside its array, a member of `null`, a number that does not fit, a
+division by zero, a function that calls itself on every way through. It says nothing about code that
+only may stop, nor inside a `try` that handles exceptions; `-nowarn:10015` turns it off.
+
 ## Values of several types
 
 This part uses what came before: `when (c) x` runs `x` when `c` holds, and `match` with `is` patterns checks which type
