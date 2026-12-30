@@ -361,6 +361,24 @@ enough.
 For a proposed use of declaration macros and macro zones in program
 verification, see [Contract macros in Neo-Nemerle](17-logic.md#contract-macros-in-neo-nemerle).
 
+## Which macros a program was made with
+
+A macro leaves nothing of itself in the program that uses it. So the compiler writes down, in every program or library
+it makes, which macro libraries and grammars of other people it used. The list is ordinary assembly metadata under the
+key `Nemerle.LanguageExtension`, which any .NET tool can read, one entry for each:
+
+```text
+macros; name=Cool; version=1.2.3.4; sha256=9f2c...; source=https://example.org/cool
+```
+
+`sha256` is the fingerprint of the file that was used, and `source` is where the library says its own source is
+published. As the author of a macro library or a grammar, say it once, with `repository` under `[package]` in the
+[project file](13-projects.md), or with `-repository:URL` when you compile without a project. If you do not, the entry
+says `source=unknown`, and whoever uses your library gets the warning `N10016`.
+
+Libraries you name but do not use are not listed. Neither are the compiler's own macros, nor the macros and grammars the
+program defines itself: those are in it.
+
 ## Macros and the license
 
 Macros change the language. This fork's license therefore asks that a distributed macro library, and any macro or

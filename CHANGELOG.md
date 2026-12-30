@@ -80,6 +80,9 @@ Open edges of the current design are listed in [doc/GAPS.md](doc/GAPS.md).
   that references the binary continues from it. It uses the stored grammar in `space` without compiling it (120-rule
   grammar: 8.3 s to 1.5 s), recompiles only edited alternatives, and uses the binary's macros and their helpers. See
   [doc/CONTINUATION.md](doc/CONTINUATION.md).
+- Every output records which macro libraries and grammars from outside it was built with (name, version, SHA-256 and
+  where their source is), as `AssemblyMetadata`. `-repository:URL`, or `repository` in a project, says where a
+  library's own source is; warning N10016 names a macro library that does not say.
 
 ### Tools
 - **Scripting:** `nscript run`, `compile`, `run-compiled` and `repl`. Scripts can reference NuGet packages and run

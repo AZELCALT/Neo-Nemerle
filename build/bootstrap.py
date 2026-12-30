@@ -171,6 +171,7 @@ suites = [
     ('kind-boundaries', ['check-kind-boundaries.py', '--toolchain', T]),
     ('kinds-incremental', ['check-kinds-incremental.py', '--toolchain', T]),
     ('macro-zones', ['check-macro-zones.py', '--toolchain', T, '--server', out / 'lsp/nemerle-lsp']),
+    ('extension-record', ['check-extension-record.py', '--toolchain', T]),
     ('language-runtime', ['check-language-runtime.py', '--toolchain', T]),
     ('ownership', ['check-ownership.py', '--toolchain', T]),
     ('immutable-policies', ['check-immutable-policies.py', '--toolchain', T]),

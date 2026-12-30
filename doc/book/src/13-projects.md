@@ -145,6 +145,9 @@ tags = ["geometry"]
 icon = "icon.png"                # a PNG or JPEG, shown by NuGet
 ```
 
+`repository` is also written into the program or library itself, so that a program made with your macros can say
+[where they come from](09-macros.md#which-macros-a-program-was-made-with).
+
 ## Targets
 
 By default a project is built for the .NET the compiler runs on (.NET 10). `target` builds it for another:
