@@ -119,7 +119,8 @@ STEPS = [
     ('a new write', ('plain.n', 'k / z }', 'k / z }\npublic Take(a : account.Account) : void { a.Money = 0 - 1 }'), 'Money >= 0', None),
     ('a new write that is right', ('plain.n', '0 - 1', '0 + 1'), None, None),
     ('a write to another field', ('pay.n', 'a.Money + 1', '{ a.Seen = 0 - 5; a.Money + 1 }'), None, ['math.n', 'contract.n']),
-    ('a new call to a function whose file is reused', ('local.n', '  s\n}', '  property { math.Other(x) >= x }\n  s\n}'), None, ['math.n', 'use.n']),
+    # (use.n's proofs may use the statements about every value in local.n)
+    ('a new call to a function whose file is reused', ('local.n', '  s\n}', '  property { math.Other(x) >= x }\n  s\n}'), None, ['math.n']),
     ('which then changes', ('math.n', 'n + 0', 'n - 1'), 'math.Other(x) >= x', None),
     ('and is mended', ('math.n', 'n - 1', 'n + 0'), None, ['account.n', 'use.n']),
     ('a wrong claim in a method', ('use.n', 'fact { last >= 1 }', 'fact { last >= 2 }'), 'last >= 2', None),

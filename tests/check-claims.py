@@ -81,12 +81,12 @@ CASES = [
     ('fact-undefined-name', 'F(n : int) : int { fact { q > 0 } n }\n' + RUN, ["`q' is defined here"]),
     ('fact-in-lambda', 'F(n : int) : int { def g(k) { fact { k > 0 } k } g(n) }\n' + RUN, ['cannot prove']),
     # assume: tested; kept only while nothing contradicts it
-    ('assume-false', DOUBLE + 'assume { Double(x) < 100 }\n' + RUN, ['main.n:3:', 'the assume', 'x = 100']),
+    ('assume-false', DOUBLE + 'assume { Double(x) < 100 }\n' + RUN, ['main.n:3:', 'the assumption', 'x = 100']),
     ('assume-open', 'F(a : int, b : int) : int requires a > 0 && a < 1000 && b > 0 && b < 1000 { def c = a * b; assume { c != 999983 } c }\n' + RUN, 'any'),
     ('property-and', SUM + 'property { Sum(x) >= 0 && Sum(x) >= 0 - 1 }\n' + RUN, None),
     # what must never be accepted
     ('no-endless-self', 'Bad(n : int) : int { Bad(n) + 1 }\nproperty { Bad(x) == 0 }\n' + RUN, ['main.n:2:', 'can never be evaluated']),
-    ('no-endless-up', 'Up(n : int) : int { Up(n + 1) }\nproperty { Up(x) == 5 }\n' + RUN, ['main.n:2:', 'could not rule out']),
+    ('no-endless-up', 'Up(n : int) : int { Up(n + 1) }\nproperty { Up(x) == 5 }\n' + RUN, ['main.n:2:', 'cannot prove']),
     ('no-negative-side', 'S(n : int) : int { if (n == 0) 0 else S(n - 1) + 1 }\nproperty { S(x) >= 0 && x > -5000 }\n' + RUN, ['main.n:2:']),
     ('no-rare-value', 'G(n : int) : int { if (n == 123457) 1 else 0 }\nproperty { G(x) == 0 }\n' + RUN, ['main.n:2:', 'x = 123457']),
     ('no-circle', 'H(n : int) : int { if (n <= 0) 1 else H(n - 1) }\nproperty { H(x) == 0 }\nproperty { H(x) == 0 }\n' + RUN, ['main.n:2:', 'main.n:3:']),
@@ -97,7 +97,18 @@ CASES = [
     ('no-unchecked-in-claim', 'using Nemerle.Imperative;\nproperty { (unchecked { x - 1 }) < x }\n' + RUN, ['main.n:2:', 'x = -2147483648']),
     ('no-unchecked-in-fact', 'using Nemerle.Imperative;\nF(n : int) : int { def m = unchecked { n + 1 }; fact { m > n } m }\n' + RUN, ['main.n:2:', 'the fact']),
     ('unchecked-wraps', 'using Nemerle.Imperative;\nW(n : int) : int { unchecked { n + 1 } }\nproperty { W(2147483647) == -2147483648 }\n'
-     'property { W(x) > x || x == 2147483647 }\nproperty { W(x) == x + 1 }\n' + RUN, None),
+     'property { W(x) > x || x == 2147483647 }\nproperty { x == 2147483647 || W(x) == x + 1 }\n' + RUN, None),
+    # (a claim about every value must be one that can be computed for every value)
+    ('no-unchecked-overflow', 'using Nemerle.Imperative;\nW(n : int) : int { unchecked { n + 1 } }\nproperty { W(x) == x + 1 }\n' + RUN, ['main.n:3:', 'x = 2147483647']),
+    ('no-uncomputable', 'F(x : int) : int { x }\nproperty { F(x) <= x + 1 }\n' + RUN, ['main.n:2:', 'cannot be computed', 'x = 2147483647']),
+    # (a claim in a function takes nothing from it: other claims may still call it)
+    ('fact-in-called', 'A(x : int) : int { fact { x == x }; x }\nB(x : int) : int { fact { A(x) == x }; x }\nproperty { A(x) == x }\n' + RUN, None),
+    # (a property and a fact do not hold each other up)
+    ('no-fact-circle', 'A(x : int) : int { fact { B(x) >= 0 }; x }\nB(x : int) : int { A(x) }\nproperty { A(x) >= 0 }\n' + RUN, ['main.n:3:', 'main.n:1:', 'x = -1']),
+    # (functions that call each other, one of them unlike the others)
+    ('no-calls-around', 'using Nemerle.Imperative;\nA(x : int) : int { if (x <= 0) 0 else B(x - 1) }\nB(x : int) : int { if (x <= 0) 0 else { when (x == 1000) System.Console.WriteLine("b"); A(x - 1) } }\nproperty { A(3) == 0 }\nproperty { B(4) == 0 }\n' + RUN, ['main.n:4:', 'cannot prove']),
+    # (an object given may be null, also to a function outside a class)
+    ('no-null-parameter', 'class Q { public mutable v : int; public this() {} }\nF(p : Q) : void { fact { p.v == 0 || p.v != 0 }; }\n' + RUN, ['main.n:2:', 'cannot prove']),
     ('unchecked-inverse', 'using Nemerle.Imperative;\nAdd(n : int) : int { unchecked { n + 100 } }\nSub(n : int) : int { unchecked { n - 100 } }\nproperty { Sub(Add(x)) == x }\n' + RUN, None),
     ('unchecked-product', 'using Nemerle.Imperative;\nproperty { (unchecked { x * 1000003 }) <= 2147483647 }\n' + RUN, None),
     ('no-unchecked-product', 'using Nemerle.Imperative;\nproperty { (unchecked { x * 3 }) == 0 || x != 0 }\nproperty { (unchecked { x * 1000003 }) >= x || x < 0 }\n' + RUN, ['main.n:3:']),
@@ -395,7 +406,7 @@ CASES = [
     ('object-no-other-constructor', 'public class A { a : int; public this(x : int) { a = x } public this() { this(5); property { a == 0 } } public V : int { get { a } } }\nSystem.Console.WriteLine(A().V);\n', ['main.n:1:', 'a == 0']),
     ('object-other-constructor', 'public class A { a : int; public this(x : int) { a = x } public this() { this(5); property { a == 5 || a != 5 } } public V : int { get { a } } }\nSystem.Console.WriteLine(A().V);\n', None),
     ('object-no-property-no-run-returns', 'F(x : int) : int { mutable r = 1; if (x > 5) { when (x >= 3) throw System.Exception() } else throw System.Exception(); r }\nproperty { F(x) == 7 }\nSystem.Console.WriteLine(1);\n', ['main.n:2:', 'can never be evaluated']),
-    ('object-no-property-other-input', 'F(x : int, y : int) : int { mutable r = x; when (y != 5) throw System.Exception(); r }\nproperty { F(x, y) <= 5 }\nSystem.Console.WriteLine(F(1, 5));\n', ['main.n:2:', 'x = 6']),
+    ('object-no-property-other-input', 'F(x : int, y : int) : int { mutable r = x; when (y != 5) throw System.Exception(); r }\nproperty { F(x, y) <= 5 }\nSystem.Console.WriteLine(F(1, 5));\n', ['main.n:2:', 'y = 5']),
     # what the code of a call says, only where the call is made
     ('object-fact-calls-bool', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing SCG = System.Collections.Generic;\nmodule M { Good(x : int) : bool { x >= 0 }\npublic Work(n : int) : void { when (n > 3) { fact { Good(n) } } } }\nM.Work(7);\n', None),
     ('object-fact-calls-method', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing SCG = System.Collections.Generic;\nclass C { public mutable a : int; public mutable b : int; public mutable next : C; Sum() : int { if (a > 100 || b > 100 || a < 0 || b < 0) 0 else a + b }\npublic Work(o : C, xs : array[int]) : void { a = 2; b = 3; fact { Sum() == 5 } } }\ndef c = C(); c.next = C(); c.Work(C(), array[1, 2, 3]);\n', None),
