@@ -74,7 +74,7 @@ console.log(JSON.stringify({ config, adapter: ext._test.adapterConfiguration(con
 
     # the debug adapter session
     proc = subprocess.Popen([str(debugger), '--interpreter=vscode'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    inbox = queue.Queue(); seq = [0]
+    inbox = queue.Queue(); seq = [0]; early = []
     def reader(out, inbox):
         while True:
             length = None
@@ -94,14 +94,22 @@ console.log(JSON.stringify({ config, adapter: ext._test.adapterConfiguration(con
     def wait(test, what, timeout=60):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            try: m = inbox.get(timeout=1)
-            except queue.Empty: continue
+            if early: m = early.pop(0)
+            else:
+                try: m = inbox.get(timeout=1)
+                except queue.Empty: continue
             if m is None: raise SystemExit('FAIL: the debugger ended while waiting for ' + what)
             if test(m): return m
         raise SystemExit('FAIL: timed out waiting for ' + what)
     def request(command, arguments=None):
         n = send(command, arguments)
-        m = wait(lambda m: m.get('type') == 'response' and m.get('request_seq') == n, command)
+        # (the program may stop before the answer to the request that let it run: that stop is still to be waited for)
+        stops = []
+        def answer(m):
+            if m.get('event') == 'stopped': stops.append(m)
+            return m.get('type') == 'response' and m.get('request_seq') == n
+        m = wait(answer, command)
+        early.extend(stops)
         check(m.get('success'), command + ' failed: %s' % m)
         return m.get('body') or {}
     request('initialize', {'adapterID': 'nemerle', 'linesStartAt1': True, 'columnsStartAt1': True, 'pathFormat': 'path'})

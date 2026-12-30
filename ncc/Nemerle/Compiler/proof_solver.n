@@ -202,7 +202,13 @@ sealed class Bound
 
   public Empty : bool { get { Coefficients.Count == 0 } }
 
-  public override ToString() : string
+  /// What is bounded, as text (kept: bounds are compared by it again and again).
+  mutable sum : string;
+  public Sum : string { get { when (sum == null) sum = Written(); sum } }
+
+  public override ToString() : string { Sum + " <= " + Nemerle.Compiler.proof_float.ProofFloat.Shown(Limit) }
+
+  Written() : string
   {
     def text = System.Text.StringBuilder();
     foreach (pair in Coefficients)
@@ -213,7 +219,7 @@ sealed class Bound
       if (text.Length == 0) _ = text.Append(if (c.Sign < 0) "-" else "").Append(factor).Append(pair.Key)
       else _ = text.Append(if (c.Sign < 0) " - " else " + ").Append(factor).Append(pair.Key);
     }
-    (if (text.Length == 0) "0" else text.ToString()) + " <= " + Nemerle.Compiler.proof_float.ProofFloat.Shown(Limit)
+    if (text.Length == 0) "0" else text.ToString()
   }
 }
 
@@ -260,7 +266,7 @@ internal module ProofSolver
     unless (proved)
     {
       steps.Add("No contradiction was found, so this is not proved.");
-      def values = state.Example();
+      def values = state.Met ?? state.Example();
       when (values != null)
       {
         def shown = SCG.List();
@@ -808,6 +814,13 @@ internal module ProofSolver
     mutable spent : long;
     Spent : bool { get { Effort > 0 && spent > Effort } }
 
+    /// Values found so far for which the bounds hold, the newest last, and the ones that lead the search: only an
+    /// `or' that does not hold for them needs looking at.
+    tried : SCG.List[SCG.Dictionary[string, BigInteger]] = SCG.List();
+    mutable guide : SCG.Dictionary[string, BigInteger];
+    /// Values for which everything holds: there is no contradiction to look for.
+    public mutable Met : SCG.Dictionary[string, BigInteger];
+
     /// Takes the facts apart; an `or' waits in `choices' until the facts without it give no contradiction, the way a
     /// proof by hand looks for the simple argument before it splits into cases.
     public Refute(pending : list[string * ProofFact], atoms : list[Bound], universals : list[string * ProofFact],
@@ -830,8 +843,9 @@ internal module ProofSolver
               {
                 | Some((label, side, others)) => Refute([(label, side)], atoms, universals, others, done, steps, indent)
                 | None =>
-              match (choices)
+              match (Broken(choices) + Kept(choices))
               {
+                | _ when Met != null => false
                 | [] => false
                 | (label, ProofFact.Or(left, right)) :: others =>
                   steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + ".");
@@ -872,15 +886,40 @@ internal module ProofSolver
       }
     }
 
+    Broken(choices : list[string * ProofFact]) : list[string * ProofFact]
+    { if (guide == null) choices else choices.Filter((_, choice) => !(Holds(choice, guide) is Some(true))) }
+    Kept(choices : list[string * ProofFact]) : list[string * ProofFact]
+    { if (guide == null) [] else choices.Filter((_, choice) => Holds(choice, guide) is Some(true)) }
+
     /// An `either' whose one side cannot hold with the facts so far: the other side is then a fact, and no cases are
     /// needed (`i < 0 cannot hold (with guard), so i >= 0').
     Settle(choices : list[string * ProofFact], atoms : list[Bound], universals : list[string * ProofFact], done : list[string],
            steps : SCG.List[string], indent : string) : option[string * ProofFact * list[string * ProofFact]]
     {
+      // (values for which all that is known holds: a side that holds for them too is possible, without looking further;
+      // each side that turns out to be possible gives more of them)
+      def plain = universals.IsEmpty && floats.IsEmpty && atoms.ForAll(Plain);
+      def examples = if (plain) tried.FindAll(values => atoms.ForAll(b => Within(b, values))) else SCG.List();
+      def note() : void
+      {
+        def values = if (!plain) null else if (Met != null) Met else if (Open != null) Example() else null;
+        Met = null;
+        when (values != null && atoms.ForAll(b => Within(b, values)))
+        {
+          examples.Add(values);
+          when (tried.Count >= 64) tried.RemoveAt(0);
+          tried.Add(values)
+        }
+      }
       def impossible(side : ProofFact) : SCG.List[string]
       {
-        def trial = SCG.List();
-        if (Refute([("it", side)], atoms, universals, [], done, trial, "")) trial else null
+        if (examples.Exists(values => Holds(side, values) is Some(true))) null
+        else
+        {
+          def trial = SCG.List();
+          Open = null;
+          if (Refute([("it", side)], atoms, universals, [], done, trial, "")) trial else { note(); null }
+        }
       }
       def reasons(trial : SCG.List[string]) : string
       {
@@ -896,13 +935,13 @@ internal module ProofSolver
         }
         if (labels.Count == 0) "" else " (with " + string.Join("; ", labels) + ")"
       }
-      def look(rest : list[string * ProofFact], before : list[string * ProofFact]) : option[string * ProofFact * list[string * ProofFact]]
+      def look(rest : list[string * ProofFact], before : list[string * ProofFact], kept : list[string * ProofFact]) : option[string * ProofFact * list[string * ProofFact]]
       {
         match (rest)
         {
           | [] => None()
           | ((label, ProofFact.Or(left, right)) as choice) :: after =>
-            def others = before.Rev() + after;
+            def others = before.Rev() + after + kept;
             def first = impossible(left);
             if (first != null)
             {
@@ -919,12 +958,40 @@ internal module ProofSolver
                           + reasons(second) + ", so " + left.ToString() + ".");
                 Some((label, left, others))
               }
-              else look(after, choice :: before)
+              else look(after, choice :: before, kept)
             }
-          | choice :: after => look(after, choice :: before)
+          | choice :: after => look(after, choice :: before, kept)
         }
       }
-      look(choices, [])
+      def last = Open;
+      unless (choices.IsEmpty) note();
+      // (the values that fit the most of what is left)
+      def lead() : void
+      {
+        mutable most = -1;
+        guide = null;
+        for (mutable k = examples.Count - 1; k >= 0 && most < choices.Length; k--)
+        {
+          def fit = choices.Filter((_, choice) => Holds(choice, examples[k]) is Some(true)).Length;
+          when (fit > most) { most = fit; guide = examples[k] }
+        }
+        when (guide != null && most == choices.Length && SCG.List(guide.Keys).TrueForAll(n => !n.Contains("[") && !n.Contains("·"))) Met = guide
+      }
+      lead();
+      // (a trial leads with values of its own)
+      def (open, kept) = (Broken(choices), Kept(choices));
+      def found = if (Met != null) (None() : option[string * ProofFact * list[string * ProofFact]]) else look(open, [], kept);
+      when (found.IsNone && Met == null) lead();
+      Open = last;
+      found
+    }
+    /// Whether a bound is about plain names only, which nothing but the bounds says anything of.
+    static Plain(bound : Bound) : bool { SCG.List(bound.Coefficients.Keys).TrueForAll(n => !n.Contains("[") && !n.Contains("·")) }
+    static Within(bound : Bound, values : SCG.Dictionary[string, BigInteger]) : bool
+    {
+      mutable total = BigInteger.Zero;
+      foreach (pair in bound.Coefficients) { mutable v; when (values.TryGetValue(pair.Key, out v)) total += pair.Value * v }
+      total <= bound.Limit
     }
 
     /// The opposite of a fact, pushed inside.
@@ -1186,23 +1253,26 @@ internal module ProofSolver
       while (found == null && !givenUp)
       {
         // the name with the fewest pairs to combine
-        def names = SCG.SortedSet(System.StringComparer.Ordinal);
-        foreach (b in current) foreach (name in b.Coefficients.Keys) _ = names.Add(name);
+        def names = SCG.Dictionary.[string, int](System.StringComparer.Ordinal);
+        def (above, below) = (SCG.List.[long](), SCG.List.[long]());
+        foreach (b in current)
+          foreach (pair in b.Coefficients)
+          {
+            mutable at;
+            unless (names.TryGetValue(pair.Key, out at)) { at = above.Count; names[pair.Key] = at; above.Add(0L); below.Add(0L) }
+            if (pair.Value.Sign > 0) above[at] = above[at] + 1L else below[at] = below[at] + 1L
+          }
         if (names.Count == 0) { givenUp = true; complete = true }
         else
         {
           mutable best : string = null;
           mutable bestCost = long.MaxValue;
-          foreach (name in names)
+          // (of several that cost the same, the first by name)
+          foreach (pair in names)
           {
-            mutable up = 0L; mutable down = 0L;
-            foreach (b in current)
-            {
-              mutable c;
-              when (b.Coefficients.TryGetValue(name, out c)) { if (c.Sign > 0) up += 1 else down += 1 }
-            }
+            def (up, down) = (above[pair.Value], below[pair.Value]);
             def cost = up * down - up - down;
-            when (cost < bestCost) { bestCost = cost; best = name }
+            when (cost < bestCost || cost == bestCost && string.CompareOrdinal(pair.Key, best) < 0) { bestCost = cost; best = pair.Key }
           }
           layers.Add((best, SCG.List(current)));
           def next = SCG.List();
@@ -1236,7 +1306,7 @@ internal module ProofSolver
           def kept = SCG.Dictionary();
           foreach (b in next)
           {
-            def key = b.ToString().Split(" <= ")[0];
+            def key = b.Sum;
             mutable other;
             when (!kept.TryGetValue(key, out other) || b.Limit < other.Limit) kept[key] = b;
           }

@@ -1719,6 +1719,48 @@ the error would say that `total` may be changed by the call to `Note`, and at wh
 can see here: a method a subclass can override, a function passed in, a library method that may call
 back. After those every field is unknown, and the error says which call it was and why.
 
+A claim can call functions, and a result is known from the code that gave it, without an `ensures`:
+
+```nemerle
+class Shelf
+{
+  public mutable books : int;
+  public IsFull() : bool { books >= 10 }
+}
+module Library
+{
+  Clamp(n : int) : int { if (n < 0) 0 else if (n > 9) 9 else n }
+
+  public Fill(shelf : Shelf, wanted : int, days : array[int]) : void
+  {
+    def n = Clamp(wanted);
+    fact { n >= 0 && n <= 9 }
+    when (shelf != null)
+    {
+      shelf.books = n;
+      fact { !shelf.IsFull() }
+    }
+    when (days != null && days.Length > 1)
+    {
+      days[0] = n;
+      days[1] = 7;
+      fact { days[0] == n && days[1] == 7 }
+    }
+  }
+}
+Library.Fill(Shelf(), 40, array[0, 0]);
+System.Console.WriteLine("filled");
+```
+
+```text
+filled
+```
+
+A function in a claim may only look: one that may change what the claim is about, may stop with an
+exception there, or can be overridden is an error that names it. Two variables may hold one object, so
+a write through one makes the same field of the other unknown, unless they are known to be the same.
+The same goes for arrays.
+
 Threads are part of this. The automatic lock is let go at a call, so a class's fact must
 hold again by then, and another thread never sees it broken. A proof that needs a field
 to stay as it is during a call says so in the method's summary. That is an error, a logic

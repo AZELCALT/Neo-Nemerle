@@ -101,7 +101,7 @@ GEO = 'space Pascal\n{\n  unit ClampUnit;\n  interface\n    function Clamp(x : i
 USE = 'using clampunit;\nproperty { clampunit.Clamp(x) <= %d }\nSystem.Console.WriteLine(clampunit.Clamp(40));\n'
 (work / 'clampunit.n').write_text(GEO)
 for name, text, at, message in [('fact', BANK % 'if n > 0 then total := total + n', None, None), ('factbroken', BANK % 'total := total + n', '8:', "may break the fact `total >= 0'"),
-                                ('property', USE % 10, None, None), ('propertyfalse', USE % 9, '2:', 'it is false for x = 11')]:
+                                ('property', USE % 10, None, None), ('propertyfalse', USE % 9, '2:', 'it is false for x = 10')]:
     source = work / ('claim_' + name + '.n')
     source.write_text(text)
     r = ncc('-r:pascal.dll', source.name, '-out:claim_' + name + '.exe', '-launcher-')
