@@ -1787,6 +1787,49 @@ Register.Enter(Names([1, 2]), 3);
 System.Console.WriteLine("entered");
 ```
 
+A fact knows which option of its variant a value is, and what that option holds:
+
+```nemerle
+using Nemerle.Assertions;
+using Nemerle.Imperative;
+
+variant Shape
+{
+  | Circle { r : int }
+  | Square { side : int }
+  | Empty
+
+  public Same(other : Shape) : bool
+  {
+    match ((this, other))
+    {
+      | (Circle(a), Circle(b)) | (Square(a), Square(b)) => a == b
+      | (Empty, Empty) => true
+      | _ => false
+    }
+  }
+}
+
+class Drawing
+{
+  public Check(s : Shape) : void
+  {
+    def one = Shape.Circle(4);
+    fact { one.Same(Shape.Circle(4)) && !one.Same(Shape.Empty()) }
+    match (s)
+    {
+      | Circle(r) when r > 2 => fact { s != null && !s.Same(Shape.Circle(1)) }
+      | _ => ()
+    }
+  }
+}
+
+Drawing().Check(Shape.Circle(5));
+```
+
+A `match` that names every option and has no `_` stops on `null`, so a claim that
+needs one is refused while the value may be `null`.
+
 ```text
 entered
 ```
