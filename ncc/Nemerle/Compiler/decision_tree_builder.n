@@ -271,53 +271,64 @@ using Nemerle.Compiler.Utility;
       
       mutable is_not : list [Con];
       
+      // the variant option or the literal it is, when that is known
       mutable is_con : Con;
+      // the types it is known to have: a value has many (its class, the classes above it, interfaces)
+      mutable types : list [FixedType];
       mutable args : list [Skeleton];
       
 
       /** The head of the matched term is [con].  */
       public AddPositive (con : Con) : void
       {
-        assert(is_con == null);
-        is_con = con;
-        args = [];
-        is_not = null;
+        match (con) {
+          | Type (ti) => types ::= ti
+          | _ =>
+            assert(is_con == null);
+            is_con = con
+        }
       }
 
 
       /** The head of the matched term is not [con].  */
       public AddNegative (con : Con) : void
       {
-        assert(is_con == null);
         assert(! is_not.Contains (con));
         is_not = con :: is_not;
       }
       
 
-      /** Check if the head of the term is [con] (for sure).  */
-      public IsIt (con : Con) : bool
+      /** Check if the head of the term is [con] (for sure).  [ty] is the type the matched value is declared with.  */
+      public IsIt (con : Con, ty : TypeVar) : bool
       {
-        if (is_con == null)
-          if (is_not is [] && con.Span != 1 || is_not.Contains (con))
-            false
-          else {
-            def span = 
-              if (con is Con.Lit (Nemerle.Compiler.AST.Literal.Null))
-                 is_not.Head.Span;
-              else 
-                 con.Span;
-            if (is_not.Length + 1 == span) {
-              AddPositive (con);
-              true
-            } else false
-          }
-        else
-          match ((is_con, con)) {
-            | (Variant, _)
-            | (Lit, _) => is_con.Equals (con)
-            | (Type (ti1), Type (ti2)) => ti1.TryRequire (ti2)
-            | _ => false
-          }
+        match (con) {
+          | _ when is_not.Contains (con) => false
+          | Type (ti) =>
+            types.Exists (known => known.TryRequire (ti))
+            || match (is_con) {
+              | Variant (chosen) => Above (chosen, ti) is Some (true)
+              | _ => false
+            }
+          | _ when is_con != null => is_con.Equals (con)
+          // (all the others are ruled out)
+          | _ =>
+            def others = is_not.Filter (c => ! (c is Con.Type));
+            if (others is [] && con.Span != 1)
+              false
+            else {
+              def span = 
+                if (con is Con.Lit (Nemerle.Compiler.AST.Literal.Null))
+                   others.Head.Span;
+                else 
+                   con.Span;
+              // (what has a type is not null)
+              def null_too = types is _ :: _ && con is Con.Variant && !others.Contains (Con.Lit (Nemerle.Compiler.AST.Literal.Null ()));
+              if (others.Length + (if (null_too) 2 else 1) == span && Closed (con :: others, ty)) {
+                AddPositive (con);
+                true
+              } else false
+            }
+        }
       }
       
 
@@ -325,30 +336,80 @@ using Nemerle.Compiler.Utility;
           confident it is something else).  */
       public CanBe (con : Con) : bool
       {
-        if (is_con == null)
-          ! is_not.Contains (con)
-        else
-          match ((is_con, con)) {
-            | (Variant, _)
-            | (Lit, _) => is_con.Equals (con)
-            | (Type (ti1), Type (ti2)) => ti1.TryRequire (ti2)
-            | _ => false
-          }
+        match (con) {
+          | _ when is_not.Contains (con) => false
+          | Type (ti) =>
+            types.ForAll (known => ! Apart (known, ti))
+            && match (is_con) {
+              | null => true
+              | Variant (chosen) => ! (Above (chosen, ti) is Some (false))
+              | Lit (Nemerle.Compiler.AST.Literal.Null) => false
+              | _ => true
+            }
+          | _ when is_con != null => is_con.Equals (con)
+          | Variant (chosen) => types.ForAll (known => ! (Above (chosen, known) is Some (false)))
+          | Lit (Nemerle.Compiler.AST.Literal.Null) => types is []
+          | _ => true
+        }
+      }
+
+
+      /** Whether a value of type [ty] is one of the options these are about: an [object] that is none of them may be
+          anything else.  */
+      static Closed (cons : list [Con], ty : TypeVar) : bool
+      {
+        match (cons.Find (c => c is Con.Variant)) {
+          | Some (Variant (chosen)) =>
+            match (ty.Fix ()) {
+              | FixedType.Class (tc, _) => tc.Equals (chosen) || chosen.HasSuperType (tc) && tc.GetTydecl () is TypeDeclaration.Variant
+              | _ => true
+            }
+          | _ => true
+        }
+      }
+
+
+      /** Whether every value of a variant option has type [ti], when that is known.  */
+      static Above (variant_option : TypeInfo, ti : FixedType) : option [bool]
+      {
+        match (ti) {
+          | FixedType.Class (tc, args) =>
+            if (variant_option.Equals (tc) || variant_option.HasSuperType (tc))
+              // (which arguments it has is not known here)
+              if (args is []) Some (true) else None ()
+            else Some (false)
+          | _ => None ()
+        }
+      }
+
+
+      /** Whether no value has both these types, for sure.  */
+      static Apart (first : FixedType, second : FixedType) : bool
+      {
+        match ((first, second)) {
+          | (FixedType.Class (a, _), FixedType.Class (b, _)) =>
+            def closed (tc) { ! tc.IsInterface && (tc.IsSealed || tc.IsValueType) }
+            ! a.Equals (b) && ! a.HasSuperType (b) && ! b.HasSuperType (a)
+            // (a class below one of them may implement the other)
+            && (! a.IsInterface && ! b.IsInterface || closed (a) || closed (b))
+          | _ => false
+        }
       }
       
 
       /** Store the state of the current node.  */
-      public Save () : list [Con] * Con * list [Skeleton]
+      public Save () : list [Con] * Con * list [FixedType] * list [Skeleton]
       {
-        (is_not, is_con, args)
+        (is_not, is_con, types, args)
       }
       
 
       /** Restore the state of the current node.  */
-      public Restore (is_not : list [Con], is_con : Con, args : list [Skeleton]) : void
+      public Restore (is_not : list [Con], is_con : Con, types : list [FixedType], args : list [Skeleton]) : void
       {
         this.is_not = is_not;
         this.is_con = is_con;
+        this.types = types;
         this.args = args;
       }
 
@@ -356,6 +417,8 @@ using Nemerle.Compiler.Utility;
       {
         field = f;
         is_not = [];
+        types = [];
+        args = [];
       }
       
       
@@ -369,12 +432,6 @@ using Nemerle.Compiler.Utility;
       /** Return a child named [fld] of the term represented by [this].  */
       public Select (fld : IMember) : Skeleton
       {
-        when (is_con == null) {
-          is_con = Con.Unspecified ();
-          is_not = null;
-          args = [];
-        }
-
         match (args.Find (fun (td) { td.field.Equals (fld) })) {
           | Some (td) => td
           | None =>
@@ -386,10 +443,7 @@ using Nemerle.Compiler.Utility;
 
       public override ToString () : string
       {
-        if (is_con == null)
-          $ "Neg($is_not)"
-        else
-          $ "Pos($is_con($args))"
+        $ "$is_con : $types, not $is_not ($args)"
       }
     }
 
@@ -629,7 +683,7 @@ using Nemerle.Compiler.Utility;
                
                All the skeleton building is done in this function.  */
             def check_if (con, rest) {
-              def positive = skel.IsIt (con);
+              def positive = skel.IsIt (con, pat.Type);
               def negative = !skel.CanBe (con);
               
               //Message.Debug ($ "check if: $con, $rest, $positive, $negative");

@@ -45,6 +45,11 @@ Open edges of the current design are listed in [doc/GAPS.md](doc/GAPS.md).
   the migration has been removed.
 - CodeDOM support writes each `CodeNamespace` to its own file module.
 
+### Fixed: `match` skipped cases that fit
+- After a case that tests a type and has a guard (`| _ is Shape when g`), a later case for a narrower type or another
+  interface (`| _ is Circle`) was never tried; and a value of a wider type (`object`) that is none of a variant's
+  options was taken for the last one or for `null`. Both are as old as the original compiler.
+
 ### Nitra in the language
 - Nitra (runtime, grammar, compiler) is integrated and built from source in `native-nitra/`. Its sources are file
   modules too, one file per namespace; the moved names are listed in `native-nitra/NITRA-SYMBOLS.json`.
