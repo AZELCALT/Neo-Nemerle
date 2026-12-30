@@ -1761,6 +1761,36 @@ exception there, or can be overridden is an error that names it. Two variables m
 a write through one makes the same field of the other unknown, unless they are known to be the same.
 The same goes for arrays.
 
+What a constructor gives a new object is known in the same way, and so is what `Exists`, `ForAll`, `Filter`
+and `Contains` say about a list, whatever is in it:
+
+```nemerle
+class Names
+{
+  public Ids : list[int];
+  public this(ids : list[int]) { Ids = ids }
+  public Has(id : int) : bool { Ids.Exists(known => known == id) }
+  public Add(id : int) : Names { if (Has(id)) this else Names(id :: Ids) }
+}
+module Register
+{
+  public Enter(names : Names, id : int) : void
+  {
+    when (names != null && names.Ids != null)
+    {
+      def more = names.Add(id);
+      fact { more.Has(id) }
+    }
+  }
+}
+Register.Enter(Names([1, 2]), 3);
+System.Console.WriteLine("entered");
+```
+
+```text
+entered
+```
+
 Threads are part of this. The automatic lock is let go at a call, so a class's fact must
 hold again by then, and another thread never sees it broken. A proof that needs a field
 to stay as it is during a call says so in the method's summary. That is an error, a logic
