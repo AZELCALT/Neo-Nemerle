@@ -137,6 +137,66 @@ for (name, source, options, want), (code, text) in zip(CASES, results):
     if not ok:
         failed.append(name); print(text[-1500:])
 
+# One object under two names: `def k = c', what a method returns, a choice, a static field. A race through the second
+# name is the same race; two objects, a new object, another field or one thread are not. Same answers with -parallel.
+BOX = '''using System.Threading;
+class Counter { public mutable N : int; public mutable M : int; }
+class Box { public mutable c : Counter = Counter(); public mutable d : Counter = Counter(); public static mutable S : Counter = Counter();
+  public Get() : Counter { c } public Pick(b : bool) : Counter { if (b) c else d } public Fresh() : Counter { Counter() } public Log() : void { System.Console.Write("") }
+  public static Do(b : Box, k : Counter) : void { when (k.N < 10) { b.Log(); k.N = k.N + 1 } }
+    '''
+def boxed(methods, first='Bump()', second=None):
+    return BOX + methods + ' }\nmodule M { public Main() : void { def b = Box(); def t = Thread(() => b.' + first + '); def u = Thread(() => b.' + (second or first) + '); t.Start(); u.Start(); t.Join(); u.Join(); } }\n'
+USED = 'when (k.N < 10) { Log(); k.N = k.N + 1 }'
+SECOND_NAME = {
+    'direct': boxed('public Bump() : void { when (c.N < 10) { Log(); c.N = c.N + 1 } }'),
+    'callee': boxed('public Bump() : void { Do(this, c) }'),
+    'local': boxed('public Bump() : void { def k = c; ' + USED + ' }'),
+    'mixed': boxed('public Bump() : void { def k = c; when (c.N < 10) { Log(); k.N = 5 } }'),
+    'mixed-back': boxed('public Bump() : void { def k = c; when (k.N < 10) { Log(); c.N = 5 } }'),
+    'getter': boxed('public Bump() : void { def k = Get(); ' + USED + ' }'),
+    'callee-get': boxed('public Bump() : void { Do(this, Get()) }'),
+    'pick': boxed('public Bump() : void { def k = Pick(true); ' + USED + ' }'),
+    'choice': boxed('public Bump() : void { def k = if (d.N == 0) c else d; ' + USED + ' }'),
+    'two-names': boxed('public Bump() : void { def j = c; def k = j; ' + USED + ' }'),
+    'mutable-name': boxed('public Bump() : void { mutable k = d; k = c; ' + USED + ' }'),
+    'static': boxed('public Bump() : void { def k = S; ' + USED + ' }'),
+    'other-writes-by-name': boxed('public Bump() : void { when (c.N < 10) { Log(); c.N = c.N + 1 } } public Put() : void { def k = Get(); k.N = 3 }', 'Bump()', 'Put()'),
+    'stored-before': boxed('public Bump() : void { d = c; def k = d; ' + USED + ' }'),
+}
+SECOND_NAME_QUIET = {
+    'fresh': boxed('public Bump() : void { def k = Counter(); ' + USED + ' }'),
+    'fresh-call': boxed('public Bump() : void { def k = Fresh(); ' + USED + ' }'),
+    'other-field': boxed('public Bump() : void { def k = c; ' + USED + ' } public Put() : void { def k = c; k.M = 3 }', 'Bump()', 'Put()'),
+    'other-object': boxed('public Bump() : void { def k = c; ' + USED + ' } public Put() : void { def k = d; k.N = 3 }', 'Bump()', 'Put()'),
+    'only-reads': boxed('public Bump() : void { def k = c; ' + USED + ' } public Look() : void { def k = c; _ = k.N }', 'Bump()', 'Look()'),
+    'locked': boxed('public Bump() : void { lock (this) { def k = c; ' + USED + ' } }'),
+    'no-call-between': boxed('public Bump() : void { def k = c; when (k.N < 10) k.N = k.N + 1 }'),
+    'one-thread': BOX + 'public Bump() : void { def k = c; ' + USED + ' } }\nmodule M { public Main() : void { def b = Box(); b.Bump(); b.Bump(); } }\n',
+    'two-boxes': BOX + 'public Bump() : void { def k = c; ' + USED + ' } }\nmodule M { public Main() : void { def a = Box(); def b = Box(); def t = Thread(() => a.Bump()); def u = Thread(() => b.Bump()); t.Start(); u.Start(); t.Join(); u.Join(); } }\n',
+}
+def second_name(case):
+    name, source, options = case
+    return compile('second-name-' + name + ('-parallel' if options else ''), source, options)
+named = [(name, source, options) for cases in (SECOND_NAME, SECOND_NAME_QUIET) for name, source in cases.items() for options in ([], ['-parallel'])]
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    for (name, source, options), (code, text) in zip(named, pool.map(second_name, named)):
+        ok = code != 0 and 'logic race' in text if name in SECOND_NAME else code == 0 and 'logic race' not in text
+        label = 'second-name-' + name + ('-parallel' if options else '')
+        print(('PASS: ' if ok else 'FAIL: ') + label, flush=True)
+        if not ok:
+            failed.append(label); print(text[-1500:])
+# (and when the class is in a DLL: its summaries name the object, not the local that held it)
+(work / 'boxes.n').write_text(BOX.replace('class ', 'public class ') + ' public Bump() : void { def k = Get(); ' + USED + ' }\n public Calm() : void { def k = Counter(); ' + USED + ' } }\n')
+r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(work / 'boxes.n'), '-target:library', '-out:' + str(work / 'boxes.dll'),
+                    '-target-references:' + str(tc / 'references'), '-no-color'], capture_output=True, text=True, timeout=300, cwd=work)
+for name, call, want in [('second-name-from-a-dll', 'Bump', True), ('second-name-from-a-dll-quiet', 'Calm', False)]:
+    code, text = compile(name, 'using boxes;\nRun() : void { def b = Box(); def go() : void { b.' + call + '() } ' + TWO.format('go', 'go') + ' }\nRun();\n', ['-r:' + str(work / 'boxes.dll')])
+    ok = r.returncode == 0 and (code != 0 and 'logic race' in text if want else code == 0)
+    print(('PASS: ' if ok else 'FAIL: ') + name, flush=True)
+    if not ok:
+        failed.append(name); print((r.stdout + r.stderr)[-800:]); print(text[-1500:])
+
 # (a library's summary travels in its DLL: a caller in another compile is checked with it)
 lib = work / 'bank.n'
 lib.write_text(PRE.replace('Log(', 'public Log(') .replace('class Account', 'public class Account') + TAKE + '\n')

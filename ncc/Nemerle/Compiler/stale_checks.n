@@ -95,6 +95,10 @@ internal module StaleChecks
     // (every local too, for the threads that a method called here leaves running)
     def whole = Analysis(method.DeclaringType, parameters, summary, SCG.Dictionary());
     whole.Locals = true;
+    mutable flow : Nemerle.Compiler.alias_origins.AliasFlow = null;
+    def aliases() : Nemerle.Compiler.alias_origins.AliasFlow
+    { when (flow == null) flow = Nemerle.Compiler.borrow_holders.BorrowHolders.OpenFlow(body); flow }
+    whole.Aliases = aliases;
     whole.Run(body);
     lock (store) store.Summaries[FullName(method)] = summary;
     // (functions handed to a thread starter, and the code around them)
@@ -192,6 +196,7 @@ internal module StaleChecks
     // (the code around them runs at the same time only from the first start on)
     def around = Analysis(method.DeclaringType, roots, outer, functions);
     around.Waiting = true;
+    around.Aliases = aliases;
     around.Outer = true;
     around.Run(body);
     group.Add(outer);
@@ -202,7 +207,9 @@ internal module StaleChecks
       {
         | FunBody.Typed(inner) =>
           def unit = Unit(if (pair.Key.Name.StartsWith("_N_")) "the function started at line " + pair.Key.Location.Line.ToString() else "`" + pair.Key.Name + "'", pair.Value, inner);
-          Analysis(method.DeclaringType, roots, unit, functions).Run(inner);
+          def started_ = Analysis(method.DeclaringType, roots, unit, functions);
+          started_.Aliases = aliases;
+          started_.Run(inner);
           group.Add(unit)
         | _ => ()
       }
@@ -243,6 +250,10 @@ internal module StaleChecks
         def summary = Summary.Decode(manager.Incremental.PreviousRaces(m));
         when (summary != null) { summary.Method = m; store.Summaries[FullName(m)] = summary }
       }
+    // (a name for an object another path reaches is that path too)
+    def holders = Nemerle.Compiler.borrow_holders.BorrowHolders.For(manager);
+    foreach (summary in store.Summaries.Values) when (summary != null) { summary.Spell(holders); foreach (unit in summary.Own) unit.Spell(holders) }
+    foreach ((_, _, group) in store.Groups) foreach (unit in group) unit.Spell(holders);
     // (a method writes and relies on what its callees write and rely on through the arguments it gives them)
     mutable changed = true;
     mutable rounds = 0;
@@ -336,7 +347,7 @@ internal module StaleChecks
     foreach (other in group)
       when (!ReferenceEquals(other, unit) || unit.Count > 1)
         foreach ((key, at) in other.Writes)
-          when (key == rely.Key && !writers.Exists((w, _) => ReferenceEquals(w, other))) writers.Add((other, at));
+          when (key == rely.Key && !IsAlias(key) && !writers.Exists((w, _) => ReferenceEquals(w, other))) writers.Add((other, at));
     match (Nemerle.Collections.NList.FromArray(writers.ToArray()))
     {
       | (other, at) :: _ =>
@@ -366,10 +377,59 @@ internal module StaleChecks
   }
 
   /// What a path says after the type a static field belongs to.
-  static Local(key : string) : string { if (IsStatic(key) || IsLocal(key)) key.Substring(key.IndexOf("::") + 2) else key }
+  static Local(key : string) : string { if (IsStatic(key) || IsLocal(key) || IsAlias(key)) key.Substring(key.IndexOf("::") + 2) else key }
 
   /// A local of the method, which nobody outside it can name (`local:', its number, `::' and its name).
   internal IsLocal(key : string) : bool { key.StartsWith("local:", System.StringComparison.Ordinal) }
+
+  /// A name in the code for objects that other paths reach (`alias:', a number, `::' and the name): what it says is said
+  /// again of each of those (Effects.Spell), and of nothing else.
+  internal IsAlias(key : string) : bool { key.StartsWith("alias:", System.StringComparison.Ordinal) }
+
+  /// A path's first part, with the number a local has, and the rest.
+  internal Head(key : string) : string * string
+  {
+    def from = if (IsStatic(key) || IsLocal(key) || IsAlias(key)) key.IndexOf("::") + 2 else 0;
+    def dot = key.IndexOf('.', from);
+    if (dot < 0) (key, "") else (key.Substring(0, dot), key.Substring(dot))
+  }
+
+  /// An object a name may be: a path of the method's own, or (with a callee) what a call gives, `Tail' further on.
+  internal sealed class Meant
+  {
+    public Path : string;
+    public Callee : IMethod;
+    public On : list[Meant];
+    public Given : list[list[Meant]];
+    public Tail : string;
+    public this(path : string, callee : IMethod, on : list[Meant], given : list[list[Meant]], tail : string)
+    { Path = path; Callee = callee; On = on; Given = given; Tail = tail }
+
+    public Text : string
+    { get { if (Callee == null) Path + Tail else FullName(Callee) + "(" + string.Join(",", On.Map(m => m.Text).ToArray()) + ";" + string.Join(";", Given.Map(g => string.Join(",", g.Map(m => m.Text).ToArray())).ToArray()) + ")" + Tail } }
+
+    /// The paths it is, by what the callees' alias summaries say they give.
+    public Paths(holders : Nemerle.Compiler.borrow_holders.BorrowHolders, depth : int) : list[string]
+    {
+      if (Callee == null) [Path + Tail]
+      else if (depth > 4) []
+      else match (holders.Solved(Callee))
+      {
+        | null => []
+        | summary =>
+          def found = SCG.List();
+          foreach (path in summary.Results)
+          {
+            def (head, tail) = Head(path);
+            mutable at = 0;
+            def from = if (head == "t") On else if (head.StartsWith("p") && int.TryParse(head.Substring(1), out at) && at < Given.Length) Given.Nth(at) else [];
+            unless (path.Contains("["))
+              foreach (one in from) foreach (p in one.Paths(holders, depth + 1)) when (found.Count < 8 && !found.Contains(p + tail + Tail)) found.Add(p + tail + Tail)
+          }
+          Nemerle.Collections.NList.FromArray(found.ToArray())
+      }
+    }
+  }
 
   internal Root(key : string) : string { Local(key).Split('.')[0] }
 
@@ -414,6 +474,46 @@ internal module StaleChecks
     public Last : SCG.Dictionary[string, int] = SCG.Dictionary();
     written : SCG.HashSet[string] = SCG.HashSet();
     relied : SCG.Dictionary[string, Rely] = SCG.Dictionary();
+
+    /// What each name in the code that is not itself a path from outside may be.
+    public Names : SCG.Dictionary[string, list[Meant]] = SCG.Dictionary();
+
+    /// Says again of the objects such names are what was said of the names, once the callees are known.
+    public Spell(holders : Nemerle.Compiler.borrow_holders.BorrowHolders) : void
+    {
+      when (Names.Count > 0)
+      {
+        def known = SCG.Dictionary();
+        foreach (pair in Names)
+        {
+          def paths = SCG.List();
+          foreach (m in pair.Value) foreach (p in m.Paths(holders, 0)) when (paths.Count < 8 && !paths.Contains(p)) paths.Add(p);
+          known[pair.Key] = paths
+        }
+        Names.Clear();
+        def again(key : string) : list[string]
+        {
+          mutable paths;
+          def (head, tail) = Head(key);
+          if (known.TryGetValue(head, out paths)) Nemerle.Collections.NList.FromArray(paths.ConvertAll(p => p + tail).ToArray()) else []
+        }
+        def wasNow = Now;
+        foreach ((key, at) in Writes.ToArray())
+          foreach (path in again(key)) { mutable last; when (Last.TryGetValue(key, out last)) Now = last; _ = AddWrite(path, at) }
+        foreach (rely in Relies.ToArray())
+          foreach (path in again(rely.Key)) { Now = rely.Order; _ = AddRely(Rely(path, rely.Text, rely.At)) }
+        Now = wasNow;
+        foreach (call in Calls.ToArray())
+          for (mutable i = 0; i < call.Arguments.Count; i++)
+            when (call.Arguments[i] != null)
+              foreach (path in again(call.Arguments[i]))
+              {
+                def given = SCG.List(call.Arguments);
+                given[i] = path;
+                Calls.Add(Passing(call.Callee, call.Method, call.CalleeName, given, call.OnObject, call.At, call.Order))
+              }
+      }
+    }
 
     public AddWrite(key : string, at : Location) : bool
     {
@@ -745,6 +845,35 @@ internal module StaleChecks
       }
     }
 
+    /// A local's own path; what else it may be is noted beside it.
+    Also(node : TExpr, decl : LocalValue) : string
+    {
+      def key = Named(decl);
+      unless (Aliases == null || key == "this" || into.Names.ContainsKey(key) || node.Type.Fix().IsValueType)
+      {
+        def others = Means(Aliases().Refers(node), 0).Filter(m => m.Callee != null || m.Path != key);
+        into.Names[key] = others
+      }
+      key
+    }
+
+    /// Whether two paths may be one: the same, or names of the same object.
+    Same(a : string, b : string) : bool
+    {
+      a == b || into.Names.Count > 0 &&
+      {
+        def all(key : string) : SCG.HashSet[string]
+        {
+          def (head, tail) = Head(key);
+          def texts = SCG.HashSet([key]);
+          mutable means;
+          when (into.Names.TryGetValue(head, out means)) foreach (m in means) _ = texts.Add(m.Text + tail);
+          texts
+        }
+        all(a).Overlaps(all(b))
+      }
+    }
+
     static Automatic(p : IProperty) : IField
     {
       match (p.GetGetter()) { | b is MethodBuilder when b.AutoField != null && b.AutoField.IsMutable => b.AutoField | _ => null }
@@ -754,12 +883,67 @@ internal module StaleChecks
     {
       match (Plain(node))
       {
-        | TExpr.LocalRef(decl) when Knows(decl) => Named(decl)
+        | TExpr.LocalRef(decl) when Knows(decl) => Also(node, decl)
         | TExpr.This => "this"
         | TExpr.StaticRef(_, field is IField, _) => OfStatic(field)
         | TExpr.FieldMember(obj, field) => def root = Path(obj); if (root == null) null else root + "." + field.Name
+        | TExpr.LocalRef(decl) when !(decl.ValKind is LocalValue.Kind.Function) => Alias(node, decl.Name)
+        | TExpr.Call(func, _, _) as call when Called(func) != null && !Called(func).IsConstructor => Alias(call, Nice(Called(func)) + "()")
+        | TExpr.PropertyMember(_, p) as get => Alias(get, p.Name)
+        | TExpr.If | TExpr.Match => Alias(node, "a value")
         | _ => null
       }
+    }
+
+    /// The alias tracing's answer for this method (AliasFlow), worked out when first asked for.
+    public mutable Aliases : void -> Nemerle.Compiler.alias_origins.AliasFlow;
+    aliased : SCG.Dictionary[string, string] = SCG.Dictionary();
+
+    /// The name for an object that the code reaches by a local or a call, when it may be one that a path from outside
+    /// reaches; null when nothing is known to be.
+    Alias(node : TExpr, name : string) : string
+    {
+      if (Aliases == null || node.Type.Fix().IsValueType) null
+      else
+      {
+        def means = Means(Aliases().Refers(node), 0);
+        if (means.IsEmpty) null
+        else
+        {
+          // (one name for the same objects, however often the code asks)
+          def texts = SCG.List(means.Map(m => m.Text)); texts.Sort(string.CompareOrdinal);
+          def text = string.Join("|", texts);
+          mutable key;
+          unless (aliased.TryGetValue(text, out key)) { key = "alias:" + into.Names.Count.ToString() + "::" + name; aliased[text] = key; into.Names[key] = means }
+          key
+        }
+      }
+    }
+
+    /// The paths behind the objects of the flow. Not one whose place this code gives another object: the name may be
+    /// what was there before (`def old = this.list; this.list = List()').
+    Means(items : SCG.IEnumerable[string], depth : int) : list[Meant]
+    {
+      def flow = Aliases();
+      mutable found = [];
+      foreach (item in items)
+      {
+        def (head, tail) = Head(item);
+        def number = { mutable n; if (int.TryParse(head.Substring(1), out n)) n else -1 };
+        def moved = tail != "" && { mutable part = item; mutable hit = false; while (!hit && part.Contains(".")) { hit = flow.Stored.ContainsKey(part); part = part.Substring(0, part.LastIndexOf('.')) } hit };
+        unless (moved || tail.Contains("["))
+          match (head[0])
+          {
+            | 't' => found ::= Meant("this", null, [], [], tail)
+            | 's' when number >= 0 => found ::= Meant(OfStatic(flow.Statics[number]), null, [], [], tail)
+            | 'l' => def decl = flow.Locals[head]; when (roots.Contains(decl)) found ::= Meant(Named(decl), null, [], [], tail)
+            | 'c' when number >= 0 && depth < 3 =>
+              def (callee, on, given) = flow.Calls[number];
+              found ::= Meant(null, callee, Means(on, depth + 1), given.Map(g => Means(g, depth + 1)), tail)
+            | _ => ()
+          }
+      }
+      found
     }
 
     /// A call that lets the lock go; `obj' is what it is called on.
@@ -791,7 +975,7 @@ internal module StaleChecks
       when (Waiting) return;
       _ = into.AddWrite(key, at);
       when (locked > 0) return;
-      match (checks.Find((k, s, _) => k == key && s < segment))
+      match (checks.Find((k, s, _) => s < segment && Same(k, key)))
       {
         | Some((_, s, seen)) =>
           def (name, callAt) = calls[s + 1];
@@ -799,7 +983,7 @@ internal module StaleChecks
                                 + at.Line.ToString() + ", but the call to `" + name + "' at line " + callAt.Line.ToString()
                                 + " in between lets the automatic lock go", at))
         | _ =>
-          match (Nemerle.Collections.NList.FromArray(sources.ToArray()).Find((k, s, _) => k == key && s < segment))
+          match (Nemerle.Collections.NList.FromArray(sources.ToArray()).Find((k, s, _) => s < segment && Same(k, key)))
           {
             | Some((_, s, seen)) =>
               def (name, callAt) = calls[s + 1];

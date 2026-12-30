@@ -910,7 +910,9 @@ When one of them writes that storage, it is a *logic race*. It is not a data
 race, since each access is locked, but the operation as a whole is not. A logic
 race is an error by default; `-logic-races:warning` makes it a warning and
 `-logic-races:off` turns the check off. An explicit `lock` around the operation,
-or storage that nothing else writes, keeps it quiet. A thread that a method starts and
+or storage that nothing else writes, keeps it quiet. One object under two names is one
+object: after `def k = account` or `def k = Find()`, a race through `k` is found as well.
+A thread that a method starts and
 does not wait for is held against what its callers do afterwards, until one of them waits
 (`Join`, `Wait` and the like). Explicit locks use the same object monitors. The lock is
 kept over an operator, `Math`, the length and comparison of strings, and a class's use of
