@@ -49,6 +49,8 @@ Open edges of the current design are listed in [doc/GAPS.md](doc/GAPS.md).
 - After a case that tests a type and has a guard (`| _ is Shape when g`), a later case for a narrower type or another
   interface (`| _ is Circle`) was never tried; and a value of a wider type (`object`) that is none of a variant's
   options was taken for the last one or for `null`. Both are as old as the original compiler.
+- A case reached from two places whose guard tests a type or holds another `match` stopped the build with
+  "Label defined multiple times". An emitter failure now names the method it was in.
 
 ### Nitra in the language
 - Nitra (runtime, grammar, compiler) is integrated and built from source in `native-nitra/`. Its sources are file

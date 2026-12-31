@@ -35,11 +35,13 @@ D(o : P, r : bool) : string { match (o) { | _ : P when r => "1" | _ is Q => "rig
 E(o : object, r : bool) : string { match (o) { | _ is IM when r => "1" | _ is IN => "right" | _ => "WRONG" } }
 F(o : object, r : bool) : string { match (o) { | V.X when r => "1" | V.X => "x" | V.Y => "y" | null => "WRONG" | _ => "right" } }
 G(o : System.Collections.Generic.IEnumerable[int]) : string { match (o) { | [] => "1" | _ :: _ => "2" | null => "WRONG" | _ => "right" } }
+J(o : object, r : string) : string { match (o) { | _ is MB when r != null => "1" | m when m != null && !(m is MB) && r != null => "right" | _ => "WRONG" } }
 H(o : V, r : bool) : string { match (o) { | V.Y(1) when r => "1" | V.Y(2) => "2" | V.X => "x" | V.Y(1) => "right" | _ => "WRONG" } }
-System.Console.WriteLine(string.Join(" ", array[A(MB(), false), B(MB(), false), C((MB(), 1), false), D(Q(), false), E(N(), false), F("text", false), G(array[1]), H(V.Y(1), false)]));
+System.Console.WriteLine(string.Join(" ", array[A(MB(), false), B(MB(), false), C((MB(), 1), false), D(Q(), false), E(N(), false), F("text", false), G(array[1]), H(V.Y(1), false), J(MO(), "")]));
 '''
 
 DECL='''using Nemerle.Imperative;
+using Nemerle.Collections;
 interface I1 { } interface I2 { } interface I3 : I1 { }
 class A : I1 { public mutable f : int = 1; public this() {} } class B : A { public this() { base() } } class C : A, I2 { public this() { base() } }
 '''+'''sealed class S : I2 { public this() {} } class D : I3 { public this() {} } class G['a] : I1 { public this() {} } class H : G[int] { public this() { base() } }
@@ -87,6 +89,10 @@ def program(seed):
                 a,ca=pat('object'); b,cb=pat('object'); p=f'({a}, {b})'; cond=(lambda ca,cb:f'({ca("x")} && {cb("y")})')(ca,cb)
             else: p,cc=pat(kind); cond=cc('o')
             g=random.choice(['','','g','!g','h','g && h'])
+            if random.random() < 0.3:
+                # (a condition with a match inside it, which the tree may need in more than one place)
+                v,t='x' if kind=='pair' else 'o',random.choice(['I2','V.Y'] if kind=='V' else types)
+                g=random.choice([f'{v} != null && !({v} is {t}) && g',f'!({v} is {t})',f'(match ({v}) {{ | _ is {t} => h | _ => g }})',f'(h || [1, 2].Exists(n => n == 2 && {v} is {t}))'])
             arms.append((p,cond,g))
         m=' '.join(f'| {p}{" when "+g if g else ""} => "{k}"' for k,(p,_,g) in enumerate(arms))+' | _ => "none"'
         for k,(p,cond,g) in reversed(list(enumerate(arms))): c=f'if ({cond}{" && ("+g+")" if g else ""}) "{k}" else '+c
@@ -116,7 +122,7 @@ def check(name, ok, detail):
         failed.append(name)
 
 out = run('shapes', SHAPES)
-check('shapes', out == ' '.join(['right'] * 8), out)
+check('shapes', out == ' '.join(['right'] * 9), out)
 programs = [(s, program(s)) for s in range(options.first, options.first + options.seeds)]
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     for (seed, _), out in zip(programs, pool.map(lambda x: run('random%d' % x[0], x[1]), programs)):
