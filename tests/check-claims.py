@@ -58,6 +58,7 @@ public class A
 RUN = 'Run() : void { System.Console.WriteLine("ran") }\nRun();\n'
 
 # (name, source, expected): None compiles and runs; a list must all be in the error
+DIVIDE = 'D(a : int, b : int) : int { a / b }\nR(a : int, b : int) : int { a % b }\n'
 CASES = [
     # property: every value of its names
     ('property-code', DOUBLE + 'property { Double(x) == 2 * x }\n' + RUN, None),
@@ -109,6 +110,15 @@ CASES = [
     ('no-calls-around', 'using Nemerle.Imperative;\nA(x : int) : int { if (x <= 0) 0 else B(x - 1) }\nB(x : int) : int { if (x <= 0) 0 else { when (x == 1000) System.Console.WriteLine("b"); A(x - 1) } }\nproperty { A(3) == 0 }\nproperty { B(4) == 0 }\n' + RUN, ['main.n:4:', 'cannot prove']),
     # (an object given may be null, also to a function outside a class)
     ('no-null-parameter', 'class Q { public mutable v : int; public this() {} }\nF(p : Q) : void { fact { p.v == 0 || p.v != 0 }; }\n' + RUN, ['main.n:2:', 'cannot prove']),
+    # (division by a number not known here: rounded toward zero, and by 0 or -2147483648 / -1 it gives nothing)
+    ('divide', DIVIDE + 'property { a <= 0 || b <= 1 || D(a, b) < a }\nproperty { b <= 0 || a < 0 || R(a, b) < b && R(a, b) >= 0 }\n'
+     'property { b <= 0 || a > 0 || R(a, b) <= 0 }\nproperty { b < 3 || a <= b || D(a, b) > 0 }\nproperty { D(a, -3) == 0 - D(a, 3) }\n'
+     'F(a : int, b : int) : void { when (b > 0 && a >= 0) { def q = a / b; fact { q <= a && q >= 0 }; fact { a % b < b }; fact { a / b == q } } }\n' + RUN, None),
+    ('no-divide-up', DIVIDE + 'property { b == 0 || D(a, b) <= a }\n' + RUN, ['main.n:3:', 'a = -1']),
+    ('no-divide-sign', DIVIDE + 'property { b <= 0 || R(a, b) >= 0 }\n' + RUN, ['main.n:3:', 'false for', 'a = -1']),
+    ('no-divide-back', DIVIDE + 'property { b <= 0 || a <= 0 || D(a, b) * b == a }\n' + RUN, ['main.n:3:', 'false for']),
+    ('no-divide-zero', 'F(a : int, b : int) : void { fact { a / b == a / b } }\n' + RUN, ['main.n:1:', 'division by zero', 'b = 0']),
+    ('no-divide-least', 'F(a : int, b : int) : void { when (b != 0) { fact { a / b <= 2147483647 } } }\n' + RUN, ['main.n:1:', 'a = -2147483648, b = -1']),
     ('unchecked-inverse', 'using Nemerle.Imperative;\nAdd(n : int) : int { unchecked { n + 100 } }\nSub(n : int) : int { unchecked { n - 100 } }\nproperty { Sub(Add(x)) == x }\n' + RUN, None),
     ('unchecked-product', 'using Nemerle.Imperative;\nproperty { (unchecked { x * 1000003 }) <= 2147483647 }\n' + RUN, None),
     ('no-unchecked-product', 'using Nemerle.Imperative;\nproperty { (unchecked { x * 3 }) == 0 || x != 0 }\nproperty { (unchecked { x * 1000003 }) >= x || x < 0 }\n' + RUN, ['main.n:3:']),

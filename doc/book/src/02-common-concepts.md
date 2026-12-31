@@ -1584,6 +1584,8 @@ an `int` stops the program with an overflow, so the property says nothing about 
 The arithmetic written in the property itself must have a value for every `x`:
 `F(x) < x + 1` is an error that names `x = 2147483647`, where `x + 1` does not fit.
 Write `x == 2147483647 || F(x) < x + 1`.
+The same goes for `a / b` and `a % b`: a claim has to leave out `b == 0`, and `-2147483648 / -1`, which
+does not fit. Otherwise both follow the language: rounded toward zero, the remainder with the sign of `a`.
 A property that is wrong is an error that names a value: `Sum(x) <= 20` is reported
 as false for `x = 7`.
 
