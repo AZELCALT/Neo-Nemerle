@@ -97,6 +97,9 @@ internal sealed class EvidenceTable
   /// Methods that call something which may leave their frame to an effect handler (and so may be resumed more than
   /// once, seeing their locals as they were left).
   public Suspends : SCG.HashSet[string] = SCG.HashSet();
+  /// The methods of the program each method calls that say nothing of their effects: they may leave when their own
+  /// code does. (A method without an entry was not read.)
+  public Through : SCG.Dictionary[string, SCG.HashSet[string]] = SCG.Dictionary();
 }
 
 internal module Evidence
@@ -128,6 +131,8 @@ internal module Evidence
     mutable order = 1;
     mutable bindingValue : TExpr = null;
     mutable suspends = false;
+    def through = SCG.HashSet();
+    def exits = SCG.HashSet.[LocalValue]();
     def values = SCG.Dictionary.[LocalValue, TExpr]();
     def bound = SCG.Dictionary.[LocalValue, int]();
     def made = SCG.Dictionary.[TExpr, int](SCG.ReferenceEqualityComparer.Instance);
@@ -138,6 +143,7 @@ internal module Evidence
       match (info.Node)
       {
         | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip()
+        | TExpr.Block(exit, _) => _ = exits.Add(exit)
         // (an immutable local keeps the origin of its value; a mutable one may change, so it has none)
         | TExpr.DefValIn(local, value, _) when !local.IsMutable =>
           order += 2;
@@ -152,10 +158,15 @@ internal module Evidence
             | TExpr.StaticRef(_, callee is IMethod, _) as reference
             | TExpr.MethodRef(_, callee, _, _) as reference =>
               _ = called.Add(reference);
-              when (!Nemerle.Compiler.library_laws.LibraryLaws.CallsOnly(callee)
+              if (Nemerle.Compiler.effect_analysis.EffectAnalysis.SaysNothing(manager, callee)) _ = through.Add(Key(callee))
+              else when (!Nemerle.Compiler.library_laws.LibraryLaws.CallsOnly(callee)
                     && Nemerle.Compiler.effect_analysis.EffectAnalysis.MaySuspend(manager, callee)) suspends = true;
               unless (callee.IsConstructor) callNodes.Add((node, Key(callee)))
-            | _ => ()
+            // (leaving a block: `return', `break' and `continue')
+            | TExpr.LocalRef(l) when exits.Contains(l) => ()
+            | TExpr.LocalFunRef | TExpr.StaticRef | TExpr.ConstantObjectRef | TExpr.OpCode | TExpr.ImplicitValueTypeCtor | TExpr.Base => ()
+            // (a function it is given may do anything)
+            | _ => suspends = true
           }
         | TExpr.StaticRef(_, used is IMethod, _) as reference when !called.Contains(reference) => asValue.Add(Key(used))
         | TExpr.MethodRef(_, used, _, _) as reference when !called.Contains(reference) => asValue.Add(Key(used))
@@ -216,6 +227,8 @@ internal module Evidence
     {
       table.Calls.AddRange(calls);
       when (suspends) _ = table.Suspends.Add(caller);
+      mutable known;
+      if (table.Through.TryGetValue(caller, out known)) known.UnionWith(through) else table.Through[caller] = through;
       foreach (key in asValue) _ = table.AsValue.Add(key);
       def names = method.GetParameters().Map(p => p.Name);
       mutable before;
@@ -264,15 +277,28 @@ internal module Evidence
     }
   }
 
-  /// Whether every call of `method' gives different objects for each pair of its parameters, with the reasons in
-  /// words. A pair of the caller's own parameters is required of the caller's calls in turn.
-  /// Whether `method' calls something that may leave its frame to a handler.
+  /// Whether `method' calls something that may leave its frame to a handler, by itself or through what it calls.
   public Suspends(manager : ManagerClass, method : string) : bool
   {
     def table = Table(manager);
-    table != null && lock (table) table.Suspends.Contains(method)
+    table != null && lock (table)
+    {
+      def seen = SCG.HashSet([method]);
+      def left = SCG.Stack([method]);
+      mutable found = false;
+      while (!found && left.Count > 0)
+      {
+        def one = left.Pop();
+        mutable next;
+        if (table.Suspends.Contains(one) || !table.Through.TryGetValue(one, out next)) found = true
+        else foreach (m in next) when (seen.Add(m)) left.Push(m)
+      }
+      found
+    }
   }
 
+  /// Whether every call of `method' gives different objects for each pair of its parameters, with the reasons in
+  /// words. A pair of the caller's own parameters is required of the caller's calls in turn.
   public Separate(manager : ManagerClass, method : string, parameters : list[string], pairs : list[string * string])
     : bool * bool * SCG.List[string]
   {

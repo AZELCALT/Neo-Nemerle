@@ -157,22 +157,17 @@ footprint check still needs to follow aliases and transitive calls. Checked
 subtypes support integer ranges and invariants, Boolean and string
 invariants, and enum membership constraints.
 
-`ncc -prove` ([examples](../samples/counter_proof.md)) proves the
-obligations itself and explains each proof in words, for supported scalar
-routines, direct integer fields, and one-dimensional integer arrays; the
-Lean file it also writes is an optional independent check. It checks overflow, bounds, integer subtype narrowing, and
-loop invariant entry and preservation in the supported fragment. It uses
-parameter ownership and declared write footprints to preserve facts across
-calls. Pinned DLLs can supply certified field and array summaries with
-scalar arguments, including exact indexed effects for straight-line array
-updates. The reports share proof-step references.
+`ncc -prove` ([examples](../samples/counter_proof.md)) follows the typed
+code of each method with a contract and proves what it states, that
+nothing in it stops the program, and what its calls require. It covers
+numbers, floats, objects and their fields, arrays, lists, variants,
+loops, exceptions and effect handlers. Pinned DLLs supply what was
+proved of their methods. The Lean file it also writes is an optional
+independent check.
 
 - **Storage origins.** Export typed origins for local aliases, nested
   object paths, and arrays reached through those paths. Carry disjointness
   and invalidation through alias joins and calls.
-- **Control flow.** Expand typed-body coverage to loop-local declarations,
-  exceptional exits, suspension, and effect handlers. The current call
-  summaries describe normal returns.
 - **Binary summaries.** Generalize indexed frames beyond straight-line
   updates and extend reusable summaries to the remaining supported methods,
   including scalar-returning routines. Complex array writers currently

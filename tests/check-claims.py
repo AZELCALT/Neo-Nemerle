@@ -697,7 +697,7 @@ check('library-open', code != 0 and 'programs that use this library' in out, out
 code, out = several('library-kept', {'main.n': KEPT}, '-t:library')
 check('library-kept', code == 0, out)
 code, out = several('class-report', {'main.n': KEPT + RUN}, '-prove:' + str(work / 'class-out'))
-check('class-report', code == 0 and '1 fact(s)' in out, out)
+check('class-report', code == 0 and 'all 1 obligations proved' in out, out)
 
 # a library's DLL says what its methods promise and what they change
 OPS = '''using Nemerle.Collections;
@@ -747,7 +747,12 @@ d, code, out = build('no-unchecked-program', 'W(n : int) : int { n + 1 }\nproper
 check('no-unchecked-program', code != 0 and 'x = 2147483647' in out, out)
 d, code, out = build('no-unchecked-ensures', 'using Nemerle.Imperative;\nusing Nemerle.Assertions;\nW(n : int) : int ensures value > n { unchecked { n + 1 } }\n' + RUN,
                      '-prove:' + str(work / 'unchecked-out'))
-check('no-unchecked-ensures', code != 0 and 'is not proved' in out, out)
+check('no-unchecked-ensures', code != 0 and 'cannot prove that `W\' ensures `value > n\': it is false for n = 2147483647' in out, out)
+
+# a proof that rests on an assumption says so
+d, code, out = build('assuming', 'G(n : int) : int { int.Parse(n.ToString()) }\nassume { G(x) >= 0 }\nH(n : int) : int { def g = G(n); fact { g >= 0 } g }\n' + RUN, '-prove:' + str(work / 'assuming-out'))
+text = (work / 'assuming-out' / 'proof.txt').read_text() if (work / 'assuming-out' / 'proof.txt').exists() else ''
+check('assuming', code == 0 and 'assuming `G(x) >= 0\' (line 2)' in text, out + text[-800:])
 
 # the report: what a proof rests on, and Lean's agreement on the obligations
 d, code, out = build('report', 'using Nemerle.Imperative;\n' + SUM + DOUBLE + 'property { Sum(x) >= 0; Half(Double(x)) == x; Sum(10) == 55; (unchecked { x + 1 }) > x || x == 2147483647; (unchecked { (unchecked { x + 100 }) - 100 }) == x }\n' + RUN, '-prove:' + str(work / 'report-out'))

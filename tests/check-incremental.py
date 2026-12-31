@@ -13,7 +13,7 @@ Assemblies are printed by build/il-dump.cs and compared with the numbers of made
 retyped file numbers what it makes from where the compile is. Messages are compared as sets: a reused file's are said
 again when the reuse is decided, before the retyped files'.
 """
-import argparse
+import difflib, argparse
 import os
 import pathlib
 import re
@@ -96,7 +96,8 @@ def build(name, args, label, tc=T, incremental=False):
 
 def same(what, full, incremental, labels):
     if full[1] != incremental[1]:
-        raise SystemExit('FAILED: %s: the messages differ\n--- full\n%s\n--- incremental\n%s' % (what, '\n'.join(full[1])[-2000:], '\n'.join(incremental[1])[-2000:]))
+        differ = '\n'.join(difflib.unified_diff(full[1], incremental[1], 'full', 'incremental', lineterm='', n=0))
+        raise SystemExit('FAILED: %s: the messages differ\n%s' % (what, differ[:4000]))
     if full[0] != incremental[0]:
         (work / (labels[0] + '.norm')).write_text(full[0]); (work / (labels[1] + '.norm')).write_text(incremental[0])
         diff = subprocess.run(['diff', str(work / (labels[0] + '.norm')), str(work / (labels[1] + '.norm'))], capture_output=True, text=True).stdout

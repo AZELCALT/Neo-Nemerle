@@ -1,754 +1,34 @@
 using Nemerle.Compiler;
-using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.ClassMembers;
-using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.proof_book;
+using Nemerle.Compiler.proof_claims;
+using Nemerle.Compiler.proof_facts;
+using Nemerle.Compiler.proof_pins;
+using Nemerle.Compiler.proof_run;
 using Nemerle.Compiler.Utility;
+using Nemerle.Compiler.type_info;
 using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
-using System.Text.Json;
-using Nemerle.Compiler.proof_solver;
-using Nemerle.Compiler.proof_engine;
 
-/// The proof of a set of contracts: the run of each method, the solver's answer for each obligation, and the three
-/// reports (`proof.txt' in plain words, `proof.md', and `proof.lean' for an optional check with Lean).
+/// What `ncc -prove' showed in one compile.
 internal sealed class ProofRun
 {
-  public Methods : SCG.List[ProofRecord];
-  public Imported : SCG.List[ProofRecord];
-  public Plain : SCG.List[string] = SCG.List();
-  public Math : SCG.List[string] = SCG.List();
-  public Lean : SCG.List[string] = SCG.List();
-  /// What each proof keeps across a call about storage another thread could write: (method, path, call).
-  public Relies : SCG.List[string * string * string] = SCG.List();
-  public Failed : SCG.List[string] = SCG.List();
-  public mutable Total : int;
-  /// The methods of this compilation whose every obligation is proved (`Owner.Name').
+  public Report : ProofReport = ProofReport();
+  public Books : SCG.List[ProofBook];
+  /// The methods whose every obligation is proved (`Owner.Name').
   public FullyProved : SCG.HashSet[string] = SCG.HashSet();
-  /// Methods shown to end on every input that meets their precondition (dotted names).
-  public Terminating : SCG.HashSet[string] = SCG.HashSet();
-  /// The contracts each method's proof uses (`Owner.Name' of its callees).
-  public Uses : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
-  /// Whether the calls of a method with placeholder parameters give different objects, and the evidence in words.
-  public Separation : SCG.Dictionary[string, bool * bool * SCG.List[string]] = SCG.Dictionary();
-  /// Proved methods whose checks stay in the code (callers that are not seen owe their argument separation).
-  public KeepChecks : SCG.HashSet[string] = SCG.HashSet();
-  /// A fully proved method's effects when its precondition holds (set by the effect check, for a verified library).
+  /// A fully proved method's effects when what it requires holds (from the effect check, for a proved library).
   public GuardedEffects : SCG.Dictionary[string, string] = SCG.Dictionary();
-  /// What functions without a contract compute (for claims, and the methods that call them).
-  public Definitions : SCG.Dictionary[string, ProofRecord] = SCG.Dictionary();
-  /// The assumptions each proof rests on, its own and those of what it uses (dotted names).
-  public Assumes : SCG.Dictionary[string, SCG.List[string]] = SCG.Dictionary();
-  /// The obligations that failed, with the method or claim each belongs to.
-  public FailedChecks : SCG.List[string * string * ProofCheck] = SCG.List();
-  /// The claims that could not be set up, why, and whether that is the answer (else the code itself is followed).
-  /// The methods with claims whose record the engine cannot read, and why: their code is followed instead.
-  public Unfinished : SCG.List[string * string] = SCG.List();
-  public Unread : SCG.List[JsonElement * string * bool] = SCG.List();
-  /// Whether claims alone turned the prover on, and the methods with claims: the others keep what cannot be proved as
-  /// runtime checks.
-  public mutable Implicit : bool;
-  public mutable Demanded : SCG.HashSet[string] = SCG.HashSet();
-
-  /// The record of `Owner.Name', of this compilation or of a verified library, or null.
-  public Record(key : string) : ProofRecord
-  {
-    mutable found = null;
-    foreach (m in Methods) when (ProofEngine.Dotted(m.Key) == key) found = m;
-    when (found == null) foreach (m in Imported) when (ProofEngine.Dotted(m.Key) == key) found = m;
-    found
-  }
-
-  public this(methods : SCG.List[ProofRecord], imported : SCG.List[ProofRecord])
-  {
-    Methods = SCG.List(methods.FindAll(m => !m.IsDefinition));
-    // (an overloaded name says nothing certain about what a call computes)
-    def overloaded = SCG.HashSet();
-    foreach (m when m.IsDefinition in methods)
-      if (Definitions.ContainsKey(m.Key) || Methods.Exists(o => o.Key == m.Key)) _ = overloaded.Add(m.Key) else Definitions[m.Key] = m;
-    foreach (key in overloaded) _ = Definitions.Remove(key);
-    Methods.Sort(fun(a, b)
-    {
-      // (claims in the order they are written: one may use those before it)
-      def place(m : ProofRecord) : string * int * int
-      {
-        def at = ProofEngine.Items(ProofEngine.From(m["result"], 1)[0][4]);
-        (at[0].GetString(), at[1].GetInt32(), at[2].GetInt32())
-      }
-      def bySource = if (!a.IsClaim || !b.IsClaim) string.CompareOrdinal(a.Text("source"), b.Text("source"))
-                     else
-                     {
-                       def (f1, l1, c1) = place(a); def (f2, l2, c2) = place(b);
-                       def byFile = string.CompareOrdinal(f1, f2);
-                       if (byFile != 0) byFile else if (l1 != l2) l1.CompareTo(l2) else c1.CompareTo(c2)
-                     };
-      if (bySource != 0) bySource else string.CompareOrdinal(a.Text("name"), b.Text("name"))
-    });
-    Imported = imported;
-  }
-
-  /// What dividing by a number that is not known gives, the divisor at least 1.
-  public static DivisionLemma : string = <#
-theorem tdiv_unknown (a c : Int) :
-    (0 < c → (0 ≤ a → 0 ≤ Int.tdiv a c ∧ Int.tdiv a c ≤ a ∧ 0 ≤ Int.tmod a c ∧ Int.tmod a c < c ∧ Int.tmod a c ≤ a
-        ∧ (c ≤ a → 1 ≤ Int.tdiv a c) ∧ (1 < c → 0 < a → Int.tdiv a c < a))
-      ∧ (a ≤ 0 → Int.tdiv a c ≤ 0 ∧ a ≤ Int.tdiv a c ∧ Int.tmod a c ≤ 0 ∧ -c < Int.tmod a c ∧ a ≤ Int.tmod a c)) := by
-  intro hc
-  have d := Int.tmod_def a c
-  have l1 := Int.tmod_lt_of_pos a hc
-  have l2 := Int.lt_tmod_of_pos a hc
-  have key : ∀ q : Int, 0 ≤ q → q ≤ c * q := by
-    intro q hq
-    have := Int.mul_le_mul_of_nonneg_right (show (1:Int) ≤ c by omega) hq
-    omega
-  constructor
-  · intro ha
-    have m := Int.tmod_nonneg c ha
-    have q0 : 0 ≤ Int.tdiv a c := Int.tdiv_nonneg ha (by omega)
-    have k := key _ q0
-    refine ⟨q0, by omega, m, l1, by omega, ?_, ?_⟩
-    · intro h
-      apply Classical.byContradiction; intro hn
-      have : Int.tdiv a c = 0 := by omega
-      rw [this] at d; omega
-    · intro h1 h2
-      apply Classical.byContradiction; intro hn
-      have h2q : 2 * Int.tdiv a c ≤ c * Int.tdiv a c := Int.mul_le_mul_of_nonneg_right (by omega) q0
-      omega
-  · intro ha
-    have m : 0 ≤ Int.tmod (-a) c := Int.tmod_nonneg c (by omega)
-    rw [Int.neg_tmod] at m
-    have q0 : 0 ≤ Int.tdiv (-a) c := Int.tdiv_nonneg (by omega) (by omega)
-    rw [Int.neg_tdiv] at q0
-    have k := key _ q0
-    have e : c * -Int.tdiv a c = -(c * Int.tdiv a c) := Int.mul_neg _ _
-    refine ⟨by omega, by omega, by omega, l2, by omega⟩
-#>;
-
-  public static ArrayLemmas : string = <#
-def writeArray (data : Int → Int) (position value : Int) : Int → Int :=
-  fun i => if i = position then value else data i
-
-def Every (ending : Int) (p : Int → Prop) : Prop :=
-  ∀ k : Int, 0 ≤ k → k < ending → p k
-
-def NoMatchBefore (data : Int → Int) (key ending : Int) : Prop :=
-  ∀ i : Int, 0 ≤ i ∧ i < ending → data i ≠ key
-
-theorem prefix_mono {data : Int → Int} {key a b : Int}
-    (h : NoMatchBefore data key b) (bound : a ≤ b) : NoMatchBefore data key a := by
-  intro i hi
-  exact h i (by omega)
-
-theorem prefix_step {data : Int → Int} {key ending : Int}
-    (h : NoMatchBefore data key ending) (different : data ending ≠ key) :
-    NoMatchBefore data key (ending + 1) := by
-  intro i hi
-  by_cases earlier : i < ending
-  · exact h i (by omega)
-  · have equal : i = ending := by omega
-    simpa [equal] using different
-#>;
-
-  /// Lean's `omega' takes a product of two unknowns as one unknown: its bounds from the factors' ranges, each
-  /// at least 0, are given to it by `product_range'.
-  static LeanProducts(check : ProofCheck) : string
-  {
-    def facts = try { Nemerle.Collections.NList.FromArray(check.Assumptions.ToArray()).Map(fact => ProofText.Parse(fact)) } catch { | _ is System.Exception => null };
-    def goal = try { ProofText.Parse(check.Goal) } catch { | _ is System.Exception => null };
-    when (facts == null || goal == null) return "";
-    def text = System.Text.StringBuilder();
-    mutable n = 0;
-    foreach ((a, b, range) in ProofSolver.ProductRanges(facts, goal))
-      match (range)
-      {
-        | Some((la, ha, lb, hb)) when la.Sign >= 0 && lb.Sign >= 0 && !a.ToString().Contains("[") && !b.ToString().Contains("[") =>
-          def lean(v : System.Numerics.BigInteger) { if (v.Sign < 0) "(" + v.ToString() + ")" else v.ToString() }
-          _ = text.Append("have hp" + n.ToString() + " := product_range (a := " + a.ToString() + ") (b := " + b.ToString()
-                          + ") (la := " + lean(la) + ") (ha := " + lean(ha) + ") (lb := " + lean(lb) + ") (hb := " + lean(hb)
-                          + ") (by omega) (by omega) (by omega) (by omega) (by omega) (by omega); ");
-          n++
-        | _ => ()
-      }
-    text.ToString()
-  }
-
-  /// The products of facts and the squares the prover may have used, for an obligation that multiplies unknowns
-  /// (after the opposite of the goal is assumed, so a product may use it).
-  static LeanHints(check : ProofCheck) : string
-  {
-    def facts = try { Nemerle.Collections.NList.FromArray(check.Assumptions.ToArray()).Map(fact => ProofText.Parse(fact)) } catch { | _ is System.Exception => null };
-    def goal = try { ProofText.Parse(check.Goal) } catch { | _ is System.Exception => null };
-    when (facts == null || goal == null) return "";
-    def text = System.Text.StringBuilder();
-    mutable n = 0;
-    foreach ((_, fact, how) in ProofSolver.NonlinearHints(facts, goal))
-    {
-      match (fact)
-      {
-        | ProofFact.Compare(_, ProofTerm.Times(p, q), _) when how.StartsWith("mul ") =>
-          _ = text.Append("have hq" + n.ToString() + " : 0 ≤ " + p.ToString() + " * " + q.ToString() + " := Int.mul_nonneg (by omega) (by omega); ")
-        | _ =>
-          _ = text.Append("have hq" + n.ToString() + " := self_mul_nonneg " + how.Substring(7) + "; ")
-      }
-      n++
-    }
-    text.ToString()
-  }
-
-  /// The divisions in a text whose divisor is not a number, or is one below 0: what is divided, and by what.
-  static LeanDivisions(text : string) : SCG.List[string * string * bool]
-  {
-    def found = SCG.List();
-    foreach (word in ["(Int.tdiv ", "(Int.tmod "])
-      for (mutable from = text.IndexOf(word, System.StringComparison.Ordinal); from >= 0; from = text.IndexOf(word, from + 1, System.StringComparison.Ordinal))
-      {
-        mutable at = from + word.Length;
-        def next() : string
-        {
-          def start = at;
-          mutable depth = 0;
-          while (at < text.Length && (depth > 0 || text[at] != ' ' && text[at] != ')'))
-          {
-            when (text[at] == '(') depth = depth + 1;
-            when (text[at] == ')') depth = depth - 1;
-            at = at + 1
-          }
-          def one = text.Substring(start, at - start);
-          at = at + 1;
-          one
-        }
-        def a = next();
-        def c = next();
-        def bare = c.Trim(array['(', ')']);
-        mutable n;
-        def one = if (System.Numerics.BigInteger.TryParse(bare, out n)) (a, (-n).ToString(), true) else (a, c, false);
-        when ((!one[2] || n.Sign < 0) && !found.Contains(one)) found.Add(one)
-      }
-    found
-  }
-
-  /// The tactic the Lean file gives each obligation: with what each quotient in it is, first.
-  static LeanProof(check : ProofCheck) : string
-  {
-    def whole = check.Goal + " " + string.Join(" ", check.Assumptions);
-    def divided = LeanDivisions(whole);
-    // (`omega' tries every way an `or' may go: with many of them `grind' finds the one that matters)
-    def many = whole.Split('∨').Length > 12 || whole.Contains("(wrapTo ");
-    if (check.Assumptions.Contains("False") || check.Goal == "True" || check.Goal.StartsWith("(NoMatchBefore ") || divided.Count == 0 && !many) LeanDirect(check)
-    else
-    {
-      def given = LeanDirect(check);
-      def told = System.Text.StringBuilder();
-      foreach ((a, c, below) in divided)
-        _ = told.Append(if (below) "have := Int.tdiv_neg " + a + " " + c + "; have := tdiv_facts " + a + " " + c + " (by omega); "
-                        else "have := tdiv_unknown " + a + " " + c + "; ");
-      "by (try simp only [wrapTo] at *); " + told.ToString() + "first | grind | omega" + (if (given.StartsWith("by ") && !given.Contains("\n")) " | (" + given.Substring(3) + ")" else "")
-    }
-  }
-
-  static LeanDirect(check : ProofCheck) : string
-  {
-    def given = LeanTactic(check);
-    def wraps = check.Goal.Contains("(wrapTo ") || check.Assumptions.Exists(fact => fact.Contains("(wrapTo "));
-    def tactic = if (wraps && given.StartsWith("by ")) "by (try simp only [wrapTo] at *); " + given.Substring(3) else given;
-    def facts = try { Nemerle.Collections.NList.FromArray(check.Assumptions.ToArray()).Map(fact => ProofText.Parse(fact)) } catch { | _ is System.Exception => null };
-    def goal = try { ProofText.Parse(check.Goal) } catch { | _ is System.Exception => null };
-    if (check.Goal == "True") "trivial"
-    else if (facts == null || goal == null || !tactic.StartsWith("by ")) tactic
-    else
-    {
-      def divisions = ProofSolver.Divisions(facts, goal);
-      if (divisions.IsEmpty) tactic
-      else "by " + string.Join("", divisions.Map((_, a, c) => "have := tdiv_facts " + a.ToString() + " " + c.ToString() + " (by omega); ").ToArray())
-           + tactic.Substring(3)
-    }
-  }
-
-
-  static LeanTactic(check : ProofCheck) : string
-  {
-    // (a path that cannot be reached: its facts include False)
-    def unreachable = check.Assumptions.IndexOf("False");
-    when (unreachable >= 0) return "False.elim h" + unreachable.ToString();
-    def products = LeanProducts(check);
-    def hints = LeanHints(check);
-    when (hints != "") return "by apply Classical.byContradiction; intro hng; " + products + hints + "first | omega | grind";
-    when (products != "") return "by " + products + "omega";
-    if (!check.Goal.StartsWith("(NoMatchBefore ") && (check.Goal.Contains("(Every ") || check.Assumptions.Exists(fact => fact.Contains("(Every "))))
-      "by simp only [Every, NoMatchBefore, writeArray] at *; grind"
-    else if (!check.Goal.StartsWith("(NoMatchBefore "))
-    {
-      if (check.Goal.Contains("writeArray") || check.Assumptions.Exists(fact => fact.Contains("writeArray")))
-        "by first | omega | (simp [writeArray, *] <;> omega) | (simp only [writeArray] at *; (repeat' split) <;> (try subst_vars) <;> omega)"
-      else "by omega"
-    }
-    else
-    {
-      def tactics = SCG.List(["    | (intro i hi; omega)"]);
-      tactics.Add("    | (simp only [Every, NoMatchBefore, writeArray] at *; grind)");
-      for (mutable index = 0; index < check.Assumptions.Count; index++)
-        when (check.Assumptions[index].StartsWith("(NoMatchBefore "))
-        {
-          def name = "h" + index.ToString();
-          tactics.Add("    | exact prefix_mono " + name + " (by omega)");
-          tactics.Add("    | exact prefix_mono (prefix_step " + name + " (by omega)) (by omega)");
-        }
-      "by\n  first\n" + string.Join("\n", tactics)
-    }
-  }
-
-  /// The order Python's `graphlib.TopologicalSorter(graph).static_order()' gives (callees before callers).
-  /// Whether a method ends, and why: its loops' distances, what goes down at its calls to itself, and its callees;
-  /// and what it trusts without a proof in this run (summaries from pinned DLLs, callees whose proofs failed).
-  Termination(key : string, method : ProofRecord, collector : Collector, collected : SCG.Dictionary[string, Collector],
-              byName : SCG.Dictionary[string, ProofRecord], cyclic : SCG.HashSet[string], proved : bool) : bool * SCG.List[string] * SCG.List[string]
-  {
-    def notes = SCG.List();
-    def trusts = SCG.List();
-    mutable ends = proved;
-    unless (proved) notes.Add("its obligations above are not all proved, and the distances rest on them");
-    unless (collector.LoopsEnd) ends = false;
-    notes.AddRange(collector.LoopNotes);
-    // (the methods it calls itself through, and a parameter position that goes down, or up, at every call among them)
-    def members = SCG.List();
-    when (collector.CallMeasures.ContainsKey(key) || cyclic.Contains(key))
-      foreach (other in ProofEngine.Sorted(collected.Keys))
-        when (other == key || (cyclic.Contains(key) && Calls(collected, key, other) && Calls(collected, other, key))) members.Add(other);
-    when (members.Count > 0)
-    {
-      // (a position that never goes the other way at a call among them, and goes strictly at least once around every
-      // cycle: the calls where it only stays the same must not form a cycle of their own)
-      mutable chosen : option[int * string] = None();
-      def positionList = SCG.List();
-      for (mutable i = 0; i < method.Strings("parameters").Count; i++) positionList.Add(i);
-      for (mutable i = 0; i < method.Strings("arrays").Count; i++) positionList.Add(1000 + i);
-      foreach (i when chosen.IsNone in positionList)
-        foreach (direction when chosen.IsNone in ["down", "up"])
-        {
-          mutable all = true;
-          def same = SCG.Dictionary();
-          foreach (m in members)
-          {
-            same[m] = SCG.List();
-            foreach (target in members)
-            {
-              mutable calls;
-              when (collected[m].CallMeasures.TryGetValue(target, out calls))
-                foreach (found in calls)
-                  if (!found.Contains(i.ToString() + " " + direction + "-or-same")) all = false
-                  else unless (found.Contains(i.ToString() + " " + direction)) same[m].Add(target)
-            }
-          }
-          when (all && !SameCycle(members, same)) chosen = Some((i, direction))
-        }
-      def around = if (members.Count == 1) "itself" else "itself through " + string.Join(", ", members.FindAll(m => m != key).ConvertAll(ProofEngine.Dotted));
-      if (chosen.IsNone) { ends = false; notes.Add("it calls " + around + ", and no parameter position goes down (or up) around every such cycle") }
-      else
-      {
-        def (position, direction) = chosen.Value;
-        def name = if (position >= 1000) method.Strings("arrays")[position - 1000] + ".Length" else method.Strings("parameters")[position];
-        notes.Add("it calls " + around + ", and around every such cycle its " + (if (members.Count == 1) "" else "parameter number " + (position + 1).ToString() + ", ")
-                  + "`" + name + "' here, goes " + direction + " (never the other way): an integer of a bounded type cannot do that forever");
-      }
-    }
-    foreach (name in ProofEngine.Sorted(collector.PureCalls)) { ends = false; notes.Add("it calls " + name + ", which has no contract, so whether that ends is not known") }
-    foreach (d when d != key in ProofEngine.Sorted(collector.Dependencies))
-    {
-      def shown = ProofEngine.Dotted(d);
-      mutable callee;
-      def calleeEnds =
-        if (collected.ContainsKey(d)) Terminating.Contains(shown)
-        else byName.TryGetValue(d, out callee) && callee.Has("terminates") && callee["terminates"].ValueKind == JsonValueKind.True;
-      if (members.Contains(d)) ()
-      else if (calleeEnds) notes.Add("it calls " + shown + ", which ends")
-      else { ends = false; notes.Add("it calls " + shown + ", which is not shown to end") }
-      when (byName.TryGetValue(d, out callee) && callee.VerifiedAssembly != null)
-        trusts.Add(shown + "'s contract, from the pinned DLL " + callee.VerifiedAssembly);
-      when (collected.ContainsKey(d) && !members.Contains(d) && !FullyProved.Contains(shown))
-        trusts.Add(shown + "'s contract, which is not proved: its checks stay in that method's code");
-    }
-    when (notes.Count == 0) notes.Add("it has no loops and calls nothing that could go on forever");
-    (ends, notes, trusts)
-  }
-
-  /// Whether the calls where a position only stays the same form a cycle.
-  static SameCycle(members : SCG.List[string], same : SCG.Dictionary[string, SCG.List[string]]) : bool
-  {
-    def state = SCG.Dictionary();  // 1 visiting, 2 done
-    def visit(m : string) : bool
-    {
-      mutable at;
-      if (state.TryGetValue(m, out at)) at == 1
-      else
-      {
-        state[m] = 1;
-        mutable cycle = false;
-        foreach (next in same[m]) when (!cycle && visit(next)) cycle = true;
-        state[m] = 2;
-        cycle
-      }
-    }
-    members.Exists(visit)
-  }
-
-  /// Whether one method reaches another through calls with contracts.
-  static Calls(collected : SCG.Dictionary[string, Collector], from : string, target : string) : bool
-  {
-    def seen = SCG.HashSet();
-    def stack = SCG.Stack();
-    stack.Push(from);
-    mutable found = false;
-    while (!found && stack.Count > 0)
-    {
-      def next = stack.Pop();
-      mutable collector;
-      when (seen.Add(next) && collected.TryGetValue(next, out collector))
-        foreach (d in collector.Dependencies) if (d == target) found = true else stack.Push(d)
-    }
-    found
-  }
-
-  static Order(graph : SCG.List[string * SCG.List[string]], cyclic : SCG.HashSet[string]) : SCG.List[string]
-  {
-    def order = SCG.List();
-    def waiting = SCG.Dictionary();
-    def successors = SCG.Dictionary();
-    def node(name : string) : void
-    { unless (waiting.ContainsKey(name)) { waiting[name] = 0; successors[name] = SCG.List(); order.Add(name) } }
-    foreach ((name, predecessors) in graph)
-    {
-      node(name);
-      foreach (p in predecessors) { node(p); successors[p].Add(name); waiting[name] = waiting[name] + 1 }
-    }
-    def result = SCG.List();
-    mutable ready = SCG.List();
-    foreach (name when waiting[name] == 0 in order) ready.Add(name);
-    while (ready.Count > 0)
-    {
-      def group = ready;
-      ready = SCG.List();
-      result.AddRange(group);
-      foreach (name in group)
-        foreach (next in successors[name])
-        {
-          waiting[next] = waiting[next] - 1;
-          when (waiting[next] == 0) ready.Add(next);
-        }
-    }
-    // (contracts that call each other in a cycle are proved each assuming the others for the calls that return, as a
-    // method calling itself is: what they return is right whenever they return; whether they end is not shown)
-    // (what is left is in a cycle or waits on one: each cycle's members go before what waits on them)
-    def reaches(from : string, target : string) : bool
-    {
-      def seen = SCG.HashSet();
-      def stack = SCG.Stack(successors[from]);
-      mutable found = false;
-      while (!found && stack.Count > 0)
-      {
-        def next = stack.Pop();
-        if (next == target) found = true
-        else when (seen.Add(next)) foreach (after in successors[next]) stack.Push(after)
-      }
-      found
-    }
-    def pending = SCG.List();
-    foreach (name in order) unless (result.Contains(name)) { pending.Add(name); when (reaches(name, name)) _ = cyclic.Add(name) }
-    def done = SCG.HashSet(result);
-    while (pending.Count > 0)
-    {
-      def ready(name : string) : bool
-      {
-        mutable ok = true;
-        foreach ((n, predecessors) when n == name in graph)
-          foreach (p in predecessors) unless (done.Contains(p) || (reaches(p, name) && reaches(name, p))) ok = false;
-        ok
-      }
-      def next = pending.Find(ready) ?? pending[0];
-      _ = pending.Remove(next); _ = done.Add(next); result.Add(next);
-    }
-    result
-  }
-
-  public Run() : void
-  {
-    Lean.Add("import Lean"); Lean.Add("");
-    // (the range of a product of two numbers at least 0, for the obligations that multiply two unknowns)
-    Lean.Add("theorem product_range {a b la ha lb hb : Int} (h1 : la ≤ a) (h2 : a ≤ ha) (h3 : lb ≤ b) (h4 : b ≤ hb)");
-    Lean.Add("    (n1 : 0 ≤ la) (n2 : 0 ≤ lb) : la * lb ≤ a * b ∧ a * b ≤ ha * hb :=");
-    Lean.Add("  ⟨Int.mul_le_mul h1 h3 n2 (Int.le_trans n1 h1),");
-    Lean.Add("   Int.mul_le_mul h2 h4 (Int.le_trans n2 h3) (Int.le_trans (Int.le_trans n1 h1) h2)⟩");
-    Lean.Add("");
-    // (what a quotient rounded toward zero is, for the obligations that divide by a constant)
-    Lean.Add("theorem tdiv_facts (a c : Int) (hc : 0 < c) :");
-    Lean.Add("    (0 ≤ a → c * Int.tdiv a c ≤ a ∧ a < c * Int.tdiv a c + c) ∧ (a ≤ 0 → a ≤ c * Int.tdiv a c ∧ c * Int.tdiv a c < a + c)");
-    Lean.Add("    ∧ Int.tmod a c = a - c * Int.tdiv a c := by");
-    Lean.Add("  have d := Int.tmod_def a c");
-    Lean.Add("  have l1 := Int.tmod_lt_of_pos a hc");
-    Lean.Add("  have l2 := Int.lt_tmod_of_pos a hc");
-    Lean.Add("  refine ⟨fun h => ?_, fun h => ?_, d⟩");
-    Lean.Add("  · have := Int.tmod_nonneg c h; omega");
-    Lean.Add("  · have := Int.tmod_nonneg c (show 0 ≤ -a by omega)");
-    Lean.Add("    rw [Int.neg_tmod] at this; omega");
-    Lean.Add("");
-    // (what unchecked arithmetic gives: the number moved by whole turns into the type's range)
-    Lean.Add("def wrapTo (turn below number : Int) : Int := (number + below) % turn - below");
-    Lean.Add("");
-    // (a square is at least 0, for the obligations that multiply unknowns)
-    Lean.Add("theorem self_mul_nonneg (x : Int) : 0 ≤ x * x := by");
-    Lean.Add("  rcases Int.le_total 0 x with h | h");
-    Lean.Add("  · exact Int.mul_nonneg h h");
-    Lean.Add("  · exact Int.mul_nonneg_of_nonpos_of_nonpos h h");
-    Lean.Add("");
-    Lean.Add(DivisionLemma);
-    when (Methods.Exists(m => m.Strings("arrays").Count > 0)) Lean.Add(ArrayLemmas);
-    Math.Add("# Scalar contract proof obligations");
-    def byName = SCG.Dictionary();
-    def keys = SCG.List();
-    def everything = SCG.List(Methods); everything.AddRange(Imported);
-    foreach (method in everything)
-    {
-      def key = method.Key;
-      when (byName.ContainsKey(key)) throw ProofError("duplicate or overloaded contract " + ProofEngine.Dotted(key));
-      byName[key] = method;
-      keys.Add(key);
-    }
-    def collected = SCG.Dictionary();
-    def graph = SCG.List();
-    foreach (key in keys)
-      when (byName[key].VerifiedAssembly == null && !byName[key].IsClaim)
-      {
-        def collector = Collector(byName[key], byName, Definitions, SCG.List());
-        try { collector.Run(); collected[key] = collector }
-        catch
-        {
-          | error is ProofError when Implicit =>
-            when (Demanded.Contains(ProofEngine.Dotted(key))) Unfinished.Add((ProofEngine.Dotted(key), error.Message))
-        }
-      }
-    // (the claims about every value, each using those before it)
-    def claims = SCG.List();
-    foreach (key when byName[key].IsClaim in keys)
-    {
-      def collector = Collector(byName[key], byName, Definitions, SCG.List(claims));
-      try { collector.Run(); collected[key] = collector; claims.Add(byName[key]) }
-      catch { | error is ProofError => Unread.Add((ProofEngine.From(byName[key]["result"], 1)[0], error.Message, error.Final)) }
-    }
-    // (a method not proved on its own may use a claim, unless the claim's own proof uses that method's contract)
-    when (claims.Count > 0)
-    {
-      def rests(claim : string, target : string) : bool
-      {
-        def seen = SCG.HashSet(); def stack = SCG.Stack(); stack.Push(claim);
-        mutable found = false;
-        while (!found && stack.Count > 0)
-        {
-          def next = stack.Pop();
-          mutable c;
-          when (seen.Add(next) && collected.TryGetValue(next, out c))
-          {
-            foreach (d in c.Dependencies) if (d == target) found = true else stack.Push(d);
-            foreach (d in c.UsedClaims) stack.Push(d)
-          }
-        }
-        found
-      }
-      foreach (key when collected.ContainsKey(key) && !byName[key].IsClaim in keys)
-        when (collected[key].Checks.Exists(check => { Solve(check); !check.Outcome.Proved }) || collected[key].Assumed.Count > 0)
-        {
-          def usable = claims.FindAll(c => !rests(c.Key, key));
-          when (usable.Count > 0)
-          {
-            def collector = Collector(byName[key], byName, Definitions, usable);
-            collector.Run();
-            when (collector.UsedClaims.Count > 0) collected[key] = collector
-          }
-        }
-    }
-    foreach (key when collected.ContainsKey(key) in keys)
-      foreach ((what, call) in collected[key].Releases) Relies.Add((ProofEngine.Dotted(key), what, call));
-    foreach (key when collected.ContainsKey(key) in keys)
-    {
-      def inside = SCG.List();
-      foreach (d when collected.ContainsKey(d) && d != key in collected[key].Dependencies) inside.Add(d);
-      foreach (d when !inside.Contains(d) in collected[key].UsedClaims) inside.Add(d);
-      graph.Add((key, ProofEngine.Sorted(inside)));
-    }
-    def cyclic = SCG.HashSet();
-    def order = Order(graph, cyclic);
-    for (mutable index = 1; index <= order.Count; index++)
-    {
-      def key = order[index - 1];
-      def method = byName[key];
-      def collector = collected[key];
-      def trace = collector.Trace;
-      def ns = "Contract" + index.ToString();
-      def member = ProofEngine.Dotted(key);
-      def failedBefore = Failed.Count;
-      Uses[member] = ProofEngine.Sorted(collector.Dependencies).ConvertAll(ProofEngine.Dotted);
-      Plain.Add(ProofEngine.AsciiMath(trace[0]));
-      Plain.Add("Lean namespace: " + ns);
-      Math.AddRange(["", "## " + method.Text("name"), "", "Source: " + method.Text("source")]);
-      Lean.Add("namespace " + ns);
-      when (collector.Dependencies.Count > 0)
-      {
-        def references = string.Join(", ", ProofEngine.Sorted(collector.Dependencies).ConvertAll(ProofEngine.Dotted));
-        Plain.Add("Callee contracts: " + references);
-        Math.AddRange(["", "Callee contracts: " + references]);
-      }
-      when (collector.UsedClaims.Count > 0)
-      {
-        def used = "Uses: " + string.Join(", ", ProofEngine.Sorted(collector.UsedClaims).ConvertAll(ProofEngine.Dotted));
-        Plain.Add(used);
-        Math.AddRange(["", used]);
-      }
-      Math.AddRange(["", "### Steps", ""]);
-      for (mutable number = 1; number < trace.Count; number++)
-      {
-        def step = member + "/S" + number.ToString();
-        def line = trace[number];
-        Plain.Add("[" + step + "] " + ProofEngine.AsciiMath(line));
-        Math.Add("- **" + step + "** " + line);
-        foreach (part in line.Split('\n')) Lean.Add("-- [" + step + "] " + part);
-      }
-      Math.AddRange(["", "### Obligations"]);
-      foreach (check in collector.Checks)
-      {
-        Total++;
-        def reference = ns + "." + check.Name;
-        def step = member + "/S" + check.Step.ToString();
-        Plain.Add("  " + reference + " at " + step);
-        def quantified = System.Text.StringBuilder();
-        foreach (p in check.Parameters) _ = quantified.Append("∀ " + p + " : " + (if (p.StartsWith("array_data")) "ℤ → ℤ" else "ℤ") + ", ");
-        def hypotheses = string.Join(" ∧ ", check.Assumptions.ConvertAll(fact => "(" + fact + ")"));
-        def statement = if (check.Assumptions.Count > 0) "(" + hypotheses + ") → (" + check.Goal + ")" else check.Goal;
-        Math.AddRange(["", "**" + reference + "** at **" + step + "**", "", "`" + quantified.ToString() + statement + "`"]);
-        def leanStart = Lean.Count;
-        Lean.Add("-- " + reference + " at " + step);
-        Lean.Add("theorem " + check.Name);
-        foreach (p in check.Parameters) Lean.Add("    (" + p + " : " + (if (p.StartsWith("array_data")) "Int → Int" else "Int") + ")");
-        for (mutable i = 0; i < check.Assumptions.Count; i++)
-        {
-          def hypothesis = "h" + i.ToString();
-          Plain.Add("    " + reference + "/" + hypothesis + "   " + ProofEngine.AsciiMath(check.Assumptions[i]));
-          Math.Add("\n- `" + reference + "/" + hypothesis + "` `" + check.Assumptions[i] + "`");
-          Lean.Add("    (" + hypothesis + " : " + check.Assumptions[i] + ")");
-        }
-        Lean.Add("    : " + check.Goal + " := " + LeanProof(check));
-        // (Lean has no theory of the float operations here: the statement is kept as a comment)
-        when (check.Goal.Contains("(float") || check.Assumptions.Exists(fact => fact.Contains("(float")))
-        {
-          for (mutable i = leanStart; i < Lean.Count; i++) Lean[i] = "-- " + Lean[i];
-          Lean.Add("-- (floats: proved by the compiler with the rounding rules of IEEE 754, not checked by Lean)")
-        }
-        Lean.Add("");
-        if (check.Broken == null) Solve(check)
-        else check.Outcome = ProofOutcome(false, SCG.List(["It was run: with " + check.Broken + " it is false."]));
-        def verdict = if (check.Outcome.Proved) "proved:" else "NOT PROVED:";
-        Plain.Add("    " + verdict);
-        foreach (line in check.Outcome.Steps) Plain.Add("    | " + line);
-        Math.AddRange(["", (if (check.Outcome.Proved) "Proved" else "**Not proved**") + " (" + reference + "):", ""]);
-        foreach (line in check.Outcome.Steps) Math.Add("    " + line);
-        unless (check.Outcome.Proved) { Failed.Add(reference + " at " + step); FailedChecks.Add((member, reference + " at " + step, check)) }
-      }
-      mutable separation;
-      when (Separation.TryGetValue(member, out separation))
-      {
-        def (separate, keep, lines) = separation;
-        when (keep) _ = KeepChecks.Add(member);
-        Total++;
-        def reference = member + " argument separation";
-        Plain.Add("  " + reference + " (no ownership mode is declared, so every call must give different objects; the evidence:)");
-        Math.AddRange(["", "**" + reference + "** (no ownership mode is declared, so every call must give different objects):", ""]);
-        foreach (line in lines) { Plain.Add("    | " + line); Math.Add("    " + line) }
-        Plain.Add("    " + (if (separate) "proved" else "NOT PROVED"));
-        unless (separate) Failed.Add(reference);
-      }
-      // (what it assumes, itself and through what it uses: proved, then, only as far as those hold)
-      def assumes = collector.Assumed.ConvertAll(a => a[3].GetString() + " (line " + a[4][1].GetInt32().ToString() + ")");
-      def through = SCG.List(collector.Dependencies); through.AddRange(collector.UsedClaims);
-      foreach (d in ProofEngine.Sorted(through))
-      {
-        mutable more;
-        when (Assumes.TryGetValue(ProofEngine.Dotted(d), out more)) foreach (a in more) unless (assumes.Contains(a)) assumes.Add(a)
-      }
-      when (assumes.Count > 0)
-      {
-        Assumes[member] = assumes;
-        def assuming = (if (Failed.Count == failedBefore) "Proved, assuming: " else "Assumes: ") + string.Join("; ", assumes);
-        Plain.Add("  " + assuming);
-        Math.AddRange(["", assuming]);
-      }
-      when (Failed.Count == failedBefore && assumes.Count == 0) _ = FullyProved.Add(member);
-      def (ends, notes, trusts) = Termination(key, method, collector, collected, byName, cyclic, Failed.Count == failedBefore);
-      when (ends && !method.IsClaim) _ = Terminating.Add(member);
-      def ending = (if (ends) "Terminates: yes, " else "Terminates: not shown, ") + string.Join("; ", notes);
-      // (a claim is about the calls in it that return: there is nothing of its own to end)
-      unless (method.IsClaim) { Plain.Add("  " + ending); Math.AddRange(["", ending]) }
-      unless (collector.Releases.Count == 0)
-      {
-        def released = "Relies on: " + string.Join("; ", collector.Releases.ConvertAll((what, call) => what + " not written by another thread at the call to " + call))
-                       + " (the automatic lock is let go there; where this runs on several threads the call sites check it)";
-        Plain.Add("  " + released);
-        Math.AddRange(["", released]);
-      }
-      when (collector.ThrowPaths.Count > 0)
-      {
-        def possible = collector.ThrowPaths.FindAll((_, can) => can);
-        def throwing = if (possible.Count == 0) "Throws: no `throw' here can run (on every path to one, the facts there cannot all hold)"
-                       else "Throws: it may throw, at " + string.Join("; ", possible.ConvertAll((path, _) => path + " / throw"));
-        Plain.Add("  " + throwing);
-        Math.AddRange(["", throwing]);
-      }
-      unless (trusts.Count == 0)
-      {
-        def trusted = "Trusted, not proved here: " + string.Join("; ", trusts);
-        Plain.Add("  " + trusted);
-        Math.AddRange(["", trusted]);
-      }
-      Plain.Add("");
-      Lean.Add("end " + ns); Lean.Add("");
-    }
-    Plain.Add(if (Failed.Count == 0) "The compiler proved all " + Total.ToString() + " obligations."
-              else "The compiler did not prove " + Failed.Count.ToString() + " of " + Total.ToString() + " obligations: "
-                   + string.Join(", ", Failed) + ".");
-  }
-
-  /// The solver's answer for one obligation, with its hypotheses named h0, h1, ... as the report lists them.
-  static Solve(check : ProofCheck) : void
-  {
-    check.Outcome =
-      try
-      {
-        def facts = SCG.List();
-        for (mutable i = 0; i < check.Assumptions.Count; i++) facts.Add(("h" + i.ToString(), ProofText.Parse(check.Assumptions[i])));
-        ProofSolver.Prove(Nemerle.Collections.NList.FromArray(facts.ToArray()), ProofText.Parse(check.Goal))
-      }
-      catch
-      {
-        | error is System.FormatException => ProofOutcome(false, SCG.List(["The solver could not read this obligation: " + error.Message]))
-      }
-  }
-
-  public Write(directory : string) : void
-  {
-    _ = System.IO.Directory.CreateDirectory(directory);
-    foreach ((name, lines) in [("proof.txt", Plain), ("proof.md", Math), ("proof.lean", Lean)])
-      System.IO.File.WriteAllText(System.IO.Path.Combine(directory, name), string.Join("\n", lines) + "\n", System.Text.UTF8Encoding(false));
-  }
+  public this(books : SCG.List[ProofBook]) { Books = books }
 }
 
-/// `ncc -prove': each method with a contract leaves its record, read from its typed body (proof_typed), in the
-/// manager's `Nemerle.ProofRecords' list while typing; after the ownership and effect checks pass, the records are proved and the reports written. A verified
-/// library (`-prove-library') carries its methods' records in their summaries (method_summary); one compiled before
-/// them, as the resource `Nemerle.VerifiedContracts.v1'.
+/// The proofs of a compile: made once every method is typed and before any code is emitted, so that checks that are
+/// proved are left out of it. Claims alone turn it on; `-prove:DIR' also proves every method with a contract and writes
+/// the reports, and `-prove-library' says in the DLL what was proved, for callers that pin it (proof_pins).
 internal module ProofDriver
 {
-  public ResourceName : string = "Nemerle.VerifiedContracts.v1";
-  /// (a run of one compile: the pins of the libraries it used, and whether it embeds a summary)
-  runs : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, SCG.Dictionary[string, string]] = System.Runtime.CompilerServices.ConditionalWeakTable();
-
-  /// (a compile's verified libraries, read before typing: their summaries, pins, and the methods that change nothing)
-  libraries : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, SCG.List[object]] = System.Runtime.CompilerServices.ConditionalWeakTable();
+  proofs : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, ProofRun] = System.Runtime.CompilerServices.ConditionalWeakTable();
 
   public Prepare(manager : ManagerClass) : void
   {
@@ -757,152 +37,87 @@ internal module ProofDriver
     when (manager.Options.ProofLibrary && manager.Options.ProofOutput == null) Message.Error("-prove-library needs -prove:DIR");
   }
 
-  /// What the typed bodies leave their records in.
+  /// What typing fills: the methods with contracts, and the evidence of calls.
   internal Ready(manager : ManagerClass) : void
   {
-    when (manager.Options.ProofOutput != null) Nemerle.Compiler.evidence.Evidence.Prepare(manager);
-    when (manager.Options.ProofOutput != null)
-      try
-      {
-        def (summaries, pins, unchanging) = Libraries(manager.Options.VerifiedLibraries.Reverse());
-        libraries.AddOrUpdate(manager, SCG.List.[object]([summaries : object, pins : object, unchanging : object]))
-      }
-      catch
-      {
-        | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
-        | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
-      }
     when (manager.Options.ProofOutput != null)
     {
-      manager.UserData["Nemerle.ProofRecords"] = SCG.List.[string]();
-      manager.UserData["Nemerle.ProofMethods"] = SCG.HashSet.[MethodBuilder]();
-      manager.UserData["Nemerle.ProofChecks"] = SCG.Dictionary.[string, SCG.List[Nemerle.Compiler.Parsetree.PExpr]]()
+      Nemerle.Compiler.evidence.Evidence.Prepare(manager);
+      Guarded(() => _ = ProofPins.Read(manager));
+      manager.UserData["Nemerle.ProofMethods"] = SCG.HashSet.[MethodBuilder]()
     }
   }
 
-  /// (the proof of a compile, made before its code is emitted, so that proved checks are left out of it)
-  proofs : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, ProofRun] = System.Runtime.CompilerServices.ConditionalWeakTable();
-
-  /// Proves the records, once every method is typed and before code is emitted: a fully proved method's
-  /// postcondition and loop invariant checks are not emitted, and the effect check may use the proofs.
-  public Prove(manager : ManagerClass) : void
+  Guarded(work : void -> void) : void
   {
-    def options = manager.Options;
-    when (options.ProofOutput == null || Message.SeenError || Proof(manager) != null || manager.UserData.Contains("Nemerle.ProofTried")) return;
-    manager.UserData["Nemerle.ProofTried"] = true;
-    try
-    {
-      def kept = Nemerle.Compiler.proof_facts.ProofFacts.Prove(manager);
-      when (Message.SeenError) return;
-      mutable proved = kept;
-      // (the statements about every value first, in the order they are written: what comes after may use them)
-      foreach (claim in Nemerle.Compiler.proof_facts.ProofFacts.Postponed(manager)) proved += Nemerle.Compiler.proof_facts.ProofFacts.ProveGeneral(manager, claim);
-      proved += Nemerle.Compiler.proof_facts.ProofFacts.ProveMethods(manager);
-      when (Message.SeenError) return;
-      // (never silent: one the prover did not read is an error)
-      foreach (claim in Nemerle.Compiler.proof_claims.ProofClaims.All(manager))
-        unless (claim.Seen) Message.Error(claim.At, "cannot prove the " + claim.Kind + " `" + claim.Text + "' here: the prover never came to it");
-      when (Message.SeenError) return;
-      Nemerle.Compiler.proof_facts.ProofFacts.Gather(manager);
-      def sink = manager.UserData["Nemerle.ProofRecords"] :> SCG.List[string];
-      def records = SCG.List();
-      lock (sink) foreach (text in sink) records.Add(ProofRecord(JsonDocument.Parse(text).RootElement));
-      def implicit = Nemerle.Compiler.proof_claims.ProofClaims.Implicit(manager);
-      when (records.Count == 0 && implicit) return;
-      when (records.Count == 0 && proved > 0) { Message.Hint("contract proof: " + proved.ToString() + " fact(s) and contract(s) of classes, files and objects proved"); return }
-      when (records.Count == 0) throw ProofError("no postconditions were exported: -prove proves methods with `ensures' contracts");
-      mutable loaded;
-      unless (libraries.TryGetValue(manager, out loaded)) throw ProofError("the verified libraries could not be read");
-      def imported = loaded[0] :> SCG.List[ProofRecord];
-      def pins = loaded[1] :> SCG.Dictionary[string, string];
-      def run = ProofRun(records, imported);
-      run.Implicit = implicit;
-      foreach (claim in Nemerle.Compiler.proof_claims.ProofClaims.All(manager))
-      {
-        _ = run.Demanded.Add(claim.Method.DeclaringType.FullName + "." + claim.Method.Name)
-      }
-      // (a parameter without an ownership mode: the evidence of every call must show it is no other argument's object)
-      foreach (record in records)
-      {
-        def placeholders = record.Strings("placeholders");
-        when (placeholders.Count > 0)
-        {
-          def names = Nemerle.Collections.NList.FromArray(record.Strings("argumentOrder").ToArray());
-          def references = record.Strings("references");
-          def modes = record.Strings("referenceModes");
-          def pairs = SCG.List();
-          for (mutable i = 0; i < references.Count; i++)
-            for (mutable j = i + 1; j < references.Count; j++)
-              when ((placeholders.Contains(references[i]) || placeholders.Contains(references[j]))
-                    && (modes[i] == "exclusive" || modes[j] == "exclusive"))
-                pairs.Add((references[i], references[j]));
-          def key = ProofEngine.Dotted(record.Key);
-          // (this evidence is every call of the method: the next compile reads all of them again)
-          when (pairs.Count > 0 && manager.Incremental != null) manager.Incremental.EveryCall = true;
-          when (pairs.Count > 0) run.Separation[key] = Nemerle.Compiler.evidence.Evidence.Separate(manager, key, names, Nemerle.Collections.NList.FromArray(pairs.ToArray()))
-        }
-      }
-      run.Run();
-      foreach ((claim, why, final) in run.Unread)
-        match (SCG.List(Nemerle.Compiler.proof_claims.ProofClaims.All(manager)).Find(c => c.General != null && c.At.Equals(Place(claim[4])) && c.Text == claim[3].GetString()))
-        {
-          | general when general == null || final => Message.Error(Place(claim[4]), "cannot prove the " + claim[1].GetString() + " `" + claim[3].GetString() + "': " + why)
-          | general => proved += Nemerle.Compiler.proof_facts.ProofFacts.ProveGeneral(manager, general)
-        }
-      // (what a function's record does not show, following its code may: numbers there may not fit, and loops need no invariant)
-      foreach ((member, why) in run.Unfinished)
-        match (Nemerle.Compiler.proof_facts.ProofFacts.Retry(manager, member))
-        {
-          | null => throw ProofError(why)
-          | told => foreach ((at, text) in told) Message.Error(at, text)
-        }
-      when (implicit)
-        foreach (member in SCG.HashSet(run.FailedChecks.ConvertAll((member, _, _) => member)))
-        {
-          def own = run.FailedChecks.FindAll((m, _, _) => m == member);
-          unless (own.Exists((_, _, check) => check.Broken != null))
-            match (Nemerle.Compiler.proof_facts.ProofFacts.Retry(manager, member))
-            {
-              | null => ()
-              | told =>
-                def about = own.Exists((_, _, check) => check.About.IsSome);
-                foreach ((_, failed, check) as one in own)
-                  when (told.Count == 0 || !about || check.About.IsNone) { _ = run.Failed.Remove(failed); _ = run.FailedChecks.Remove(one) }
-                unless (about) foreach ((at, text) in told) Message.Error(at, text)
-            }
-        }
-      // (what the proofs rely on goes into the summaries the call sites are checked with)
-      def store = Nemerle.Compiler.stale_checks.StaleChecks.GetStore(manager);
-      foreach ((owner, what, call) in run.Relies)
-      {
-        mutable summary;
-        when (store.Summaries.TryGetValue(owner, out summary))
-          _ = summary.AddRely(Nemerle.Compiler.stale_checks.StaleChecks.Rely(what,
-                "the proof of `" + owner + "' keeps what it knows about `" + what + "' across its call to `" + call + "'", Nemerle.Compiler.AST.Location.Default));
-      }
-      // (the resume rule: a handler may resume a frame more than once, and every resume sees the locals as they were
-      // left, so a proof of one run through the body does not cover it: such a method keeps its checks)
-      foreach (member in SCG.List(run.FullyProved))
-        when (Nemerle.Compiler.evidence.Evidence.Suspends(manager, member) && run.KeepChecks.Add(member))
-          run.Plain.Add("  " + member + " calls something that may leave its frame to an effect handler, which may resume it more than once: its checks stay in the code");
-      proofs.AddOrUpdate(manager, run);
-      runs.AddOrUpdate(manager, pins);
-      match (manager.UserData["Nemerle.ProofChecks"])
-      {
-        | checks is SCG.Dictionary[string, SCG.List[Nemerle.Compiler.Parsetree.PExpr]] =>
-          def skipped = SCG.HashSet.[object](System.Collections.Generic.ReferenceEqualityComparer.Instance);
-          def places = SCG.HashSet();
-          lock (checks) foreach (pair in checks) when (run.FullyProved.Contains(pair.Key) && !run.KeepChecks.Contains(pair.Key))
-            foreach (check in pair.Value) { _ = skipped.Add(check); _ = places.Add(check.Location.ToString()) }
-          manager.UserData["Nemerle.ProvedChecks"] = skipped;
-          manager.UserData["Nemerle.ProvedCheckPlaces"] = places
-        | _ => ()
-      }
-    }
+    def failed(error : System.Exception) : void { Message.Error("contract proof did not complete: " + error.Message) }
+    try work()
     catch
     {
-      | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
-      | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
+      | error is System.IO.IOException => failed(error)
+      | error is System.IO.InvalidDataException => failed(error)
+      | error is System.UnauthorizedAccessException => failed(error)
+    }
+  }
+
+  Directory(manager : ManagerClass) : string { System.IO.Path.GetFullPath(manager.Options.ProofOutput) }
+
+  public Prove(manager : ManagerClass) : void
+  {
+    when (manager.Options.ProofOutput == null || Message.SeenError || manager.UserData.Contains("Nemerle.ProofTried")) return;
+    manager.UserData["Nemerle.ProofTried"] = true;
+    // (only claims: nothing is reported, and a contract alone stays a check at run time)
+    def implicit = ProofClaims.Implicit(manager);
+    def books = if (implicit) null else SCG.List();
+    mutable proved = ProofFacts.Prove(manager, books);
+    // (the statements about every value first, in the order they are written: what comes after may use them)
+    unless (Message.SeenError)
+    {
+      foreach (claim in ProofFacts.Postponed(manager)) proved += ProofFacts.ProveGeneral(manager, claim, books);
+      proved += ProofFacts.ProveMethods(manager, books)
+    }
+    // (never silent: one the prover did not read is an error)
+    unless (Message.SeenError)
+      foreach (claim in ProofClaims.All(manager))
+        unless (claim.Seen) Message.Error(claim.At, "cannot prove the " + claim.Kind + " `" + claim.Text + "' here: the prover never came to it");
+    unless (Message.SeenError) ProofFacts.Gather(manager);
+    unless (implicit)
+    {
+      when (books.Count == 0 && proved == 0 && !Message.SeenError)
+        Message.Error("contract proof did not complete: there is nothing to prove (-prove proves methods with `ensures' contracts, facts and properties)");
+      foreach ((by, at, why) in ProofFacts.NullsPassed(manager))
+      {
+        Message.Error(at, why);
+        foreach (book when ReferenceEquals(book.Method, by) in books) book.Failed.Add((at, why))
+      }
+      ProofFacts.Terminate(manager, books);
+      def run = ProofRun(books);
+      def (skipped, places) = (SCG.HashSet.[object](SCG.ReferenceEqualityComparer.Instance), SCG.HashSet());
+      foreach (book in books)
+      {
+        when (book.Whole)
+        {
+          match (ProofFacts.MustBeObjects(manager, book.Method)) { | [] => () | names => book.Notes.Insert(0, "Its callers must not pass null for: " + string.Join(", ", names)) }
+          when (book.Failed.Count == 0)
+          {
+            _ = run.FullyProved.Add(book.Name);
+            // (the resume rule: a handler may resume a frame more than once, and every resume sees the locals as they
+            // were left, so a proof of one run through the body does not cover it: such a method keeps its checks)
+            when (!book.Keep && Nemerle.Compiler.evidence.Evidence.Suspends(manager, book.Name))
+            {
+              book.Keep = true;
+              book.Notes.Add("It calls something that may leave it to an effect handler, which may resume it more than once: its checks stay in the code")
+            }
+            unless (book.Keep) foreach (check in book.Checks) { _ = skipped.Add(check); _ = places.Add(check.Location.ToString()) }
+          }
+        }
+        run.Report.Add(book)
+      }
+      proofs.AddOrUpdate(manager, run);
+      manager.UserData["Nemerle.ProvedChecks"] = skipped;
+      manager.UserData["Nemerle.ProvedCheckPlaces"] = places;
+      // (an error ends the compile here: what is not proved is in the reports as well)
+      when (Message.SeenError) Guarded(() => run.Report.Write(Directory(manager)))
     }
   }
 
@@ -916,78 +131,28 @@ internal module ProofDriver
     }
   }
 
-  /// Whether every obligation of a method is proved: in this compilation, or by a verified library that says what
-  /// the method's effects are when its precondition holds.
+  /// Whether every obligation of a method is proved: in this compile, or in a pinned library that says what the
+  /// method's effects are when what it requires holds.
   public FullyProved(manager : ManagerClass, method : IMethod) : bool
   {
-    def run = Proof(manager);
-    def key = method.DeclaringType.FullName + "." + method.Name;
-    run != null && (run.FullyProved.Contains(key) || match (run.Record(key)) { | null => false | record => record.VerifiedAssembly != null && GuardedEffects(manager, method) != null })
+    match (method)
+    {
+      | _ is MethodBuilder => def run = Proof(manager); run != null && run.FullyProved.Contains(method.DeclaringType.FullName + "." + method.Name)
+      | _ => GuardedEffects(manager, method) != null
+    }
   }
 
-  /// What a verified library says a method's effects are when its precondition holds, or null.
+  /// What a pinned library says a method's effects are when what it requires holds, or null.
   public GuardedEffects(manager : ManagerClass, method : IMethod) : string
-  {
-    def run = Proof(manager);
-    def record = if (run == null) null else run.Record(method.DeclaringType.FullName + "." + method.Name);
-    if (record != null && record.VerifiedAssembly != null && record.Has("guardedEffects") && record["guardedEffects"].ValueKind == JsonValueKind.String)
-      record["guardedEffects"].GetString()
-    else null
-  }
+  { match (if (Proof(manager) == null) null else ProofPins.Of(manager, method)) { | null => null | proved => proved.Effects } }
 
-  /// Notes each fully proved method's effects when its precondition holds, for a verified library's summary.
+  /// Notes each fully proved method's effects when what it requires holds, for callers of a proved library.
   public NoteEffects(manager : ManagerClass, render : IMethod -> string) : void
   {
     def run = Proof(manager);
-    match (manager.UserData["Nemerle.ProofMethods"])
-    {
-      | methods is SCG.HashSet[MethodBuilder] when run != null =>
-        foreach (method in methods)
-        {
-          def key = method.DeclaringType.FullName + "." + method.Name;
-          when (run.FullyProved.Contains(key))
-            match (render(method)) { | null => () | text => run.GuardedEffects[key] = text }
-        }
-      | _ => ()
-    }
-  }
-
-  /// Whether a pinned verified library says that a method of it changes neither its object nor anything it is given.
-  public LibraryUnchanging(manager : ManagerClass, method : IMethod) : bool
-  {
-    mutable loaded;
-    if (method is MethodBuilder || !libraries.TryGetValue(manager, out loaded)) false
-    else
-    {
-      def unchanging = loaded[2] :> SCG.HashSet[string];
-      def assembly = try { method.DeclaringType.SystemType.Assembly.GetName().Name } catch { | _ is System.Exception => null };
-      assembly != null && unchanging.Contains(assembly + "|" + method.DeclaringType.FullName + "." + method.Name)
-    }
-  }
-
-  /// The methods of this compilation that change neither their object nor anything they are given (all overloads of
-  /// the name), for a verified library's summary.
-  Unchanging(manager : ManagerClass) : SCG.List[string]
-  {
-    def holders = Nemerle.Compiler.borrow_holders.BorrowHolders.For(manager);
-    def writing = SCG.HashSet();
-    def candidates = SCG.SortedSet(System.StringComparer.Ordinal);
-    def visit(type : Nemerle.Compiler.type_builder.TypeBuilder) : void
-    {
-      foreach (member in type.GetDirectMembers())
-        match (member)
-        {
-          | method is MethodBuilder when !method.IsConstructor && !method.Name.StartsWith("_N_") =>
-            def key = type.FullName + "." + method.Name;
-            if (holders.Writes(method)) _ = writing.Add(key) else _ = candidates.Add(key)
-          | _ => ()
-        }
-      foreach (nested in type.DeclaredNestedTypes) visit(nested)
-    }
-    foreach (type in manager.Hierarchy.TopTypeBuilders()) visit(type);
-    def result = SCG.List();
-    foreach (key in candidates) unless (writing.Contains(key)) result.Add(key);
-    result
+    when (run != null)
+      foreach (book when run.FullyProved.Contains(book.Name) in run.Books)
+        match (render(book.Method)) { | null => () | text => run.GuardedEffects[book.Name] = text }
   }
 
   /// Whether the check written at this place is proved and left out of the code (for the effect check).
@@ -1000,9 +165,6 @@ internal module ProofDriver
     }
   }
 
-  static Place(at : JsonElement) : Nemerle.Compiler.AST.Location
-  { Nemerle.Compiler.AST.Location(at[0].GetString(), at[1].GetInt32(), at[2].GetInt32(), at[3].GetInt32(), at[4].GetInt32()) }
-
   /// The proof of this compile, or null.
   public Proof(manager : ManagerClass) : ProofRun
   {
@@ -1010,276 +172,39 @@ internal module ProofDriver
     if (proofs.TryGetValue(manager, out run)) run else null
   }
 
-  /// Reports the proof once the ownership and effect checks have passed: the reports, an error per obligation that
-  /// is not proved, and a verified library's summaries.
+  /// Reports the proofs once the ownership and effect checks have passed.
   public Run(manager : ManagerClass) : void
   {
-    def options = manager.Options;
     def run = Proof(manager);
-    when (options.ProofOutput == null || Message.SeenError || run == null) return;
-    try
-    {
-      def implicit = run.Implicit;
-      def directory = if (implicit) "" else System.IO.Path.GetFullPath(options.ProofOutput);
-      unless (implicit) run.Write(directory);
-      def report = if (implicit) "" else System.IO.Path.Combine(directory, "proof.txt");
-      def see = if (implicit) "" else " (see " + report + ")";
-      def told = SCG.HashSet();
-      foreach ((_, failed, check) in run.FailedChecks)
-        match (check.About)
-        {
-          | Some(claim) =>
-            _ = told.Add(failed);
-            def named = "the " + claim[1].GetString() + " `" + claim[3].GetString() + "'";
-            def example = if (check.Broken != null) ": it is false for " + check.Broken
-                          else if (check.Outcome.HasExample && check.Readable(check.Outcome.Example) != null) ": it could not rule out " + check.Readable(check.Outcome.Example) else "";
-            match (check.Write)
-            {
-              | Some(at) => Message.Error(Place(at), "this may break " + named + " (line " + claim[4][1].GetInt32().ToString() + "), which must hold to the end of its block" + example + see)
-              | None =>
-                def again = if (check.Name.EndsWith("_fact_kept")) " may be broken by a later call" else if (check.Broken != null) " does not hold" else " is not proved";
-                Message.Error(Place(claim[4]), named + again + (if (check.Broken != null && check.Broken == "it is false") "" else example) + see)
-            }
-          | None => ()
-        }
-      foreach (failed when !told.Contains(failed) in run.Failed)
-        unless (implicit && !run.FailedChecks.Exists((member, f, _) => f == failed && run.Demanded.Contains(member)))
-          Message.Error("contract proof: " + failed + " is not proved" + see);
-      when (run.Failed.Count == 0 && !implicit)
+    when (run != null && !Message.SeenError)
+      Guarded(() =>
       {
+        run.Report.Write(Directory(manager));
         def skipped = match (manager.UserData["Nemerle.ProvedChecks"]) { | s is SCG.HashSet[object] => s.Count | _ => 0 };
-        Message.Hint("contract proof: all " + run.Total.ToString() + " obligations proved (see " + report + ")"
-          + (if (skipped > 0) "; " + skipped.ToString() + " proved runtime check(s) left out of the code" else ""));
-        // (a readable copy of what the library's summaries carry)
-        mutable published;
-        when (options.ProofLibrary && manifests.TryGetValue(manager, out published))
-          System.IO.File.WriteAllBytes(System.IO.Path.Combine(directory, "verified.proof"), published);
-      }
-    }
-    catch
-    {
-      | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
-      | error is System.IO.IOException => Message.Error("contract proof did not complete: " + error.Message)
-    }
+        Message.Hint("contract proof: all " + run.Report.Total.ToString() + " obligations proved (see " + System.IO.Path.Combine(Directory(manager), "proof.txt") + ")"
+          + (if (skipped > 0) "; " + skipped.ToString() + " proved runtime check(s) left out of the code" else ""))
+      })
   }
 
-  manifests : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, array[byte]] = System.Runtime.CompilerServices.ConditionalWeakTable();
-
-  /// A verified library's records ride in its methods' summaries (`proof', `unchanging'), with the library's version
-  /// and pins in the assembly's (`library'); written while the types can still take attributes.
+  /// (`-prove-library') Says in the DLL what was proved, while the types can still take attributes.
   public Publish(manager : ManagerClass) : void
   {
     def run = Proof(manager);
-    mutable pins : SCG.Dictionary[string, string] = null;
-    unless (manager.Options.ProofLibrary && manager.Options.ProofOutput != null && run != null && run.Failed.Count == 0
-            && !Message.SeenError && runs.TryGetValue(manager, out pins)) return;
-    try
+    when (manager.Options.ProofLibrary && run != null && !Message.SeenError)
     {
-      def unchanging = Unchanging(manager);
-      def bytes = Manifest(run.Methods, pins, run.GuardedEffects, unchanging, run.Terminating);
-      manifests.AddOrUpdate(manager, bytes);
-      def builders = SCG.Dictionary.[string, SCG.List[MethodBuilder]]();
-      def visit(type : Nemerle.Compiler.type_builder.TypeBuilder) : void
-      {
-        foreach (method is MethodBuilder in type.GetDirectMembers())
-        {
-          def key = type.FullName + "." + method.Name;
-          mutable found;
-          unless (builders.TryGetValue(key, out found)) { found = SCG.List(); builders[key] = found }
-          found.Add(method)
-        }
-        foreach (nested in type.DeclaredNestedTypes) visit(nested)
-      }
-      foreach (type in manager.Hierarchy.TopTypeBuilders()) visit(type);
-      def put(key : string, kind : string, text : string, all : bool) : void
-      {
-        mutable found;
-        if (builders.TryGetValue(key, out found))
-          foreach (method in (if (all) found else SCG.List([found[0]]))) Nemerle.Compiler.method_summary.MethodSummary.Put(manager, method, kind, text)
-        else Nemerle.Compiler.method_summary.MethodSummary.Put(manager, null, kind, text)
-      }
-      def root = JsonDocument.Parse(bytes).RootElement;
-      def library = System.IO.MemoryStream();
-      def writer = Utf8JsonWriter(library);
-      writer.WriteStartObject();
-      writer.WriteNumber("version", 4);
-      writer.WritePropertyName("dependencies");
-      root.GetProperty("dependencies").WriteTo(writer);
-      writer.WriteEndObject();
-      writer.Flush();
-      Nemerle.Compiler.method_summary.MethodSummary.Put(manager, null, "library", System.Text.Encoding.UTF8.GetString(library.ToArray()));
-      foreach (record in root.GetProperty("methods").EnumerateArray())
-        put(ProofEngine.Dotted(ProofRecord(record).Key), "proof", record.GetRawText(), false);
-      foreach (key in unchanging) put(key, "unchanging", key, true)
-    }
-    catch
-    {
-      | error is ProofError => Message.Error("contract proof did not complete: " + error.Message)
+      def effects(m) { mutable text; if (run.GuardedEffects.TryGetValue(m.DeclaringType.FullName + "." + m.Name, out text)) text else null }
+      unless (ProofPins.Publish(manager, run.Books.FindAll(book => book.Whole), m => ProofFacts.ObjectPlaces(manager, m), effects))
+        Message.Error("contract proof did not complete: this run has no reusable summaries")
     }
   }
 
-  /// The pin of a verified library: its SHA-256, printed once it is saved.
+  /// The pin of a proved library: its SHA-256, printed once it is saved.
   public AfterSave(manager : ManagerClass) : void
   {
-    mutable pins;
-    when (manager.Options.ProofLibrary && runs.TryGetValue(manager, out pins) && !Message.SeenError && Proof(manager) != null && Proof(manager).Failed.Count == 0)
+    when (manager.Options.ProofLibrary && Proof(manager) != null && !Message.SeenError)
     {
       def output = System.IO.Path.GetFullPath(manager.Options.OutputFileName);
-      System.Console.WriteLine("Verified library pin " + output + "=" + Digest(System.IO.File.ReadAllBytes(output)));
-    }
-  }
-
-  Digest(bytes : array[byte]) : string { System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant() }
-
-  /// The summaries callers may use: the state contracts (methods that return nothing and have steps), each with the
-  /// array updates a caller can replay.
-  Manifest(methods : SCG.List[ProofRecord], pins : SCG.Dictionary[string, string], guardedEffects : SCG.Dictionary[string, string], unchanging : SCG.List[string], terminating : SCG.HashSet[string]) : array[byte]
-  {
-    def stream = System.IO.MemoryStream();
-    def writer = Utf8JsonWriter(stream);
-    writer.WriteStartObject();
-    writer.WriteNumber("version", 4);
-    writer.WriteStartObject("dependencies");
-    foreach (pair in pins) writer.WriteString(pair.Key, pair.Value);
-    writer.WriteEndObject();
-    writer.WriteStartArray("methods");
-    mutable count = 0;
-    // (a method with placeholder parameters is left out: a caller in another assembly has no evidence of its calls)
-    foreach (method when ProofEngine.Head(method["result"]) == "steps" && !method.ReturnsValue
-                         && method.Strings("placeholders").Count == 0 in methods)
-    {
-      count++;
-      writer.WriteStartObject();
-      foreach (property in method.Data.EnumerateObject())
-        unless (property.Name == "result" || property.Name == "arrayReplay" || property.Name == "guardedEffects" || property.Name == "terminates") property.WriteTo(writer);
-      writer.WriteBoolean("terminates", terminating.Contains(ProofEngine.Dotted(method.Key)));
-      mutable effects;
-      if (guardedEffects.TryGetValue(ProofEngine.Dotted(method.Key), out effects)) writer.WriteString("guardedEffects", effects)
-      else writer.WriteNull("guardedEffects");
-      writer.WriteStartArray("result"); writer.WriteStringValue("steps"); writer.WriteEndArray();
-      match (ProofEngine.ArrayReplay(method))
-      {
-        | Some(body) =>
-          writer.WriteStartArray("arrayReplay");
-          foreach (step in ProofEngine.From(body, 1)) step.WriteTo(writer);
-          writer.WriteEndArray();
-        | None => writer.WriteNull("arrayReplay")
-      }
-      writer.WriteEndObject();
-    }
-    writer.WriteEndArray();
-    writer.WriteStartArray("unchanging");
-    foreach (key in unchanging) writer.WriteStringValue(key);
-    writer.WriteEndArray();
-    writer.WriteEndObject();
-    writer.Flush();
-    when (count == 0 && unchanging.Count == 0) throw ProofError("this run has no reusable summaries");
-    stream.ToArray()
-  }
-
-  /// The summaries of the verified libraries, each checked against its pin, and the pins by assembly name.
-  Libraries(specs : list[string]) : SCG.List[ProofRecord] * SCG.Dictionary[string, string] * SCG.HashSet[string]
-  {
-    def unchanging = SCG.HashSet(System.StringComparer.Ordinal);
-    def summaries = SCG.List();
-    def pins = SCG.Dictionary();
-    def requirements = SCG.List();
-    foreach (spec in specs)
-    {
-      def at = spec.LastIndexOf('=');
-      def expected = if (at < 0) "" else spec.Substring(at + 1).ToLowerInvariant();
-      when (at < 0 || expected.Length != 64) throw ProofError("a verified library requires DLL=SHA256 from its trusted producer");
-      def path = spec.Substring(0, at);
-      def bytes = System.IO.File.ReadAllBytes(path);
-      when (Digest(bytes) != expected) throw ProofError("verified library digest mismatch: " + path);
-      def (assembly, payload) = ReadSummaries(bytes, path);
-      when (pins.ContainsKey(assembly)) throw ProofError("duplicate verified assembly identity: " + assembly);
-      pins[assembly] = expected;
-      def root = JsonDocument.Parse(payload).RootElement;
-      mutable version;
-      unless (root.TryGetProperty("version", out version) && version.ValueKind == JsonValueKind.Number && version.GetInt32() == 4)
-        throw ProofError("unsupported proof summary version: " + assembly);
-      requirements.Add((assembly, root.GetProperty("dependencies")));
-      mutable quiet;
-      when (root.TryGetProperty("unchanging", out quiet) && quiet.ValueKind == JsonValueKind.Array)
-        foreach (key in quiet.EnumerateArray()) _ = unchanging.Add(assembly + "|" + key.GetString());
-      foreach (summary in root.GetProperty("methods").EnumerateArray())
-      {
-        def record = ProofRecord(summary);
-        record.VerifiedAssembly = assembly;
-        mutable replay;
-        record.ArrayReplay = if (summary.TryGetProperty("arrayReplay", out replay) && replay.ValueKind == JsonValueKind.Array) Some(replay) else None();
-        summaries.Add(record);
-      }
-    }
-    foreach ((assembly, dependencies) in requirements)
-      foreach (dependency in dependencies.EnumerateObject())
-      {
-        mutable pin;
-        unless (pins.TryGetValue(dependency.Name, out pin) && pin == dependency.Value.GetString())
-          throw ProofError("verified library " + assembly + " requires " + dependency.Name + "=" + dependency.Value.GetString());
-      }
-    (summaries, pins, unchanging)
-  }
-
-  /// The assembly's name and its verified summaries, as one document: from its summaries, or from the resource of a
-  /// library compiled before them.
-  ReadSummaries(bytes : array[byte], path : string) : string * array[byte]
-  {
-    def facts = using (reader = System.Reflection.PortableExecutable.PEReader(System.IO.MemoryStream(bytes)))
-    {
-      unless (reader.HasMetadata) throw ProofError("this is not a .NET assembly: " + path);
-      def metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(reader);
-      (metadata.GetString(metadata.GetAssemblyDefinition().Name), Nemerle.Compiler.method_summary.MethodSummary.OfBytes(metadata))
-    };
-    def (name, found) = facts;
-    mutable library = null;
-    foreach ((scope, kind, text) when scope == null && kind == "library" in found) library = text;
-    if (library == null) ReadResource(bytes, path)
-    else
-    {
-      def stream = System.IO.MemoryStream();
-      def writer = Utf8JsonWriter(stream);
-      def head = JsonDocument.Parse(library).RootElement;
-      writer.WriteStartObject();
-      writer.WritePropertyName("version"); head.GetProperty("version").WriteTo(writer);
-      writer.WritePropertyName("dependencies"); head.GetProperty("dependencies").WriteTo(writer);
-      writer.WriteStartArray("methods");
-      foreach ((_, kind, text) when kind == "proof" in found) writer.WriteRawValue(text);
-      writer.WriteEndArray();
-      writer.WriteStartArray("unchanging");
-      def seen = SCG.HashSet(System.StringComparer.Ordinal);
-      foreach ((_, kind, text) when kind == "unchanging" && seen.Add(text) in found) writer.WriteStringValue(text);
-      writer.WriteEndArray();
-      writer.WriteEndObject();
-      writer.Flush();
-      (name, stream.ToArray())
-    }
-  }
-
-  /// The assembly's name and its summary resource (a library compiled before the summaries).
-  ReadResource(bytes : array[byte], path : string) : string * array[byte]
-  {
-    using (reader = System.Reflection.PortableExecutable.PEReader(System.IO.MemoryStream(bytes)))
-    {
-      def metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(reader);
-      def name = metadata.GetString(metadata.GetAssemblyDefinition().Name);
-      mutable result = null;
-      foreach (handle in metadata.ManifestResources)
-      {
-        def resource = metadata.GetManifestResource(handle);
-        when (result == null && metadata.GetString(resource.Name) == ResourceName && resource.Implementation.IsNil)
-        {
-          def directory = match (reader.PEHeaders.CorHeader) { | null => throw ProofError("this is not a .NET assembly: " + path) | header => header.ResourcesDirectory };
-          def block = reader.GetSectionData(directory.RelativeVirtualAddress);
-          def offset = resource.Offset :> int;
-          mutable blob = block.GetReader(offset, block.Length - offset);
-          def length = blob.ReadInt32();
-          result = blob.ReadBytes(length);
-        }
-      }
-      when (result == null) throw ProofError("this assembly has no verified contract summary: " + path);
-      (name, result)
+      System.Console.WriteLine("Verified library pin " + output + "=" + ProofPins.Digest(System.IO.File.ReadAllBytes(output)))
     }
   }
 }

@@ -3,11 +3,8 @@ using Nemerle.Compiler.AST;
 using Nemerle.Compiler.ClassMembers;
 using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.manager_class;
-using Nemerle.Compiler.proof_engine;
 using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
-using BigInteger = System.Numerics.BigInteger;
-using System.Text.Json;
 
 /// One `fact { e }', `property { e }' or `assume { e }'. The word says what is claimed: a fact must hold, a property is
 /// proved once and then used, an assumption is tested against the program. Where it is written says what it is about.
@@ -40,7 +37,7 @@ public module ProofClaims
       manager.UserData["Nemerle.HasClaims"] = true;
       when (manager.Options.ProofOutput == null) { manager.UserData["Nemerle.ProofImplicit"] = true; manager.Options.ProofOutput = "" }
       // (one that a macro or a grammar brings in once the files are read)
-      when (manager.UserData.Contains("Nemerle.ProofPrepared") && !manager.UserData.Contains("Nemerle.ProofRecords")) Nemerle.Compiler.proof_reports.ProofDriver.Ready(manager)
+      when (manager.UserData.Contains("Nemerle.ProofPrepared") && !manager.UserData.Contains("Nemerle.ProofMethods")) Nemerle.Compiler.proof_reports.ProofDriver.Ready(manager)
     }
   }
 
@@ -74,120 +71,5 @@ public module ProofClaims
   {
     def all = All(manager);
     lock (all) all.FindAll(c => ReferenceEquals(c.Method, method))
-  }
-}
-
-/// Runs the scalar code the proof read on real inputs, to break a claim. A result is what the program would compute; an
-/// input whose evaluation fails (an overflow, a precondition, too long a run) says nothing about the claim.
-internal sealed class ClaimTester
-{
-  methods : string -> ProofRecord;
-  mutable fuel : int;
-
-  public this(methods : string -> ProofRecord) { this.methods = methods }
-
-  static Stop() : ProofError { ProofError("this input cannot be evaluated") }
-
-  Number(node : JsonElement, owner : string, env : SCG.Dictionary[string, BigInteger], depth : int) : BigInteger
-  {
-    fuel--;
-    when (fuel < 0 || depth > 300) throw Stop();
-    match (node.ValueKind)
-    {
-      | JsonValueKind.Number => ProofEngine.Whole(node)
-      | JsonValueKind.String => mutable v; unless (env.TryGetValue(node.GetString(), out v)) throw Stop(); v
-      | _ =>
-        match (ProofEngine.Head(node))
-        {
-          | "+" => Number(node[1], owner, env, depth) + Number(node[2], owner, env, depth)
-          | "-" => Number(node[1], owner, env, depth) - Number(node[2], owner, env, depth)
-          | "*" => Number(node[1], owner, env, depth) * Number(node[2], owner, env, depth)
-          | "fits" =>
-            def v = Number(node[3], owner, env, depth);
-            when (v < ProofEngine.Whole(node[1]) || v > ProofEngine.Whole(node[2])) throw Stop();
-            v
-          | "floatAdd" | "floatSub" | "floatMul" | "floatDiv" =>
-            Nemerle.Compiler.proof_float.ProofFloat.Compute(ProofEngine.Head(node), node[1].GetInt32(), Number(node[2], owner, env, depth), Number(node[3], owner, env, depth))
-          | "floatNeg" => def v = Number(node[1], owner, env, depth); if (v == Nemerle.Compiler.proof_float.ProofFloat.NaN) v else -v
-          | "floatRound" => Nemerle.Compiler.proof_float.ProofFloat.Round(node[1].GetInt32(), Number(node[2], owner, env, depth))
-          | "floatTrunc" =>
-            match (Nemerle.Compiler.proof_float.ProofFloat.Truncate(ProofEngine.Whole(node[1]), ProofEngine.Whole(node[2]), Number(node[3], owner, env, depth))) { | Some(v) => v | _ => throw Stop() }
-          | "wraps" =>
-            def lo = ProofEngine.Whole(node[1]);
-            def turn = ProofEngine.Whole(node[2]) - lo + BigInteger.One;
-            BigInteger.Remainder(BigInteger.Remainder(Number(node[3], owner, env, depth) - lo, turn) + turn, turn) + lo
-          | "/" => BigInteger.Divide(Number(node[1], owner, env, depth), Number(node[2], owner, env, depth))
-          | "%" => BigInteger.Remainder(Number(node[1], owner, env, depth), Number(node[2], owner, env, depth))
-          | "if" => if (Truth(node[1], owner, env, depth)) Number(node[2], owner, env, depth) else Number(node[3], owner, env, depth)
-          | "call" =>
-            def callee = methods(ProofEngine.Key(owner, node[1].GetString()));
-            when (callee == null || ProofEngine.Head(callee["result"]) == "steps") throw Stop();
-            def arguments = ProofEngine.Items(node[2]);
-            def names = callee.Strings("argumentOrder");
-            unless (names.Count == arguments.Count && callee.Strings("references").Count == 0) throw Stop();
-            def inner = SCG.Dictionary();
-            for (mutable i = 0; i < names.Count; i++) inner[names[i]] = Number(arguments[i], owner, env, depth);
-            foreach (requirement in callee["requires"].EnumerateArray())
-              unless (Truth(requirement, callee.Text("owner"), inner, depth + 1)) throw Stop();
-            Number(callee["result"], callee.Text("owner"), inner, depth + 1)
-          | _ => throw Stop()
-        }
-    }
-  }
-
-  Truth(node : JsonElement, owner : string, env : SCG.Dictionary[string, BigInteger], depth : int) : bool
-  {
-    def number(at : int) : BigInteger { Number(node[at], owner, env, depth) }
-    match (node.ValueKind)
-    {
-      | JsonValueKind.True => true
-      | JsonValueKind.False => false
-      | _ =>
-        match (ProofEngine.Head(node))
-        {
-          | "&&" => Truth(node[1], owner, env, depth) && Truth(node[2], owner, env, depth)
-          | "||" => Truth(node[1], owner, env, depth) || Truth(node[2], owner, env, depth)
-          | "<" => number(1) < number(2)
-          | "<=" => number(1) <= number(2)
-          | ">" => number(1) > number(2)
-          | ">=" => number(1) >= number(2)
-          | "==" => number(1) == number(2)
-          | "!=" => number(1) != number(2)
-          | "f!=" => def (a, b) = (number(1), number(2)); a != b || a == Nemerle.Compiler.proof_float.ProofFloat.NaN
-          | "f<" | "f<=" | "f>" | "f>=" | "f==" =>
-            def (a, b) = (number(1), number(2));
-            a != Nemerle.Compiler.proof_float.ProofFloat.NaN && b != Nemerle.Compiler.proof_float.ProofFloat.NaN && (match (ProofEngine.Head(node)) { | "f<" => a < b | "f<=" => a <= b | "f>" => a > b | "f>=" => a >= b | _ => a == b })
-          | "!" => !Truth(node[1], owner, env, depth)
-          | "if" => if (Truth(node[1], owner, env, depth)) Truth(node[2], owner, env, depth) else Truth(node[3], owner, env, depth)
-          | _ => throw Stop()
-        }
-    }
-  }
-
-  /// Values of `names' that make the claim false, in words, or null when none was found.
-  public Break(claim : JsonElement, owner : string, names : SCG.List[string], ranges : string -> option[BigInteger * BigInteger]) : string
-  {
-    def samples = names.ConvertAll(name => match (ranges(name))
-    {
-      | Some((_, hi)) when hi == Nemerle.Compiler.proof_float.ProofFloat.NaN =>
-        [0.0, 1.0, -1.0, 0.5, 2.0, 0.1, 0.2, 0.3, -0.1, 3.0, 10.0, 100.0, -100.0, 1.0E30, 3.0E38].Map(d => Nemerle.Compiler.proof_float.ProofFloat.Of((d :> float) :> double))
-          + [Nemerle.Compiler.proof_float.ProofFloat.Infinity, -Nemerle.Compiler.proof_float.ProofFloat.Infinity, Nemerle.Compiler.proof_float.ProofFloat.NaN, Nemerle.Compiler.proof_float.ProofFloat.Largest(32), -Nemerle.Compiler.proof_float.ProofFloat.Largest(32), BigInteger.One << 925, BigInteger.One << (1074 + 24)]
-      | Some((lo, hi)) => [0, 1, 2, 3, -1, -2, 5, 7, 10, -7, 12, 100, -100, 1000].Map(n => BigInteger(n : int)).Filter(n => lo <= n && n <= hi) + [hi, lo]
-      | _ => []
-    });
-    def env = SCG.Dictionary();
-    mutable tries = 0;
-    def search(at : int) : bool
-    {
-      if (tries > 3000) false
-      else if (at == names.Count)
-      {
-        tries++;
-        fuel = 5000;
-        try { !Truth(claim, owner, env, 0) } catch { | _ is ProofError => false }
-      }
-      else samples[at].Exists(v => { env[names[at]] = v; search(at + 1) })
-    }
-    if (search(0)) (if (names.Count == 0) "it is false" else string.Join(", ", names.ConvertAll(n => n + " = " + (match (ranges(n)) { | Some((_, hi)) when hi == Nemerle.Compiler.proof_float.ProofFloat.NaN => Nemerle.Compiler.proof_float.ProofFloat.Text(Nemerle.Compiler.proof_float.ProofFloat.Back(env[n])) | _ => env[n].ToString() })))) else null
   }
 }

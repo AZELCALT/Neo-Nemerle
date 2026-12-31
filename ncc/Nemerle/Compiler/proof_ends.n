@@ -1,0 +1,258 @@
+using Nemerle.Collections;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Parsetree;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.call_frames;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.proof_book;
+using Nemerle.Compiler.proof_typed;
+using Nemerle.Imperative;
+using SCG = System.Collections.Generic;
+
+/// What a method's code calls, whatever way runs: other methods here and where, what nothing is known of, and which of
+/// its local functions (every loop is one) may come back to themselves.
+internal sealed class CalledCode
+{
+  public Callees : SCG.List[MethodBuilder * Location] = SCG.List();
+  public Unknown : SCG.SortedSet[string] = SCG.SortedSet(System.StringComparer.Ordinal);
+  public Library : SCG.SortedSet[string] = SCG.SortedSet(System.StringComparer.Ordinal);
+  public Outside : SCG.HashSet[IMethod] = SCG.HashSet();
+  /// Whether something in it may stop the program with an exception by itself, before any proof of the opposite.
+  public mutable Stops : bool;
+  public static Named(m : IMethod) : string { (if (m.IsConstructor) "" else m.DeclaringType.Name + ".") + CallFrames.Shown(if (m.IsConstructor) m.DeclaringType.Name else m.Name) }
+  public Rounds : SCG.HashSet[LocalValue] = SCG.HashSet();
+
+  /// (one whose code is not kept)
+  public this() { _ = Unknown.Add("code that is not seen"); Stops = true }
+
+  public this(body : TExpr, has : MethodBuilder -> bool)
+  {
+    def uses(m : IMethod, at : Location, direct : bool) : void
+    {
+      match (m)
+      {
+        | null => ()
+        | own is MethodBuilder =>
+          if (!direct && !CallFrames.Fixed(own)) _ = Unknown.Add("`" + CallFrames.Shown(own.Name) + "', which a subclass may write its own way")
+          else if (has(own)) Callees.Add((own, at))
+          else _ = Unknown.Add("`" + CallFrames.Shown(own.Name) + "', whose code is not seen")
+        | _ =>
+          unless (m.DeclaringType.FullName.StartsWith("Nemerle.synchronization_runtime"))
+            if (m.DeclaringType.IsInterface) _ = Unknown.Add("`" + m.DeclaringType.Name + "." + CallFrames.Shown(m.Name) + "', which each class writes its own way")
+            else { _ = Library.Add(Named(m)); _ = Outside.Add(m) }
+      }
+    }
+    // (an object that may be null: anything but the method's own)
+    def other(obj : TExpr) : bool { match (TypedProofExport.Plain(obj)) { | TExpr.This | TExpr.Base => false | _ => true } }
+    ExprWalker().Walk(body, info => match (info.Node)
+    {
+      | _ is PExpr => info.Skip()
+      | TExpr.MacroEnvelope as node when TypedProofExport.ClaimMark(node) != null => info.Skip()
+      | TExpr.Throw | TExpr.ArrayIndexer | TExpr.TypeConversion => Stops = true
+      | TExpr.FieldMember(obj, _) | TExpr.PropertyMember(obj, _) | TExpr.MethodRef(obj, _, _, _) when other(obj) => Stops = true
+      | TExpr.Call(func, _, _) =>
+        match (TypedProofExport.Reader.Operator(func))
+        {
+          | null => ()
+          | op => when (op.StartsWith("+") || op.StartsWith("-") || op.StartsWith("*") || op.StartsWith("/") || op.StartsWith("%") || op.StartsWith("unary")) Stops = true
+        }
+      | _ => ()
+    });
+    def called = SCG.HashSet.[object](SCG.ReferenceEqualityComparer.Instance);
+    def exits = SCG.HashSet.[LocalValue]();
+    def handed = SCG.HashSet.[LocalValue]();
+    def named = SCG.Dictionary.[LocalValue, SCG.HashSet[LocalValue]]();
+    ExprWalker().Walk(body, info => match (info.Node)
+    {
+      // (a claim is proved and never run)
+      | _ is PExpr => info.Skip()
+      | TExpr.MacroEnvelope as node when TypedProofExport.ClaimMark(node) != null => info.Skip()
+      | TExpr.DefFunctionsIn(made, _) =>
+        foreach (f in made)
+          match (f.body)
+          {
+            | FunBody.Typed(e) =>
+              def inside = SCG.HashSet();
+              ExprWalker().Walk(e, inner => match (inner.Node) { | _ is PExpr => inner.Skip() | TExpr.LocalFunRef(l, _) => _ = inside.Add(l) | TExpr.LocalRef(l) => _ = inside.Add(l) | _ => () });
+              named[f.Declaration] = inside
+            | _ => _ = Unknown.Add("a local function whose code is not seen")
+          }
+      // (one that is called was noted with its call)
+      | TExpr.StaticRef(_, m is IMethod, _) as node => unless (called.Contains(node)) uses(m, node.Location, true)
+      | TExpr.MethodRef(obj, m, _, notvirtual) as node => unless (called.Contains(node)) uses(m, node.Location, notvirtual || TypedProofExport.Plain(obj) is TExpr.Base)
+      | TExpr.Block(exit, _) => _ = exits.Add(exit)
+      | TExpr.PropertyMember(_, p) as node | TExpr.StaticPropertyRef(_, p) as node => uses(p.GetGetter(), node.Location, false)
+      | TExpr.Call as node when node.SourceEffectOperation != null => _ = Unknown.Add("the handler of an effect")
+      | TExpr.Call(func, _, _) as node when TypedProofExport.Reader.Operator(func) == null =>
+        match (TypedProofExport.Plain(func))
+        {
+          | TExpr.LocalFunRef as f => _ = called.Add(f)
+          | TExpr.StaticRef(_, m is IMethod, _) as f => _ = called.Add(f); uses(m, node.Location, true)
+          | TExpr.MethodRef(obj, m, _, notvirtual) as f => _ = called.Add(f); uses(m, node.Location, notvirtual || TypedProofExport.Plain(obj) is TExpr.Base)
+          // (leaving a block: `return', `break' and `continue')
+          | TExpr.LocalRef(l) when exits.Contains(l) => ()
+          | TExpr.StaticRef | TExpr.ConstantObjectRef | TExpr.OpCode | TExpr.ImplicitValueTypeCtor | TExpr.Base => ()
+          | _ => _ = Unknown.Add("a function it is given")
+        }
+      // (a call comes before its parts)
+      | TExpr.LocalFunRef(l, _) as f => unless (called.Contains(f)) _ = handed.Add(l)
+      | _ => ()
+    });
+    foreach (f in named.Keys)
+    {
+      def seen = SCG.HashSet(); def stack = SCG.Stack([f]);
+      while (stack.Count > 0)
+      {
+        mutable next;
+        when (named.TryGetValue(stack.Pop(), out next)) foreach (g in next) when (named.ContainsKey(g)) { when (g.Equals(f)) _ = Rounds.Add(f); when (seen.Add(g)) stack.Push(g) }
+      }
+    }
+    // (one that comes back to itself through what it is handed to is not followed)
+    when (Rounds.Overlaps(handed)) _ = Unknown.Add("a local function that calls itself, through a value")
+  }
+}
+
+/// Whether methods end: each loop, and each way back to the same method, must take something bounded strictly one way.
+internal sealed class Endings
+{
+  body : MethodBuilder -> TExpr;
+  read : SCG.Dictionary[MethodBuilder, CalledCode] = SCG.Dictionary();
+  known : SCG.Dictionary[MethodBuilder, bool * SCG.List[string]] = SCG.Dictionary();
+  books : SCG.Dictionary[MethodBuilder, ProofBook] = SCG.Dictionary();
+  public this(body : MethodBuilder -> TExpr) { this.body = body }
+  public Take(some : SCG.List[ProofBook]) : void { foreach (b in some) books[b.Method] = b }
+
+  public Of(m : MethodBuilder) : CalledCode
+  {
+    mutable found;
+    unless (read.TryGetValue(m, out found)) { found = match (body(m)) { | null => CalledCode() | code => CalledCode(code, other => body(other) != null) }; read[m] = found }
+    found
+  }
+
+  /// The methods it calls, one through the other, that have no proof of their own.
+  public Helpers(m : MethodBuilder) : SCG.List[MethodBuilder]
+  {
+    def seen = SCG.HashSet([m]); def all = SCG.List([m]);
+    for (mutable i = 0; i < all.Count; i++) foreach ((next, _) in Of(all[i]).Callees) when (!Whole(next) && seen.Add(next)) all.Add(next);
+    all.RemoveAt(0);
+    all
+  }
+  /// (its own proof says that nothing in it stops the program)
+  Whole(m : MethodBuilder) : bool { mutable book; books.TryGetValue(m, out book) && book.Whole }
+
+  /// Whether a call of it may stop with an exception that no proof here is about.
+  public MayStop(m : MethodBuilder) : bool { def code = Of(m); code.Stops || code.Library.Count > 0 || code.Unknown.Count > 0 }
+
+  public Reaches(from : MethodBuilder, target : MethodBuilder) : bool
+  {
+    def seen = SCG.HashSet(); def stack = SCG.Stack([from]);
+    mutable found = false;
+    while (!found && stack.Count > 0)
+      foreach ((next, _) in Of(stack.Pop()).Callees) if (next.Equals(target)) found = true else when (seen.Add(next)) stack.Push(next);
+    found
+  }
+
+  /// Whether every call of it ends, and why, or why that is not shown.
+  public Ends(m : MethodBuilder) : bool * SCG.List[string]
+  {
+    mutable answer;
+    if (known.TryGetValue(m, out answer)) answer
+    else
+    {
+      def code = Of(m);
+      def notes = SCG.List();
+      mutable ends = true;
+      def no(why : string) : void { ends = false; notes.Add(why) }
+      mutable book;
+      _ = books.TryGetValue(m, out book);
+      if (book != null)
+      {
+        when (book.Failed.Count > 0) no("what is above is not all proved, and this rests on it");
+        def told = SCG.HashSet();
+        foreach ((_, fine, line, why) in book.Loops) when (told.Add((line, why))) if (fine) notes.Add(why) else no(why);
+        when (SCG.List(code.Rounds).Exists(f => !book.Loops.Exists((g, _, _, _) => g.Equals(f)))) no("it has a local function that calls itself and was not followed")
+      }
+      else when (code.Rounds.Count > 0) no("it has a loop, and no contract for which that is looked at");
+      foreach (name in code.Unknown) no("it calls " + name);
+      def members = SCG.List();
+      when (Reaches(m, m)) { members.Add(m); foreach (other in Every(m)) when (!other.Equals(m) && Reaches(other, m)) members.Add(other) }
+      when (members.Count > 0) match (Around(m, members)) { | null => no("it calls itself" + Through(m, members) + ", and nothing it is given goes strictly one way around every such cycle") | why => notes.Add(why) }
+      def told = SCG.HashSet();
+      foreach ((callee, _) in code.Callees)
+        when (!members.Contains(callee) && told.Add(callee))
+        {
+          def (fine, _) = Ends(callee);
+          def name = callee.DeclaringType.FullName + "." + CallFrames.Shown(callee.Name);
+          if (!fine) no("it calls " + name + ", which is not shown to end")
+          else when (books.ContainsKey(callee)) notes.Add("it calls " + name + ", which ends")
+        }
+      when (book != null)
+        foreach (m in code.Outside)
+          match (book.Pinned.Find((o, _) => o.Equals(m)))
+          {
+            | (null, _) => ()
+            | (_, proved) =>
+              def name = m.DeclaringType.FullName + "." + CallFrames.Shown(m.Name);
+              if (proved.Ends) notes.Add("it calls " + name + ", which ends") else no("it calls " + name + ", which is not shown to end")
+          };
+      when (notes.Count == 0) notes.Add("it has no loops and calls nothing that could go on forever");
+      known[m] = (ends, notes);
+      (ends, notes)
+    }
+  }
+
+  public Every(m : MethodBuilder) : SCG.List[MethodBuilder]
+  {
+    def seen = SCG.HashSet([m]); def all = SCG.List([m]);
+    for (mutable i = 0; i < all.Count; i++) foreach ((next, _) in Of(all[i]).Callees) when (seen.Add(next)) all.Add(next);
+    all
+  }
+
+  static Through(m : MethodBuilder, members : SCG.List[MethodBuilder]) : string
+  { if (members.Count == 1) "" else " through " + string.Join(", ", members.FindAll(o => !o.Equals(m)).ConvertAll(o => CallFrames.Shown(o.Name))) }
+
+  /// A place among the parameters that never goes the other way at a call among them, and goes strictly at least once
+  /// around every cycle: the calls where it only stays the same form no cycle of their own.
+  Around(m : MethodBuilder, members : SCG.List[MethodBuilder]) : string
+  {
+    mutable found = null;
+    when (members.TrueForAll(books.ContainsKey))
+      for (mutable i = 0; found == null && i < m.GetParameters().Length; i++)
+        foreach (way when found == null in ["down", "up"])
+        {
+          mutable all = true;
+          def same = SCG.Dictionary.[MethodBuilder, SCG.List[MethodBuilder]]();
+          foreach (one in members)
+          {
+            same[one] = SCG.List();
+            foreach ((callee, at) when members.Contains(callee) in Of(one).Callees)
+            {
+              def seen = books[one].Calls.FindAll((c, place, _) => c.Equals(callee) && place.Equals(at));
+              when (seen.Count == 0) all = false;
+              foreach ((_, _, goes) in seen)
+                if (goes.Contains(i.ToString() + " " + way)) ()
+                else if (goes.Contains(i.ToString() + " same")) same[one].Add(callee)
+                else all = false
+            }
+          }
+          def back(one : MethodBuilder) : bool
+          {
+            def seen = SCG.HashSet(); def stack = SCG.Stack(same[one]);
+            mutable hit = false;
+            while (!hit && stack.Count > 0) { def next = stack.Pop(); if (next.Equals(one)) hit = true else when (seen.Add(next)) foreach (o in same[next]) stack.Push(o) }
+            hit
+          }
+          when (all && !members.Exists(back))
+            found = "it calls itself" + Through(m, members) + ", and each time around " + (if (members.Count == 1) "" else "parameter number " + (i + 1).ToString() + ", here ")
+                    + "`" + m.GetParameters().Nth(i).Name + "'" + (if (books[m].Lengths.Contains(i)) " gets "+ (if (way == "down") "shorter" else "longer") else " goes " + way)
+                    + ": a number of a bounded type cannot do that forever"
+        };
+    found
+  }
+}

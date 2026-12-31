@@ -2,7 +2,7 @@
 """Looking at a program does not change it: the library, the compiler, the Pascal grammar library and a file of late-settled types
 are compiled with the search for code that always stops off, on, and with a `property' in a file of its own added (which
 turns the prover on). Each time the generated code (build/il-dump.cs) must be the same. (With a claim the DLL also says, in
-records of their own, what its methods promise and change: those are left out of the comparison.)
+records of their own, what its methods require, promise and change: those are left out of the comparison.)
 
     check-prover-neutral.py --toolchain DIR --references DIR [--only NAME,...]
 """
@@ -146,9 +146,9 @@ def others(text):
     return ''.join(keep)
 
 def coded(text):
-    """The print without what claims add for the proofs of other programs (kinds `promise' and `changes' of a method's record)."""
+    """The print without what claims add for the proofs of other programs (kinds `requires', `promise' and `changes' of a method's record)."""
     def record(m):
-        kept = [l for l in m.group(2).split('\n') if not l.startswith(('changes\t', 'promise\t'))]
+        kept = [l for l in m.group(2).split('\n') if not l.startswith(('changes\t', 'promise\t', 'requires\t'))]
         return m.group(1) + '\n'.join(kept) + ')]\n' if kept else ''
     return re.sub(r'( *\[Nemerle\.Internal/SummaryAttribute\()(.*?)\)\]\n', record, text, flags=re.S)
 

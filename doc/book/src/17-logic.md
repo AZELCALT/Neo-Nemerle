@@ -330,14 +330,14 @@ from known preconditions.
 
 ### Proof reports and library summaries
 
-`ncc -prove:DIR` proves the contracts after the ownership and effect
-checks and writes plain-text, mathematical, and Lean reports with shared
-step references. The plain-text report gives each obligation's proof in
-words, or values that break it; an obligation that is not proved is a
-compile error. Lean is optional: `lean DIR/proof.lean` checks the same
-obligations independently. With every obligation proved,
-`-prove-library` embeds reusable summaries for supported methods and
-prints the DLL's pin. A caller passes `-verified-library:DLL=SHA256` to use
-a pinned DLL summary for its own obligations without compiling the
-callee's source again. See `samples/counter_proof.md` for commands and
+`ncc -prove:DIR` proves every method with an `ensures`, and every fact and
+property, and writes three reports: plain text, Markdown and Lean. A method
+with a contract must also show that nothing in it stops the program with an
+exception and that what each call requires holds. The plain-text report gives
+each proof in words. What is not proved is a compile error, with values that
+break it when there are some. Lean is optional: `lean DIR/proof.lean` checks
+the same statements independently. `-prove-library` also says in the DLL what
+was proved, and prints the DLL's pin. A caller that passes
+`-verified-library:DLL=SHA256` can then rely on it without the source.
+See `samples/counter_proof.md` for commands and
 examples.

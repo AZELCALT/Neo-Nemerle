@@ -1,0 +1,147 @@
+using Nemerle.Collections;
+using Nemerle.Compiler;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.method_summary;
+using Nemerle.Compiler.proof_book;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Imperative;
+using System.Text.Json;
+using SCG = System.Collections.Generic;
+
+/// What `-prove-library' proved of a method, for callers that pin its DLL.
+internal sealed class PinnedProof
+{
+  /// The parameters, by their place, that must not be null.
+  public Objects : SCG.HashSet[int] = SCG.HashSet();
+  public mutable Ends : bool;
+  /// Whether it may throw an exception on purpose.
+  public mutable Throws : bool;
+  /// Its effects when what it requires holds, or null.
+  public mutable Effects : string;
+}
+
+/// Libraries proved elsewhere (`-verified-library:DLL=SHA256'): what their DLL says was proved of a method counts only when
+/// the DLL that is really referenced has the digest its producer gave.
+internal sealed class ProofPins
+{
+  static all : System.Runtime.CompilerServices.ConditionalWeakTable[ManagerClass, ProofPins] = System.Runtime.CompilerServices.ConditionalWeakTable();
+
+  /// The digest of each pinned library, by its assembly's name.
+  public Pins : SCG.Dictionary[string, string] = SCG.Dictionary();
+  /// (whether an assembly that is referenced is the pinned one)
+  same : SCG.Dictionary[System.Reflection.Assembly, bool] = SCG.Dictionary();
+  known : SCG.Dictionary[IMethod, PinnedProof] = SCG.Dictionary();
+
+  static Version : int = 5;
+  public static Digest(bytes : array[byte]) : string { System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant() }
+
+  /// Reads the pins of this compile: each DLL has its digest, and the libraries it was proved with are pinned the same.
+  public static Read(manager : ManagerClass) : ProofPins
+  {
+    def result = ProofPins();
+    def fail(why : string) : void { throw System.IO.InvalidDataException(why) }
+    def needed = SCG.List();
+    foreach (spec in manager.Options.VerifiedLibraries.Reverse())
+    {
+      def at = spec.LastIndexOf('=');
+      def expected = if (at < 0) "" else spec.Substring(at + 1).ToLowerInvariant();
+      when (at <= 0 || expected.Length != 64) fail("a verified library requires DLL=SHA256 from its trusted producer");
+      def path = spec.Substring(0, at);
+      def bytes = System.IO.File.ReadAllBytes(path);
+      when (Digest(bytes) != expected) fail("verified library digest mismatch: " + path);
+      def (name, facts) = using (reader = System.Reflection.PortableExecutable.PEReader(System.IO.MemoryStream(bytes)))
+      {
+        unless (reader.HasMetadata) fail("this is not a .NET assembly: " + path);
+        def metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(reader);
+        (metadata.GetString(metadata.GetAssemblyDefinition().Name), MethodSummary.OfBytes(metadata))
+      };
+      mutable library = null;
+      foreach ((scope, kind, text) when scope == null && kind == "library" in facts) library = text;
+      when (library == null) fail("this assembly says nothing of what was proved in it: " + path);
+      def root = JsonDocument.Parse(library).RootElement;
+      unless (root.GetProperty("version").GetInt32() == Version) fail("the proofs of " + name + " were written by another version of the compiler: build it again");
+      when (result.Pins.ContainsKey(name)) fail("duplicate verified assembly identity: " + name);
+      result.Pins[name] = expected;
+      needed.Add((name, root.GetProperty("dependencies")))
+    }
+    foreach ((name, dependencies) in needed)
+      foreach (one in dependencies.EnumerateObject())
+      {
+        mutable pin;
+        unless (result.Pins.TryGetValue(one.Name, out pin) && pin == one.Value.GetString()) fail("verified library " + name + " requires " + one.Name + "=" + one.Value.GetString())
+      }
+    all.AddOrUpdate(manager, result);
+    result
+  }
+
+  static assemblyOf(m : IMethod) : System.Reflection.Assembly { try m.DeclaringType.SystemType.Assembly catch { | _ is System.Exception => null } }
+  public static Assembly(m : IMethod) : string { match (assemblyOf(m)) { | null => "?" | a => a.GetName().Name } }
+
+  /// What was proved of a method of a pinned library, or null.
+  public static Of(manager : ManagerClass, m : IMethod) : PinnedProof
+  {
+    mutable pins;
+    if (m == null || m is MethodBuilder || !all.TryGetValue(manager, out pins) || pins.Pins.Count == 0) null
+    else lock (pins)
+    {
+      mutable found;
+      unless (pins.known.TryGetValue(m, out found))
+      {
+        found = if (pins.IsPinned(assemblyOf(m))) match (MethodSummary.Of(manager, m, "proved")) { | null => null | text => parse(text) } else null;
+        pins.known[m] = found
+      }
+      found
+    }
+  }
+
+  IsPinned(assembly : System.Reflection.Assembly) : bool
+  {
+    assembly != null &&
+    {
+      mutable known;
+      unless (same.TryGetValue(assembly, out known))
+      {
+        mutable pin;
+        known = Pins.TryGetValue(assembly.GetName().Name, out pin) && !string.IsNullOrEmpty(assembly.Location)
+                && Digest(System.IO.File.ReadAllBytes(assembly.Location)) == pin;
+        same[assembly] = known
+      }
+      known
+    }
+  }
+
+  static parse(text : string) : PinnedProof
+  {
+    def root = JsonDocument.Parse(text).RootElement;
+    def result = PinnedProof();
+    foreach (i in root.GetProperty("objects").EnumerateArray()) _ = result.Objects.Add(i.GetInt32());
+    result.Ends = root.GetProperty("ends").GetBoolean();
+    result.Throws = root.GetProperty("throws").GetBoolean();
+    def effects = root.GetProperty("effects");
+    result.Effects = if (effects.ValueKind == JsonValueKind.String) effects.GetString() else null;
+    result
+  }
+
+  /// (`-prove-library') Says in the DLL what was proved of each method; false when there is nothing to say.
+  public static Publish(manager : ManagerClass, books : SCG.List[ProofBook], objects : MethodBuilder -> SCG.List[int], effects : MethodBuilder -> string) : bool
+  {
+    mutable any = false;
+    // (what rests on calls that all had to be seen says nothing to callers elsewhere)
+    foreach (book when !book.Keep && book.Failed.Count == 0 in books)
+    {
+      any = true;
+      def text = "{\"objects\":[" + string.Join(",", objects(book.Method)) + "],\"ends\":" + (if (book.Ends) "true" else "false") + ",\"throws\":" + (if (book.Throws) "true" else "false")
+                 + ",\"effects\":" + (match (effects(book.Method)) { | null => "null" | e => JsonSerializer.Serialize(e) }) + "}";
+      MethodSummary.Put(manager, book.Method, "proved", text)
+    }
+    when (any)
+    {
+      mutable pins;
+      def on = if (all.TryGetValue(manager, out pins)) SCG.List(pins.Pins).ConvertAll(p => JsonSerializer.Serialize(p.Key) + ":\"" + p.Value + "\"") else SCG.List();
+      MethodSummary.Put(manager, null, "library", "{\"version\":" + Version.ToString() + ",\"dependencies\":{" + string.Join(",", on) + "}}")
+    }
+    any
+  }
+}
