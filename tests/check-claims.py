@@ -114,6 +114,11 @@ CASES = [
     ('divide', DIVIDE + 'property { a <= 0 || b <= 1 || D(a, b) < a }\nproperty { b <= 0 || a < 0 || R(a, b) < b && R(a, b) >= 0 }\n'
      'property { b <= 0 || a > 0 || R(a, b) <= 0 }\nproperty { b < 3 || a <= b || D(a, b) > 0 }\nproperty { D(a, -3) == 0 - D(a, 3) }\n'
      'F(a : int, b : int) : void { when (b > 0 && a >= 0) { def q = a / b; fact { q <= a && q >= 0 }; fact { a % b < b }; fact { a / b == q } } }\n' + RUN, None),
+    # (a loop whose condition reads a field of an object that is passed in)
+    ('loop-other-object', 'class Counter { public mutable Count : int; }\n'
+     'Fill(counter : Counter, limit : int) : void { while (counter.Count < limit) { counter.Count = counter.Count + 1; } fact { counter.Count >= limit } }\n' + RUN, None),
+    ('no-loop-other-object', 'class Counter { public mutable Count : int; }\n'
+     'Fill(counter : Counter, limit : int) : void { while (counter.Count < limit) { counter.Count = counter.Count + 1; } fact { counter.Count == limit } }\n' + RUN, ['main.n:2:']),
     ('no-divide-up', DIVIDE + 'property { b == 0 || D(a, b) <= a }\n' + RUN, ['main.n:3:', 'a = -1']),
     ('no-divide-sign', DIVIDE + 'property { b <= 0 || R(a, b) >= 0 }\n' + RUN, ['main.n:3:', 'false for', 'a = -1']),
     ('no-divide-back', DIVIDE + 'property { b <= 0 || a <= 0 || D(a, b) * b == a }\n' + RUN, ['main.n:3:', 'false for']),
