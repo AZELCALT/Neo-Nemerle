@@ -609,6 +609,16 @@ CASES = [
     ('object-self-no-low-unknown', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing SCG = System.Collections.Generic;\nclass Q { public mutable v : int; public mutable n : Q; public Low() : bool { v < 5 } public Deep() : bool { Low() } public V : int { get { def r = v; r } } public Swap(o : Q) : int { when (o != null) { o.v = 1; v = 2 } if (o == null) 1 else o.v } public Keep(o : Q) : int { when (o != null) { o.v = 1; v = 1 } if (o == null) 1 else o.v } public Straight(o : Q) : int { o.v = 1; v = 2; o.v } public Next() : bool { n == null || n.v < 5 } }\nmodule M { public Work(p : Q) : void { when (p != null) { fact { p.V == 1 } } } }\ndef q = Q(); q.n = q; M.Work(q);\n', ['main.n:']),
     ('object-self-no-next', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing SCG = System.Collections.Generic;\nclass Q { public mutable v : int; public mutable n : Q; public Low() : bool { v < 5 } public Deep() : bool { Low() } public V : int { get { def r = v; r } } public Swap(o : Q) : int { when (o != null) { o.v = 1; v = 2 } if (o == null) 1 else o.v } public Keep(o : Q) : int { when (o != null) { o.v = 1; v = 1 } if (o == null) 1 else o.v } public Straight(o : Q) : int { o.v = 1; v = 2; o.v } public Next() : bool { n == null || n.v < 5 } }\nmodule M { public Work(p : Q) : void { when (p != null && p.n != null) { p.n.v = 3; p.v = 9; fact { p.Next() } } } }\ndef q = Q(); q.n = q; M.Work(q);\n', ['main.n:']),
     ('object-self-race', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nclass Q { public mutable v : int; public Low() : bool { v < 5 } }\nmodule M {\n  public Work(p : Q) : void { when (p != null) { p.v = 3; fact { p.Low() } } }\n}\ndef q = Q();\ndef t = System.Threading.Thread(() => { q.v = 9 });\nt.Start();\nM.Work(q);\nt.Join();\n', ['logic race', 'p.v']),
+    # effects: a handler that goes on as its last step, one that ends what it handles, and an answer nothing is known of
+    ('effect-goes-on', 'effect Ask { tell(x : int) : int; }\nA(n : int) : int { mutable r = 0; when (n > 0 && n < 9) { r = handle { def k = perform Ask.tell(n); k + 1 } with { Ask.tell(x, resume) => resume(x + 5) }; fact { r == n + 6 } } r }\nSystem.Console.WriteLine(if (A(1) == 7) "ran" else "no");\n', None),
+    ('effect-ends', 'effect Ask { tell(x : int) : int; }\nB(n : int) : int { mutable r = 0; when (n > 0 && n < 9) { r = handle { if (n > 4) { def k = perform Ask.tell(n); k + 1 } else 3 } with { Ask.tell(x, resume) => x }; fact { n > 4 || r == 3 } fact { r == 3 || r == n } } r }\nSystem.Console.WriteLine(if (B(5) == 5) "ran" else "no");\n', None),
+    ('no-effect-ends', 'effect Ask { tell(x : int) : int; }\nC(n : int) : int { mutable r = 0; when (n > 0 && n < 9) { r = handle { def k = perform Ask.tell(n); k + 1 } with { Ask.tell(x, resume) => x }; fact { r == n + 1 } } r }\nSystem.Console.WriteLine(C(1));\n', ['main.n:2:', 'cannot prove the fact']),
+    ('no-effect-unknown', 'effect Ask { ask() : int; }\nL(n : int) : int { def k = perform Ask.ask(); fact { k == 5 } n + k }\nSystem.Console.WriteLine(handle { L(1) } with { Ask.ask(resume) => resume(6) });\n', ['main.n:2:', 'cannot prove the fact']),
+    # one element written through a call, an array by two names, and an index that cannot run over
+    ('element-call', 'rule Own { exclusive; }\nPut(a[Own] : array[int], i : int, v : int) : void { when (a != null && i >= 0 && i < a.Length) a[i] = v }\nGo(a[Own] : array[int]) : void { when (a != null && a.Length == 4) { a[2] = 5; Put(a, 1, 9); fact { a[2] == 5 } } }\nGo(array[1, 2, 3, 4]);\nSystem.Console.WriteLine("ran");\n', None),
+    ('no-element-call', 'rule Own { exclusive; }\nPut(a[Own] : array[int], i : int, v : int) : void { when (a != null && i >= 0 && i < a.Length) a[i] = v }\nGo(a[Own] : array[int], i : int) : void { when (a != null && a.Length == 4) { a[2] = 5; Put(a, i, 9); fact { a[2] == 5 } } }\nGo(array[1, 2, 3, 4], 2);\n', ['main.n:3:', 'cannot prove the fact']),
+    ('no-two-names', 'Go(d : array[int], s : array[int]) : void { when (d != null && s != null && d.Length > 0 && s.Length > 0 && s[0] == 3) { d[0] = 7; fact { s[0] == 3 } } }\nGo(array[1], array[3]);\n', ['main.n:1:', 'cannot prove the fact']),
+    ('product-of-sums', 'E(a : int, b : int) : void { when (a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000) { def r = (a + b) * (a + b); fact { r <= 4000000 && r >= 0 } } }\nE(2, 3);\nSystem.Console.WriteLine("ran");\n', None),
     # fact in a file: about its variables
     ('file-fact', 'mutable total : int = 5;\nmutable cap : int = 10;\nfact { total <= cap }\nAdd(n : int) : void { when (n >= 0 && n <= cap - total) total = total + n }\n'
      'Run() : void { Add(3); System.Console.WriteLine(if (total == 8) "ran" else "no") }\nRun();\n', None),
@@ -688,6 +698,49 @@ code, out = several('library-kept', {'main.n': KEPT}, '-t:library')
 check('library-kept', code == 0, out)
 code, out = several('class-report', {'main.n': KEPT + RUN}, '-prove:' + str(work / 'class-out'))
 check('class-report', code == 0 and '1 fact(s)' in out, out)
+
+# a library's DLL says what its methods promise and what they change
+OPS = '''using Nemerle.Collections;
+public rule Own { exclusive; }
+public class Box { public mutable N : int; public mutable Other : int; }
+public module Ops
+{
+  public Set(b : Box, v : int) : void [requires b != null, ensures b.N == v] { b.N = v }
+  public Up(b : Box) : void [requires b != null && b.N < 100, ensures b.N == old(b.N) + 1] { b.N = b.N + 1 }
+  public Pick(a[Own] : array[int], i : int) : int [requires a != null && 0 <= i && i < a.Length, ensures value == a[i]] { a[i] }
+  public Put(a[Own] : array[int], i : int, v : int) : void [requires a != null && 0 <= i && i < a.Length, writes a, ensures a[i] == v] { a[i] = v }
+  public Look(b : Box) : void { when (b != null) System.Console.Write(b.N - b.N) }
+  public Clear(a[Own] : array[int]) : void [requires a != null, writes a, ensures a.:ForAll(x => x == 0)] { for (mutable i = 0; i < a.Length; i++) a[i] = 0 }
+  Any() : void { fact { 1 + 1 == 2 } }
+}
+'''
+USES = [
+    ('set', 'Go(b : Box) : void { when (b != null) { b.Other = 3; Ops.Set(b, 7); fact { b.N == 7 }; fact { b.Other == 3 } } }', True),
+    ('up', 'Go(b : Box) : void { when (b != null) { b.Other = 3; Ops.Set(b, 7); Ops.Up(b); fact { b.N == 8 }; Ops.Look(b); fact { b.Other == 3 } } }', True),
+    ('pick', 'Go(a[Own] : array[int]) : void { when (a != null && a.Length == 4) { def r = Ops.Pick(a, 1); fact { r == a[1] } } }', True),
+    ('clear', 'Go(a[Own] : array[int]) : void { when (a != null && a.Length == 4) { Ops.Clear(a); fact { a[2] == 0 } } }', True),
+    ('put', 'Go(a[Own] : array[int]) : void { when (a != null && a.Length == 4) { a[2] = 5; Ops.Put(a, 1, 9); fact { a[1] == 9 }; fact { a[2] == 5 } } }', True),
+    ('no-set', 'Go(b : Box) : void { when (b != null) { b.N = 1; Ops.Set(b, 7); fact { b.N == 1 } } }', False),
+    ('no-up', 'Go(b : Box) : void { when (b != null) { Ops.Up(b); fact { b.N < 100 } } }', False),
+    ('no-clear', 'Go(a[Own] : array[int]) : void { when (a != null && a.Length == 4 && a[1] == 5) { Ops.Clear(a); fact { a[1] == 5 } } }', False),
+    ('no-other', 'Go(b : Box, c : Box) : void { when (b != null && c != null) { c.N = 1; Ops.Set(b, 7); fact { c.N == 1 } } }', False),
+    ('no-put', 'Go(a[Own] : array[int], i : int) : void { when (a != null && a.Length == 4 && i >= 0 && i < 4) { a[2] = 5; Ops.Put(a, i, 9); fact { a[2] == 5 } } }', False),
+]
+d = work / 'promises'; d.mkdir()
+(d / 'ops.n').write_text(OPS)
+r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(d / 'ops.n'), '-t:library', '-out:' + str(d / 'ops.dll'), '-target-references:' + str(tc / 'references'), '-no-color'],
+                   capture_output=True, text=True, timeout=300, cwd=d)
+check('library-promises', r.returncode == 0, r.stdout + r.stderr)
+
+
+def used(case):
+    name, code_, good = case
+    _, code, out = build('library-' + name, 'using ops;\nmodule M {\n' + code_ + '\npublic Main() : void { System.Console.WriteLine("ran") }\n}\n', '-r:' + str(d / 'ops.dll'))
+    check('library-' + name, code == 0 if good else code != 0 and 'main.n:3:' in out and 'cannot prove the fact' in out, out)
+
+
+with concurrent.futures.ThreadPoolExecutor(max(1, min(4, (os.cpu_count() or 2) // 2))) as pool:
+    list(pool.map(used, USES))
 
 # (the whole program unchecked)
 d, code, out = build('no-unchecked-program', 'W(n : int) : int { n + 1 }\nproperty { W(x) > x }\n' + RUN, '-checked-')

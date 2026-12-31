@@ -6,6 +6,7 @@ using Nemerle.Compiler.Parsetree;
 using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.expr_walker;
 using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.library_promises;
 using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.proof_typed;
@@ -86,6 +87,29 @@ internal sealed class CallFrame
   public this() {}
 }
 
+/// One element of an array, by the names of both: a parameter that keeps its value, or a number (`#5').
+internal sealed class ElementOf
+{
+  public Items : object;
+  public Index : object;
+  public this(items : object, index : object) { Items = items; Index = index }
+  public override Equals(other : object) : bool { match (other) { | e is ElementOf => Items.Equals(e.Items) && Index.Equals(e.Index) | _ => false } }
+  public override GetHashCode() : int { Items.GetHashCode() ^ Index.GetHashCode() }
+
+  /// The same in other names: null when the array has none there, the array alone when only the place has none.
+  public static Renamed(names : object -> object, name : object) : object
+  {
+    match (name)
+    {
+      | e is ElementOf =>
+        match ((names(e.Items), if (IsNumber(e.Index)) e.Index else names(e.Index)))
+        { | (null, _) => null | (items, null) => items | (items, index) => ElementOf(items, index) }
+      | _ => if (IsNumber(name)) name else names(name)
+    }
+  }
+  public static IsNumber(name : object) : bool { match (name) { | text is string => text.StartsWith("#", System.StringComparison.Ordinal) | _ => false } }
+}
+
 internal module CallFrames
 {
   /// What a write to an element of any array is noted as.
@@ -127,6 +151,7 @@ internal module CallFrames
     if (IsSelf(e)) Self
     else match (Plain(e))
     {
+      | TExpr.Literal(Literal.Integer(n, negative, _)) => (if (negative) "#-" else "#") + n.ToString()
       | TExpr.LocalRef(l) when !l.IsMutable && l.ValKind is LocalValue.Kind.FunParm =>
         match (Known(l.Type)) { | FixedType.Ref | FixedType.Out | null => null | _ => l }
       | _ => null
@@ -246,7 +271,7 @@ internal module CallFrames
           else own.Calls.Add((b, at, named(on) :: arguments.Map(a => named(a))))
         | _ when WhatRuns.LockStep(m) != null => own.Locks = true
         | _ when RunsNothing(manager, m, arguments) => ()
-        | _ when TakesFunction(m) =>
+        | _ when TakesFunction(m) || Nemerle.Compiler.library_laws.LibraryLaws.CallsOnly(m) =>
           // (a function written there is read as part of this code)
           foreach (a in arguments)
             match (Plain(a))
@@ -256,6 +281,7 @@ internal module CallFrames
               | TExpr.StaticRef(_, f is IMethod, _) => call(f, true, [], at)
               | plain => match (Known(plain.Type)) { | FixedType.Fun | null => unknown("which calls a function value" + line(at) + ", whose code is not known here") | _ => () }
             }
+        | _ when LibraryPromises.Changed(manager, m, named(on), arguments.Map(named), own) => ()
         | _ => unknown("which gets to a call of `" + (if (m.DeclaringType == null) "" else m.DeclaringType.Name + ".") + Shown(m.Name) + "'" + line(at) + ", library code that may call back into the program")
       }
     }
@@ -272,7 +298,14 @@ internal module CallFrames
         | TExpr.LocalRef(l) =>
           // (a parameter by reference is the caller's to look at; another reference may be to anything)
           match (Known(l.Type)) { | FixedType.Ref | FixedType.Out => unless (l.ValKind is LocalValue.Kind.FunParm) unknown("which writes through the reference `" + l.Name + "'") | _ => () }
-        | TExpr.ArrayIndexer(obj, _) => own.Write(Elements, named(obj)); inside(obj)
+        | TExpr.ArrayIndexer(obj, places) =>
+          own.Write(Elements, match ((named(obj), places))
+          {
+            | (null, _) => null
+            | (items, [at]) => match (named(at)) { | null => items | index => ElementOf(items, index) }
+            | (items, _) => items
+          });
+          inside(obj)
         | TExpr.PropertyMember(obj, p) =>
           match (p.GetSetter())
           {
@@ -382,13 +415,13 @@ internal module CallFrames
       foreach (f in own.Writes)
       {
         unless (frame.Writes.ContainsKey(f)) frame.Writes[f] = by;
-        match (own.On.Names(f)) { | null => frame.On.Add(f, null) | on => foreach (name in on) frame.On.Add(f, names(name)) }
+        match (own.On.Names(f)) { | null => frame.On.Add(f, null) | on => foreach (name in on) frame.On.Add(f, ElementOf.Renamed(names, name)) }
       }
       when (own.Locks) frame.Locks = true;
       when (own.Unknown != null) frame.Unknown = own.Unknown;
       foreach (l in own.Locals)
         when (l.BindingOwnership != null && l.BindingOwnership.Mode == "owned" && frame.Unknown == null) frame.Unknown = "which disposes of `" + l.Name + "' at its end";
-      foreach ((m, at, given) in own.Calls) next(m, at, given.Map(g => if (g == null) null else names(g)), by);
+      foreach ((m, at, given) in own.Calls) next(m, at, given.Map(g => if (g == null) null else ElementOf.Renamed(names, g)), by);
       foreach (tb in own.Types)
         when (!tb.Equals(within) && begun.Add(tb))
           foreach (c in tb.GetConstructors(System.Reflection.BindingFlags.Static %| System.Reflection.BindingFlags.Public %| System.Reflection.BindingFlags.NonPublic))

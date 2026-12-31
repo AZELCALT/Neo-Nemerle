@@ -8,8 +8,10 @@ using Nemerle.Compiler.Typedtree;
 using Nemerle.Compiler.call_frames;
 using Nemerle.Compiler.expr_walker;
 using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.library_promises;
 using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.method_summary;
 using Nemerle.Compiler.proof_claims;
 using Nemerle.Compiler.proof_engine;
 using Nemerle.Compiler.proof_float;
@@ -65,6 +67,8 @@ internal module ProofFacts
   /// Keeps a typed body (and a class's field initializers), before it is lowered.
   public Keep(manager : ManagerClass, method : MethodBuilder, body : TExpr) : void
   {
+    // (what an effect operation has for a body only throws: the handler around the call says what it does)
+    when (Nemerle.Compiler.effect_operations.EffectOperations.Get(manager, method) != null) return;
     // (what any method may change matters to the claims after a call of it)
     when (Any(manager) || Wanted(manager)) Frame(manager, method, body);
     // (with only claims about code: the methods they are in, contracts a caller may use, and accessors that are a field)
@@ -220,6 +224,29 @@ internal module ProofFacts
           incremental.Record(pair.Key.Location.File).Mentions[Nemerle.Compiler.incremental.Incremental.Key(pair.Key)] = Mention.Of(pair.Value).Format();
       foreach (m in incremental.ReusedMethods)
         match (incremental.PreviousMention(m)) { | null => () | text => kept.Reused[m] = Mention.Parse(text) }
+    }
+  }
+
+  /// Notes what callers in other assemblies may know of the methods here: what they promise and what they change.
+  public Publish(manager : ManagerClass) : void
+  {
+    when (Any(manager) || Wanted(manager))
+    {
+      def kept = Bodies(manager);
+      // (also those whose code was taken from the last build: what they call may have changed)
+      def all = SCG.HashSet(kept.Own.Keys);
+      when (manager.Incremental != null) all.UnionWith(manager.Incremental.ReusedMethods);
+      foreach (m in all)
+        when (!m.IsConstructor && CallFrames.Fixed(m) && m.Attributes %&& (NemerleModifiers.Public %| NemerleModifiers.Protected) && m.GetParameters().ForAll(p => p.Kind == ParmKind.Normal))
+        {
+          match (LibraryPromises.Changes(m, kept.FrameOf(m, null))) { | null => () | text => MethodSummary.Put(manager, m, "changes", text) }
+          when (kept.Has(m) && !kept.Unread.Contains(m))
+            match (Follower(manager, kept, m.DeclaringType, false, SCG.List()).Contract(m))
+            {
+              | Some((condition, before)) => match (LibraryPromises.Text(manager, m, condition, before)) { | null => () | text => MethodSummary.Put(manager, m, "promise", text) }
+              | _ => ()
+            }
+        }
     }
   }
 
@@ -411,6 +438,8 @@ internal module ProofFacts
           def follower = Follower(manager, kept, found[0].DeclaringType, false, SCG.List());
           follower.Trial = SCG.List();
           kept.Reader = found[0].Location.File;
+          follower.Owing = any;
+          follower.Full = any;
           _ = follower.Method(found[0], claims);
           kept.Reader = null;
           follower.Trial
@@ -436,6 +465,15 @@ internal module ProofFacts
     public Lemmas : SCG.List[list[TParameter] * TExpr * list[TExpr * MethodBuilder * list[TExpr]]] = SCG.List();
     /// Which functions give the same for the same arguments, as far as was asked.
     public Pure : SCG.Dictionary[MethodBuilder, bool] = SCG.Dictionary();
+    /// (`-prove') The parameters, by their place, that must not be null; and the calls that give one something that may
+    /// be: by whom, its own parameter it passes on (or -1), to whom, as which, and where.
+    public Objects : SCG.Dictionary[MethodBuilder, SCG.HashSet[int]] = SCG.Dictionary();
+    public NeedsObject(m : MethodBuilder, place : int) : void
+    { mutable own; unless (Objects.TryGetValue(m, out own)) { own = SCG.HashSet(); Objects[m] = own } _ = own.Add(place) }
+    public mutable LongLists : bool;
+    /// What is called that may stop with an exception of its own.
+    public Outside : SCG.HashSet[MethodBuilder * IMethod] = SCG.HashSet();
+    public ObjectAsked : SCG.List[MethodBuilder * int * MethodBuilder * int * Location] = SCG.List();
     /// What a class's facts say, once they are proved.
     public Proved : SCG.Dictionary[TypeInfo, SCG.List[PlaceFact]] = SCG.Dictionary();
     /// (-incremental) What the methods taken from the last build name and write, the file whose proof is being made, and
@@ -565,7 +603,9 @@ internal module ProofFacts
         // (what a call written with `.:' is given, the value before it first, is kept beside the function chosen for it)
         | TExpr.Call(TExpr.Delayed(d) as func, _, last) as call when d.IsResolved && TypedProofExport.Reader.CallParts(call)[1] != null =>
           def (_, parms) = TypedProofExport.Reader.CallParts(call);
-          Parts(TExpr.Call(call.Location, call.Type, func, parms, last))
+          def whole = TExpr.Call(call.Location, call.Type, func, parms, last);
+          whole.SourceEffectOperation = call.SourceEffectOperation; whole.HigherKindOperation = call.HigherKindOperation;
+          Parts(whole)
         | TExpr.Delayed(d) => if (d.IsResolved) Any(d.ResolutionResult) else { Unresolved = true; o }
         | header is TFunHeader =>
           mutable copy;
@@ -707,11 +747,13 @@ internal module ProofFacts
     /// it never changes), and of arrays: newest first, a place in the array and what is there.
     public mutable Cells : SCG.Dictionary[string * string, Value * bool] = SCG.Dictionary();
     public mutable Items : SCG.Dictionary[string, list[string * Value]] = SCG.Dictionary();
+    /// What is said of every element of an array, by its name.
+    public mutable Every : SCG.Dictionary[string, list[ForEvery]] = SCG.Dictionary();
     public this() {}
     public Copy() : State
     {
       def s = State();
-      s.Cells = SCG.Dictionary(Cells); s.Items = SCG.Dictionary(Items);
+      s.Cells = SCG.Dictionary(Cells); s.Items = SCG.Dictionary(Items); s.Every = SCG.Dictionary(Every);
       s.Facts = Facts; s.Locals = SCG.Dictionary(Locals); s.Key = Key; s.Fields = SCG.Dictionary(Fields); s.Dirty = Dirty;
       s.Written = Written; s.Building = Building; s.Dead = Dead; s.Side = SCG.Dictionary(Side);
       s.Exact = Exact; s.Holding = SCG.Dictionary(Holding); s.Moved = Moved; s.Within = Within; s.At = At; s.Held = Held; s.Quiet = Quiet; s.Returned = Returned; s.Calls = Calls;
@@ -744,6 +786,26 @@ internal module ProofFacts
     public At : Value * string -> string;
     public Type : FixedType;
     public this(at : Value * string -> string, type : FixedType) { At = at; Type = type }
+  }
+
+  /// A condition on every element of an array below a place, as things were when it was asked: `Holds' says whether it is
+  /// so. Elements written since then are left out.
+  sealed class ForEvery
+  {
+    public Holds : string;
+    /// What it says of the element at a place, when that has this value.
+    public At : string * Value * string -> string;
+    /// The places it is about: from the first, up to the second.
+    public Start : string;
+    public Ending : string;
+    public Except : list[string];
+    /// What it says of its own element, by which the same question is known again.
+    public Said : string;
+    public One : string * Value;
+    public Ran : bool;
+    public this(holds : string, at : string * Value * string -> string, start : string, ending : string, except : list[string], said : string, one : string * Value, ran : bool)
+    { Holds = holds; At = at; Start = start; Ending = ending; Except = except; Said = said; One = one; Ran = ran }
+    public Without(place : string) : ForEvery { ForEvery(Holds, At, Start, Ending, place :: Except, Said, One, Ran) }
   }
 
   /// A list nothing is known of, and what was asked of it: the values that may be in it (each with the condition that it
@@ -857,6 +919,10 @@ internal module ProofFacts
     mutable strict : int;
     /// What there is to say, when it is only tried.
     public mutable Trial : SCG.List[Location * string];
+    /// (-prove) A parameter without an ownership rule is taken to be kept apart too; each call then has to show it.
+    public mutable Owing : bool;
+    /// (`-prove') Nothing written in the method itself may stop the program, and every `requires' of what it calls is met.
+    public mutable Full : bool;
     Tell(at : Location, text : string) : void
     {
       // (a claim with a `match' in it is written over several lines)
@@ -1082,6 +1148,7 @@ internal module ProofFacts
       foreach (side in s.Side.Values) foreach (v in side.Values) add(v);
       foreach ((v, _) in s.Cells.Values) add(v);
       foreach (known in s.Items.Values) foreach ((at, v) in known) { Words(at, into); add(v) }
+      foreach (all in s.Every.Values) foreach (w in all) { Words(w.Holds, into); Words(w.Start, into); Words(w.Ending, into); Words(w.Said, into); foreach (i in w.Except) Words(i, into) }
     }
 
     Name(source : string) : string
@@ -1131,7 +1198,8 @@ internal module ProofFacts
         | None when IsReference(ty) =>
           def v = Name(source);
           _ = objects.Add(v);
-          Doubt(v, "(-1) ≤ " + v);
+          // (an array's name is its length, which is an int)
+          Doubt(v, if (HasLength(ty)) "((-1) ≤ " + v + " ∧ " + v + " ≤ 2147483647)" else "(-1) ≤ " + v);
           Value.Ref(v)
         | _ => Value.Other()
       }
@@ -1203,7 +1271,7 @@ internal module ProofFacts
       repeat (2) foreach (f when f.Length < 400 && NamesOf(f).Overlaps(near) in all) near.UnionWith(NamesOf(f));
       def first = all.Filter(f => f.Length < 400 && NamesOf(f).IsSubsetOf(near));
       def outcome = prove(first, 20000);
-      def outcome = if (outcome.Proved || !hard || first.Length == all.Length) outcome else prove(all, 400000);
+      def outcome = if (outcome.Proved || !hard && all.Length > 100 || first.Length == all.Length) outcome else prove(all, if (hard) 400000 else 20000);
       // (values that fit only a part of what is known show nothing)
       def outcome = if (!outcome.Proved && all.Length >= Most) ProofOutcome(false, outcome.Steps) else outcome;
       def outcome = if (outcome.Proved || releases.Count == 0) outcome else Alone(goal, all, prove, outcome, if (hard) 100000L else 20000L);
@@ -1469,7 +1537,9 @@ internal module ProofFacts
       when (proving) _ = objects.Add(id);
       match (values)
       {
-        | [head, tail] when proving && CallFrames.IsList(callee.DeclaringType) && Named(tail) != null => shapes[id] = Shape.Cons(head, Named(tail))
+        | [head, tail] when proving && CallFrames.IsList(callee.DeclaringType) && Named(tail) != null =>
+          when (Full && quiet == 0 && !reading && !now.Dead) MustGoOn("(0 ≤ " + Named(tail) + ")", now.At);
+          shapes[id] = Shape.Cons(head, Named(tail))
         | _ => ()
       }
       Assume("0 ≤ " + id);
@@ -1628,6 +1698,9 @@ internal module ProofFacts
       {
         | id when id != null && !f.IsMutable && lasting.TryGetValue((id, CallFrames.Key(f)), out last) && !now.Cells.ContainsKey((id, CallFrames.Key(f))) => last
         | null => Found(ty, null)
+        | id when proving && Stops == null && CallFrames.IsList(f.DeclaringType) && !shapes.ContainsKey(id) && Split(id, f, ty) != null =>
+          def (head, tail, _, _) = splits[id];
+          if (f.Name == "hd") head else Value.Ref(tail)
         | _ when f.IsVolatile || f.IsStatic => if (reading) throw System.NotSupportedException("`" + f.Name + "' is volatile: another thread may change it at any time") else Fresh(ty)
         | id =>
           def key = (id, CallFrames.Key(f));
@@ -1674,6 +1747,7 @@ internal module ProofFacts
       match ((Named(items), at))
       {
         | (id, Value.Num(i)) when id != null =>
+          elements[id] = ty;
           mutable noted = [];
           _ = now.Items.TryGetValue(id, out noted);
           def known = if (noted == null) [] else noted;
@@ -1691,7 +1765,9 @@ internal module ProofFacts
             }
           }
           def upto(all) { | (j, value) :: _ when j == i => [(j, value)] | one :: rest => one :: upto(rest) | [] => [] }
-          def may = upto(known).Filter((j, _) => !differ(j));
+          // (a place noted again is what was written there since: the older one is no longer to be found)
+          def places = SCG.HashSet();
+          def may = upto(known).Filter((j, _) => places.Add(j)).Filter((j, _) => !differ(j));
           match (may)
           {
             | (j, value) :: _ when j == i => value
@@ -1713,11 +1789,83 @@ internal module ProofFacts
                 def next = (i, value) :: known;
                 now.Items[id] = next;
                 when (reading) outside.Items[id] = next;
-                now.Quiet = null
+                now.Quiet = null;
+                foreach (w in SaidOf(id)) Element(w, i, value)
               }
               value
           }
         | _ => Found(ty, null)
+      }
+    }
+    SaidOf(id : string) : list[ForEvery] { mutable known; if (now.Every.TryGetValue(id, out known)) known else [] }
+
+    /// What is said of every element, for the one at this place.
+    Element(w : ForEvery, i : string, value : Value) : void
+    {
+      unless (w.Except.Contains(i) || depth >= 3)
+      {
+        depth++;
+        def was = owed;
+        try
+        {
+          owed = [];
+          def there = Both(["(" + w.Start + " ≤ " + i + ")", "(" + i + " < " + w.Ending + ")"] + w.Except.Map(e => "(" + i + " ≠ " + e + ")"));
+          def text = w.At(i, value, Both([there, w.Holds]));
+          when (w.Ran) foreach (o in owed) Define(o);
+          when (text != "True") Define(Either([Not(there), Not(w.Holds), text]))
+        }
+        catch { | _ is System.NotSupportedException => () }
+        finally { owed = was; depth-- }
+      }
+    }
+
+    /// Whether a condition holds for every element of an array from one place up to another: a name stands for it. When it is false,
+    /// some element breaks it; when it is true, whichever element is read keeps it.
+    Every(id : string, says : string * Value * string -> string, start : string, ending : string, ty : FixedType, path : string) : string
+    {
+      def said = SaidOf(id);
+      mutable before = null;
+      foreach (w in said)
+        when (before == null && w.Start == start && w.Ending == ending && w.Except.IsEmpty && w.One[1] != null)
+        {
+          def (was, facts) = (owed, if (reading) learned else now.Facts);
+          owed = [];
+          def (i, one) = w.One;
+          def text = try says(i, one, "True") catch { | _ is System.NotSupportedException => null };
+          when (text == w.Said && owed.IsEmpty && ReferenceEquals(facts, if (reading) learned else now.Facts)) before = w.Holds;
+          owed = was
+        }
+      if (before != null) before else
+      {
+        when (said.Length >= 16 || depth >= 3) throw System.NotSupportedException("it asks too much of one array");
+        def (i, all) = (Name(null), Name(null));
+        def (isIn, holds) = ("((" + start + " ≤ " + i + ") ∧ (" + i + " < " + ending + "))", "(" + all + " = 1)");
+        Define("(0 ≤ " + all + " ∧ " + all + " ≤ 1)");
+        def one = Item(Value.Ref(id), Value.Num(i), ty);
+        when (one is Value.Other) throw System.NotSupportedException("it is about elements the prover cannot read");
+        depth++;
+        try
+        {
+          def was = owed;
+          owed = [];
+          def here_ = says(i, one, Both([path, isIn]));
+          def ran = asking_;
+          when (ran) foreach (o in owed) Define(o);
+          def free = owed.IsEmpty;
+          owed = owed + was;
+          Define(Either([holds, Both([isIn, Not(here_)])]));
+          def whole = ForEvery(holds, says, start, ending, [], if (free) here_ else "", if (free) (i, one) else (i, null), ran);
+          mutable places = [i];
+          mutable noted = [];
+          _ = now.Items.TryGetValue(id, out noted);
+          foreach ((j, _) in noted.FirstN(System.Math.Min(12, noted.Length)))
+            unless (places.Contains(j)) { places ::= j; Element(whole, j, Item(Value.Ref(id), Value.Num(j), ty)) }
+          def next = whole :: SaidOf(id);
+          now.Every[id] = next;
+          when (reading) outside.Every[id] = next;
+          holds
+        }
+        finally { depth-- }
       }
     }
     SetItem(items : Value, at : Value, value : Value) : void
@@ -1727,9 +1875,17 @@ internal module ProofFacts
       {
         | (id, Value.Num(i)) when id != null && !(value is Value.Other) =>
           _ = now.Items.TryGetValue(id, out known);
-          foreach (other in SCG.List(now.Items.Keys)) unless (Apart(other, id)) _ = now.Items.Remove(other);
+          foreach (other in SCG.List(now.Items.Keys))
+            unless (Apart(other, id))
+            {
+              // (it may be the same array by another name: an element that is what is written now stays that)
+              def same = if (other == id || value.Text == null) [] else now.Items[other].Filter((_, v) => v.Text == value.Text);
+              if (same.IsEmpty) _ = now.Items.Remove(other) else now.Items[other] = same
+            }
+          foreach (other in SCG.List(now.Every.Keys)) unless (Apart(other, id) || other == id) _ = now.Every.Remove(other);
+          when (now.Every.ContainsKey(id)) now.Every[id] = now.Every[id].Map(w => w.Without(i));
           now.Items[id] = (i, value) :: (if (known == null) [] else known)
-        | _ => now.Items.Clear()
+        | _ => now.Items.Clear(); now.Every.Clear()
       }
       now.Quiet = null
     }
@@ -1743,10 +1899,43 @@ internal module ProofFacts
         | _ => "True"
       }
     }
+    /// Arrays passed in with an ownership rule: nothing else writes them while the method runs.
+    ruled : SCG.HashSet[string] = SCG.HashSet();
+    /// Arrays made here.
+    made : SCG.HashSet[string] = SCG.HashSet();
+    /// Whether only the code here can write this array: one with a rule, or one made here whose only name is a variable
+    /// that is used for nothing but looking at its elements and its length, and writing them.
+    Kept(id : string) : bool
+    {
+      ruled.Contains(id) || made.Contains(id) && SCG.List(now.Locals).Exists(pair => match (pair.Value) { | Value.Ref(t) => t == id && !pair.Key.IsMutable && Private(pair.Key) | _ => false })
+    }
+    privately : SCG.Dictionary[LocalValue, bool] = SCG.Dictionary();
+    Private(l : LocalValue) : bool
+    {
+      mutable known;
+      unless (privately.TryGetValue(l, out known))
+      {
+        mutable (all, good) = (0, 0);
+        def isIt(e : TExpr) : void { match (TypedProofExport.Plain(e)) { | TExpr.LocalRef(o) when o.Equals(l) => good++ | _ => () } }
+        when (inside.Count == 0 && !captured.Contains(l)) ExprWalker().Walk(CodeAround, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | TExpr.LocalRef(o) when o.Equals(l) => all++
+          | TExpr.ArrayIndexer(obj, _) => isIt(obj)
+          | TExpr.PropertyMember(obj, p) when p.Name == "Length" => isIt(obj)
+          | TExpr.Call(TExpr.MethodRef(obj, m, _, _), [], _) when m.Name == "get_Length" => isIt(obj)
+          | TExpr.Call(TExpr.StaticRef(_, m is IMethod, _), first :: _, _) when Nemerle.Compiler.library_laws.LibraryLaws.CallsOnly(m) => isIt(first.expr)
+          | _ => ()
+        });
+        known = all > 0 && all == good;
+        privately[l] = known
+      }
+      known
+    }
     /// Other code ran: what never changes stays.
     Forget() : void
     {
-      now.Items.Clear();
+      now.Items.Clear(); now.Every.Clear();
       foreach (pair in SCG.List(now.Cells)) { def (_, stays) = pair.Value; unless (stays || hidden.Contains(pair.Key[0])) _ = now.Cells.Remove(pair.Key) }
     }
 
@@ -1776,6 +1965,128 @@ internal module ProofFacts
     AskedOf(id : string) : Questions
     { mutable known; unless (lists.TryGetValue(id, out known)) { known = Questions(); lists[id] = known } known }
 
+    /// What was said of a list for good, said again where the way here did not hear it.
+    Again(facts : list[string]) : void
+    { foreach (f in facts) unless ((if (reading) outside else now).Facts.Contains(f)) Define(f) }
+    /// What `tell' says for good.
+    Told(tell : void -> void) : list[string]
+    { def before = (if (reading) outside else now).Facts; tell(); Since((if (reading) outside else now).Facts, before) }
+
+    /// Lists the code took apart: the head, the tail, the text that says there are these two, and what is said of them.
+    splits : SCG.Dictionary[string, Value * string * string * list[string]] = SCG.Dictionary();
+    Split(id : string, f : IField, ty : FixedType) : string
+    {
+      mutable known;
+      if (splits.TryGetValue(id, out known)) { Again(known[3]); known[1] }
+      else if (splits.Count >= 60) null
+      else match ((f.Name, ty))
+      {
+        | ("hd", _) | ("tl", FixedType.Class(_, [_])) =>
+          def list = VariantOf(f.DeclaringType);
+          def element = if (f.Name == "hd") ty else match (ty) { | FixedType.Class(_, [e]) => e.Fix() | _ => ty };
+          mutable (head, tail, isIt) = (null, null, null);
+          def facts = Told(() =>
+          {
+            head = Found(element, FieldName("hd"));
+            tail = Named(Found(FixedType.Class(list, [element]), FieldName("tl")));
+            isIt = "(" + KindOf(id, f.DeclaringType) + " = " + OptionOf(f.DeclaringType).ToString() + ")";
+            // (`-prove': where a list is made, its tail is shown not to be null, see `New')
+            when (Full && tail != null) Define(Either([Not(isIt), "(0 ≤ " + tail + ")"]))
+          });
+          if (tail == null) null
+          else
+          {
+            splits[id] = (head, tail, isIt, facts);
+            def more = Told(() =>
+            {
+              def list = AskedOf(id);
+              unless (head is Value.Other)
+              {
+                foreach ((holds, p, ran) in SCG.List(list.Alls)) Unrolled(id, holds, p, ran);
+                list.Members.Add((head, isIt))
+              }
+              when (lengths.ContainsKey(id)) Longer(id)
+            });
+            splits[id] = (head, tail, isIt, facts + more);
+            tail
+          }
+        | _ => null
+      }
+    }
+    /// All of a list that was taken apart: the head and all of the tail.
+    Unrolled(id : string, holds : string, p : Predicate, ran : bool) : void
+    {
+      def (head, tail, isIt, _) = splits[id];
+      def was = owed;
+      try
+      {
+        owed = [];
+        def first = p.At(head, isIt);
+        def free = owed.IsEmpty;
+        when (ran) foreach (o in owed) Define(o);
+        when (first != "True") Define(Either([Not(isIt), Not(holds), first]));
+        def rest = All(tail, p, Both([isIt, holds]));
+        when (rest != "True") Define(Either([Not(isIt), Not(holds), rest]));
+        when (free) Define(Either([Not(isIt), holds, Not(first), Not(rest)]))
+      }
+      catch { | _ is System.NotSupportedException => () }
+      finally { owed = was }
+    }
+
+    /// The length of a list, by its name, and what is said of it.
+    lengths : SCG.Dictionary[string, string * list[string]] = SCG.Dictionary();
+    Length(id : string, list : TypeInfo) : string
+    {
+      mutable shape;
+      mutable known;
+      if (shapes.TryGetValue(id, out shape) && !(shape is Shape.Filter))
+        match (shape) { | Shape.Cons(_, tail) => "(1 + " + Length(tail, list) + ")" | _ => "0" }
+      else if (lengths.TryGetValue(id, out known))
+      {
+        Again(known[1]);
+        mutable apart;
+        when (splits.TryGetValue(id, out apart)) Again(apart[3]);
+        known[0]
+      }
+      else
+      {
+        def n = Name(null);
+        lengths[id] = (n, []);
+        def facts = Told(() =>
+        {
+          // (it is counted in an int, which stops the program when it does not fit)
+          Define("(0 ≤ " + n + " ∧ " + n + " ≤ 2147483647)");
+          match (shape)
+          {
+            | Shape.Filter(source, _) => Define("(" + n + " ≤ " + Length(source, list) + ")")
+            | _ =>
+              def cons = match (VariantOf(list).GetTydecl()) { | TypeDeclaration.Variant(options) => options.Find(o => o.Name == "Cons") | _ => None() };
+              match (cons)
+              {
+                | Some(cons) =>
+                  def isIt = "(" + KindOf(id, cons) + " = " + OptionOf(cons).ToString() + ")";
+                  Define(Either([Both([isIt, "(1 ≤ " + n + ")"]), Both([Not(isIt), "(" + n + " = 0)"])]))
+                | _ => ()
+              }
+          }
+          foreach (other in SCG.List(AskedOf(id).Same)) AsLong(id, other, list)
+        });
+        lengths[id] = (n, facts);
+        listType = list;
+        when (splits.ContainsKey(id)) { def more = Told(() => Longer(id)); lengths[id] = (n, facts + more) }
+        // (`-prove' takes it that every list can be counted in an int, the report says so: then so can the one it is the rest of)
+        when (Full)
+          foreach (pair in SCG.List(splits)) when (pair.Value[1] == id && !lengths.ContainsKey(pair.Key)) { kept.LongLists = true; _ = Length(pair.Key, list) }
+        n
+      }
+    }
+    mutable listType : TypeInfo;
+    /// One longer than its tail.
+    Longer(id : string) : void
+    { def (_, tail, isIt, _) = splits[id]; def (n, _) = lengths[id]; Define(Either([Not(isIt), "(" + n + " = (1 + " + Length(tail, listType) + "))"])) }
+    AsLong(name : string, other : string, list : TypeInfo) : void
+    { Define(Either([Not("(" + name + " = " + other + ")"), "(" + Length(name, list) + " = " + Length(other, list) + ")"])) }
+
     /// Two names are of one list whenever they are equal.
     Linked(name : string, other : string) : void
     {
@@ -1783,6 +2094,7 @@ internal module ProofFacts
       {
         def list = AskedOf(name);
         list.Same.Add(other);
+        when (lengths.ContainsKey(name)) AsLong(name, other, listType);
         foreach ((all, p, _) in SCG.List(list.Alls)) Equated(name, other, all, p)
       }
     }
@@ -1854,6 +2166,8 @@ internal module ProofFacts
           list.Alls.Add((holds, p, ran));
           when (free) list.Said.Add((one, isIn, here_, holds));
           foreach (other in SCG.List(list.Same)) Equated(id, other, holds, p);
+          mutable apart;
+          when (splits.TryGetValue(id, out apart) && !(apart[0] is Value.Other)) Unrolled(id, holds, p, ran);
           owed = was;
           holds
         }
@@ -1871,8 +2185,9 @@ internal module ProofFacts
     }
 
     /// The condition a function given to a list's method is, as the state is now.
-    OfElements(function : TExpr) : Predicate
+    OfElements(function : TExpr, gives : bool = false, sum : LocalValue = null, soFar : Value = null) : Predicate
     {
+      def truth(value : Value) : string { match (value) { | v when gives => def same = Alike(image, v); if (same == "True") throw System.NotSupportedException("it gives a value the prover cannot read") else same | Value.Truth(t) => t | _ => throw System.NotSupportedException("the prover cannot read what the function says") } }
       def state = now.Copy();
       def (thisHere, thisSelf, names) = (here, self, SCG.Dictionary(aliases));
       def say(e : Value, path : string, read : void -> string) : string
@@ -1904,7 +2219,7 @@ internal module ProofFacts
           unless (reading) learned = wasLearned;
           aliases.Clear(); foreach (pair in wasAliases) aliases[pair.Key] = pair.Value;
           // (what it read was as things were then)
-          around.Cells = before.Cells; around.Items = before.Items; around.Side = before.Side
+          around.Cells = before.Cells; around.Items = before.Items; around.Every = before.Every; around.Side = before.Side
         }
       }
       def called(m : IMethod, obj : TExpr) : Predicate
@@ -1914,15 +2229,16 @@ internal module ProofFacts
           | null => null
           | code when code.GetParameters().Length == 1 =>
             def (target, me) = if (obj == null) (null, null) else (KeyOf(obj), Me(obj));
-            def bool_ = manager.InternalType.Boolean;
+            def bool_ = if (gives) code.ReturnType.Fix() else manager.InternalType.Boolean;
             Predicate((e, path) => say(e, path, () => match (Look(bool_, () => Enter(code, target, me, [e], [object()], bool_)))
-                               { | Value.Truth(t) => t | _ => throw System.NotSupportedException("it calls `" + code.Name + "'") }), code.GetParameters().Head.Type.Fix())
+                               { | Value.Truth(t) when !gives => t | v when gives => truth(v) | _ => throw System.NotSupportedException("it calls `" + code.Name + "'") }), code.GetParameters().Head.Type.Fix())
           | _ => null
         }
       }
       match (TypedProofExport.Reader.Lambda(function))
       {
-        | Some((x, body)) => Predicate((e, path) => say(e, path, () => { now.Locals[x] = e; Condition(body) }), x.Type.Fix())
+        | _ when sum != null => def (names, body) = TypedProofExport.Reader.LambdaOf(function).Value; def x = names.Head; Predicate((e, path) => say(e, path, () => { now.Locals[x] = e; now.Locals[sum] = soFar; truth(Eval(body)) }), x.Type.Fix())
+        | Some((x, body)) => Predicate((e, path) => say(e, path, () => { now.Locals[x] = e; if (gives) truth(Eval(body)) else Condition(body) }), x.Type.Fix())
         | _ =>
           match (TypedProofExport.Plain(function))
           {
@@ -1961,8 +2277,10 @@ internal module ProofFacts
     Given(parms : list[Parm]) : void
     {
       def held = strict;
-      when (parms.ForAll(p => TypedProofExport.Reader.Lambda(p.expr).IsSome)) strict = 0;
-      try _ = Arguments(parms) finally strict = held
+      // (what it is run for is shown where its law is used: here it is followed for anything)
+      def wasFull = Full;
+      when (parms.ForAll(p => TypedProofExport.Reader.Lambda(p.expr).IsSome)) { strict = 0; Full = false }
+      try _ = Arguments(parms) finally { strict = held; Full = wasFull }
     }
 
     Listed(m : IMethod, obj : TExpr, parms : list[Parm], at : Location, ty : FixedType) : Value
@@ -1999,6 +2317,168 @@ internal module ProofFacts
       unless (reading) LetGo(m.Name, at);
       value
     }
+
+    /// The code looked at as a whole: the method's, or the statement about every value (which is in no method).
+    CodeAround : TExpr { get { mutable body; if (method != null && kept.Of.TryGetValue(method, out body)) body else stated } }
+
+    /// `NoMatchBefore(items, key, end)': no element before the end is the key. `upto': another end, or null.
+    NoMatch(node : TExpr, upto : string) : Value
+    {
+      match (TypedProofExport.Reader.NoMatch(TypedProofExport.Reader.Expansion(node, "NoMatchBefore")))
+      {
+        | Some((items, key, finish)) =>
+          def id = Used(items);
+          def number(e : TExpr) : string { match (Eval(e)) { | Value.Num(t) => t | _ => throw System.NotSupportedException("it looks for a value the prover cannot read") } }
+          def key = number(key);
+          def end = if (upto == null) number(finish) else upto;
+          when (id == null) throw System.NotSupportedException("it asks about an array the prover cannot name");
+          def none = Every(id, (_, e, _) => match (e) { | Value.Num(t) => "(" + t + " ≠ " + key + ")" | _ => throw System.NotSupportedException("it looks through elements the prover cannot read") }, "0", end, manager.InternalType.Int32, "True");
+          when (upto == null) MayStop("(" + end + " ≤ " + id + ")", node.Location);
+          Value.Truth(Both(["(0 ≤ " + end + ")", none]))
+        | _ => throw System.NotSupportedException("the prover cannot read this `NoMatchBefore'")
+      }
+    }
+    /// What is asked of every element of an array in the method: by the contract, or by a claim. A loop may have it done so
+    /// far, or have it still ahead.
+    mutable askedOfAll : list[TExpr];
+    AskedOfAll() : list[TExpr]
+    {
+      when (askedOfAll == null)
+      {
+        def found = SCG.List();
+        ExprWalker().Walk(CodeAround, info => match (info.Node)
+        {
+          | _ is PExpr => info.Skip()
+          | e is TExpr =>
+            if (TypedProofExport.Reader.Expansion(e, "NoMatchBefore") != null) { found.Add(e); info.Skip() }
+            else match (e)
+            {
+              | TExpr.Call(TExpr.StaticRef(_, m is IMethod, _), [items, _], _) when Nemerle.Compiler.library_laws.LibraryLaws.Is(m, ["ForAll"]) && TypedProofExport.Plain(items.expr) is TExpr.LocalRef => found.Add(e)
+              | _ => ()
+            }
+          | _ => ()
+        });
+        askedOfAll = NList.FromArray(found.GetRange(0, System.Math.Min(4, found.Count)).ToArray())
+      }
+      askedOfAll
+    }
+
+    /// `a.:Fold(first, (x, sum) => ...)', by induction over the elements: what the sum may keep is tried as what a loop
+    /// keeps is, against the numbers the method names and the elements seen so far.
+    Folded(items : TExpr, first : TExpr, function : TExpr, at : Location, ty : FixedType) : Value
+    {
+      def id = Used(items);
+      def start = Eval(first);
+      LetGo("Fold", at);
+      match ((TypedProofExport.Reader.LambdaOf(function), start, TypedProofExport.Plain(items).Type.Fix()))
+      {
+        | (Some(([_, sum], _)), Value.Num(from), FixedType.Array(element, 1)) when id != null && quiet == 0 =>
+          MayStop("(0 ≤ " + id + ")", at);
+          // (no array of .NET is longer than an int counts)
+          Define("(" + id + " ≤ 2147483647)");
+          def entry = now;
+          def (was, wasAsking) = (owed, asking_);
+          asking_ = false;
+          def numbers = SCG.SortedSet.[BigInteger]([BigInteger.Zero]);
+          ExprWalker().Walk(CodeAround, info => match (info.Node)
+          { | _ is PExpr => info.Skip() | TExpr.Literal(Literal.Integer(n, isNegative, _)) when numbers.Count < 12 => _ = numbers.Add(if (isNegative) -BigInteger.Parse(n.ToString()) else BigInteger.Parse(n.ToString())) | _ => () });
+          def tried = SCG.List.[(string * string) -> string]();
+          foreach (n in numbers) { def n = Digits(n); tried.Add((s, _) => "(" + n + " ≤ " + s + ")"); tried.Add((s, _) => "(" + s + " ≤ " + n + ")") }
+          tried.Add((s, k) => "(" + s + " ≤ (" + from + " + " + k + "))");
+          tried.Add((s, k) => "((" + from + " - " + k + ") ≤ " + s + ")");
+          mutable keeps = NList.FromArray(tried.ToArray()).Filter(t => Proof(t(from, "0"), false).Proved);
+          // (one round from any sum that has what is kept: the sum after it, and what it needs not to stop)
+          def round() : string * string
+          {
+            now = entry.Copy();
+            def k = Name(null);
+            Assume("((0 ≤ " + k + ") ∧ (" + k + " < " + id + "))");
+            def one = Item(Value.Ref(id), Value.Num(k), element.Fix());
+            def (sum0, next) = (Fresh(ty), Fresh(ty));
+            foreach (t in keeps) Assume(t(sum0.Text, k));
+            owed = [];
+            image = next;
+            def p = OfElements(function, true, sum, sum0);
+            Assume(p.At(one, "True"));
+            (next.Text, "(" + k + " + 1)")
+          }
+          try
+          {
+            mutable more = true;
+            while (more)
+            {
+              def (next, seen) = round();
+              def still = keeps.Filter(t => Proof(t(next, seen), false).Proved);
+              more = still.Length < keeps.Length;
+              keeps = still
+            }
+            _ = round();
+            def safe = owed.ForAll(o => Proof(o).Proved);
+            now = entry;
+            unless (safe) MayStop(null, at);
+            def result = Fresh(ty);
+            foreach (t in keeps) Assume(t(result.Text, id));
+            LetGo("Fold", at);
+            result
+          }
+          catch { | _ is System.NotSupportedException => now = entry; MayStop(null, at); LetGo("Fold", at); Fresh(ty) }
+          finally { owed = was; asking_ = wasAsking }
+        | _ => MayStop(null, at); LetGo("Fold", at); Fresh(ty)
+      }
+    }
+
+    /// The same for an array: `ForAll', `Exists', and `Map', whose elements are what its function gives.
+    Arrayed(m : IMethod, items : TExpr, parms : list[Parm], at : Location, ty : FixedType) : Value
+    {
+      def id = Used(items);
+      def id_ = id;
+      unless (reading) { Given(parms); LetGo(m.Name, at) }
+      def (was, wasAsking, asked) = (owed, asking_, reading);
+      owed = [];
+      asking_ = !reading && strict == 0 && quiet == 0;
+      def value = try
+      {
+        when (id == null) throw System.NotSupportedException("it asks about an array the prover cannot name");
+        def element = match (TypedProofExport.Plain(items).Type.Fix()) { | FixedType.Array(e, 1) => e.Fix() | _ => throw System.NotSupportedException("it asks about more than a row of elements") };
+        when (m.Name == "Map" && reading) throw System.NotSupportedException("it makes a new array");
+        def p = OfElements(parms.Head.expr, m.Name == "Map");
+        when (p == null) throw System.NotSupportedException("it gives `" + m.Name + "' a function the prover cannot read");
+        match (m.Name)
+        {
+          | "ForAll" => Value.Truth(Every(id, (_, e, path) => p.At(e, path), "0", id, element, "True"))
+          | "Exists" => Value.Truth(Not(Every(id, (_, e, path) => Not(p.At(e, path)), "0", id, element, "True")))
+          | _ =>
+            def gives = match (ty) { | FixedType.Array(e, 1) => e.Fix() | _ => throw System.NotSupportedException("it makes something else than an array") };
+            // (run for every element: it must not stop with an exception)
+            def result = Fresh(gives);
+            when (result is Value.Other) throw System.NotSupportedException("it makes elements the prover cannot read");
+            image = result;
+            _ = Every(id, (_, e, path) => { _ = p.At(e, path); "True" }, "0", id, element, "True");
+            def name = Name(null);
+            _ = objects.Add(name); _ = made.Add(name);
+            // (an array's name is its length)
+            Define("(" + name + " = " + id + ")");
+            now.Every[name] = [ForEvery("True", (i, e, path) => { def there = Item(Value.Ref(id), Value.Num(i), element); image = e; p.At(there, path) }, "0", name, [], "", ("", null), true)];
+            Value.Ref(name)
+        }
+      }
+      catch { | error is System.NotSupportedException when !asked => MayStop(null, at); Fresh(ty) }
+      foreach (o in owed.Rev()) if (reading) now.Facts ::= o else MayStop(o, at);
+      owed = was; asking_ = wasAsking;
+      unless (reading) match (value)
+      {
+        // (the array just made: nothing else has a name for it yet)
+        | Value.Ref(name) when made.Contains(name) =>
+          mutable all;
+          def known = now.Every.TryGetValue(name, out all);
+          LetGo(m.Name, at);
+          when (known && Kept(id_)) now.Every[name] = all
+        | _ => LetGo(m.Name, at)
+      }
+      value
+    }
+    /// What the result of the function given to `Map' is called, where it is read as a condition: that it is this.
+    mutable image : Value;
 
     // ---- text --------------------------------------------------------------------------------------------------
 
@@ -2306,7 +2786,33 @@ internal module ProofFacts
     }
 
     /// Known code ran: only the fields it may write have other values. Another thread may have run too (`LetGo').
-    Changed(frame : CallFrame, what : string, at : Location, why : string * string -> string, given : object -> string = null) : void
+    /// The type of the elements of each array looked at.
+    elements : SCG.Dictionary[string, FixedType] = SCG.Dictionary();
+    /// The elements after code that writes what `frame' says: those of another array stay, and where the place written
+    /// is known, all the others of that array too.
+    Rewritten(frame : CallFrame, given : object -> string, valued : object -> Value) : void
+    {
+      when (frame.Unknown != null || frame.Writes.ContainsKey(CallFrames.Elements))
+        match (if (frame.Unknown != null || given == null) null else frame.On.Names(CallFrames.Elements))
+        {
+          | null => now.Items.Clear(); now.Every.Clear()
+          | names =>
+            foreach (name in names)
+            {
+              def (items, index) = match (name) { | e is ElementOf => (e.Items, if (valued == null) null else valued(e.Index)) | _ => (name, null) };
+              def id = given(items);
+              mutable ty;
+              match (index)
+              {
+                | Value.Num when id != null && elements.TryGetValue(id, out ty) => SetItem(Value.Ref(id), index, Fresh(ty))
+                | _ =>
+                  foreach (other in SCG.List(now.Items.Keys)) unless (id != null && Apart(other, id)) _ = now.Items.Remove(other);
+                  foreach (other in SCG.List(now.Every.Keys)) unless (id != null && Apart(other, id)) _ = now.Every.Remove(other)
+              }
+            }
+        }
+    }
+    Changed(frame : CallFrame, what : string, at : Location, why : string * string -> string, given : object -> string = null, valued : object -> Value = null) : void
     {
       // (an object keeps its field where every write is on one the ownership rules say is another)
       def keeps(id : string, field : string) : bool
@@ -2314,7 +2820,7 @@ internal module ProofFacts
         given != null && match (frame.On.Names(field)) { | null => false | names => SCG.List(names).TrueForAll(name => Apart(id, given(name))) }
       }
       now.Exact = false; now.Moved = Move.Ran; now.At = at; now.Within = null; now.Quiet = null;
-      now.Items.Clear();
+      Rewritten(frame, given, valued);
       foreach (key in SCG.List(now.Cells.Keys)) when (frame.Writes.ContainsKey(key[1]) && !hidden.Contains(key[0]) && !keeps(key[0], key[1])) _ = now.Cells.Remove(key);
       def after(values : SCG.Dictionary[string, Value]) : SCG.Dictionary[string, Value]
       {
@@ -2359,7 +2865,11 @@ internal module ProofFacts
       unless (reading || now.Dead || now.Building || Stops != null || !manager.Options.SharedGuards || ReferenceEquals(now.Quiet, now.Facts))
       {
         def cells = SCG.List(now.Cells);
+        def (items, every) = (SCG.List(now.Items), SCG.List(now.Every));
         Forget();
+        // (an array no other thread can write now)
+        foreach (pair in items) when (Kept(pair.Key)) now.Items[pair.Key] = pair.Value;
+        foreach (pair in every) when (Kept(pair.Key)) now.Every[pair.Key] = pair.Value;
         unless (now.Key != null && held(now.Key)) Check("where `" + what + "' is called, which lets the automatic lock go", at);
         mutable changed = false;
         def path(key : object, name : string) : string
@@ -2601,8 +3111,125 @@ internal module ProofFacts
       else unless (safe == "True")
       {
         Check("where the program may stop with an exception", at, safe);
+        when (Full && quiet == 0 && handled == 0 && !now.Dead) MustGoOn(safe, at);
         when (strict > 0 && quiet == strict && handled == 0 && !now.Dead && (safe == null || !Proof(safe).Proved) && !Impossible()) Stopping();
         if (safe != null) Assume(safe) else now.Exact = false
+      }
+    }
+
+    /// Code of a library that may stop with an exception of its own: said in the report, not refused.
+    MayStopInside(callee : IMethod, at : Location) : void
+    {
+      def wasFull = Full;
+      when (Full && quiet == 0 && handled == 0 && !now.Dead) _ = kept.Outside.Add((method, callee));
+      Full = false;
+      MayStop(null, at);
+      Full = wasFull
+    }
+
+    /// Shows that the program goes on here.
+    MustGoOn(safe : string, at : Location) : void
+    {
+      def at = if (Placed(at)) at else method.Location;
+      goalOf = "that the program goes on at line " + at.Line.ToString();
+      unless (safe != null && Proof(safe).Proved || Impossible() || safe != null && GivenNoNull(safe))
+      {
+        def why = if (safe == null) "" else FailedPlain(safe, Proof(safe));
+        when (told.Add("stops " + at.ToString())) Tell(at, "cannot prove that the program never stops with an exception here" + why)
+      }
+    }
+
+    /// The objects the method is given: their values at its start, and which parameter each is.
+    given_ : SCG.Dictionary[string, int] = SCG.Dictionary();
+    /// Whether that holds when what the method is given is not null: its callers have to show that then.
+    GivenNoNull(safe : string) : bool
+    {
+      def among = NList.FromArray(SCG.List(NamesOf(safe)).FindAll(given_.ContainsKey).ToArray());
+      !among.IsEmpty &&
+      {
+        def state = now;
+        now = state.Copy();
+        foreach (n in among) Assume("(0 ≤ " + n + ")");
+        def holds = Proof(safe).Proved;
+        now = state;
+        when (holds) foreach (n in among) { kept.NeedsObject(method, given_[n]); Assume("(0 ≤ " + n + ")") }
+        holds
+      }
+    }
+
+    /// (`-prove') The conditions a method asks of its callers, where a call is made.
+    needs : SCG.Dictionary[MethodBuilder, list[TExpr]] = SCG.Dictionary();
+    Needs(m : MethodBuilder) : list[TExpr]
+    {
+      mutable known;
+      unless (needs.TryGetValue(m, out known))
+      {
+        def found = SCG.List();
+        def visit(e : TExpr) : void
+        {
+          match (TypedProofExport.Tag(TypedProofExport.Plain(e)))
+          {
+            | "requires" => found.Add(TypedProofExport.Inside(TypedProofExport.Plain(e)))
+            | "body" => ()
+            | _ => foreach (c in TypedProofExport.Children(TypedProofExport.Plain(e))) when (c != null) visit(c)
+          }
+        }
+        when (kept.Has(m)) visit(kept.Of[m]);
+        known = NList.FromArray(found.ToArray());
+        needs[m] = known
+      }
+      known
+    }
+    Required(callee : IMethod, target : object, values : list[Value], parms : list[Parm], at : Location) : void
+    {
+      match (callee)
+      {
+        | m is MethodBuilder when Full && quiet == 0 && !reading && !now.Dead && values.Length == m.GetParameters().Length =>
+          mutable at_ = 0;
+          foreach (v in values)
+          {
+            match (v)
+            {
+              | Value.Ref(t) when !Proof("(0 ≤ " + t + ")").Proved && !Impossible() =>
+                mutable own;
+                kept.ObjectAsked.Add((method, (if (given_.TryGetValue(t, out own)) own else -1), m, at_, at))
+              | _ => ()
+            }
+            at_++
+          }
+          foreach (condition in Needs(m))
+          {
+            def (state, wasHere, wasAliases) = (now, here, SCG.Dictionary(aliases));
+            def refuse(why : string) : void { Tell(at, "cannot prove that `" + CallFrames.Shown(m.Name) + "' may be called here: it requires `" + condition.ToString() + "'" + why) }
+            def keys = Keys(parms);
+            now = state.Copy();
+            try
+            {
+              foreach ((p, key) in m.GetParameters().Zip(keys)) when (p.Declaration != null) aliases[p.Declaration] = key;
+              when (target != null) { here = target; unless (target is LocalValue || ReferenceEquals(target, This)) here = object() }
+              def bound = SCG.Dictionary();
+              foreach ((p, v) in m.GetParameters().Zip(values)) bound[p.Name] = v;
+              def own = OwnNames(condition);
+              ExprWalker().Walk(condition, info => match (info.Node)
+              {
+                | _ is PExpr => info.Skip()
+                | TExpr.LocalRef(l) when own.Contains(l) => ()
+                | TExpr.LocalRef(l) when l.ValKind is LocalValue.Kind.FunParm && bound.ContainsKey(l.Name) => now.Locals[l] = bound[l.Name]
+                | _ => ()
+              });
+              def goal = Statement(condition);
+              goalOf = "what `" + CallFrames.Shown(m.Name) + "' requires";
+              def outcome = if (goal == "True") null else Proof(goal);
+              if (outcome == null || outcome.Proved || Impossible())
+              {
+                unless (computed == "True" || Proof(computed).Proved || Impossible()) refuse(": computing that may stop the program" + FailedPlain(computed, Proof(computed)))
+              }
+              else refuse(Failed(goal, outcome))
+            }
+            catch { | error is System.NotSupportedException => refuse(": " + error.Message) }
+            finally { now = state; here = wasHere; aliases.Clear(); foreach (pair in wasAliases) aliases[pair.Key] = pair.Value }
+          }
+        | _ => ()
       }
     }
 
@@ -2630,7 +3257,7 @@ internal module ProofFacts
       // (the automatic locks: they run no code of the program)
       else if (callee != null && !(callee is MethodBuilder) && callee.DeclaringType.FullName.StartsWith("Nemerle.synchronization_runtime")) ()
       // (a list cell only keeps what it is given)
-      else if (OnItsOwn(callee, arguments)) { unless (callee.IsConstructor && CallFrames.IsList(callee.DeclaringType)) MayStop(null, at); now.Items.Clear(); unless (Nemerle.Compiler.lock_keeping.LockKeeping.Keeps(callee)) LetGo(callee.Name, at) }
+      else if (OnItsOwn(callee, arguments)) { unless (callee.IsConstructor && CallFrames.IsList(callee.DeclaringType)) MayStopInside(callee, at); now.Items.Clear(); now.Every.Clear(); unless (Nemerle.Compiler.lock_keeping.LockKeeping.Keeps(callee)) LetGo(callee.Name, at) }
       else if (now.Building && !(isStatic && Sees(callee, arguments))) Ran()
       else
       {
@@ -2639,7 +3266,11 @@ internal module ProofFacts
         def name = if (callee == null) (if (function == null) "a function" else "`" + function + "'") else if (callee.IsConstructor) "`" + callee.DeclaringType.Name + "'" else "`" + CallFrames.Shown(callee.Name) + "'";
         def place = "the call to " + name + (if (at.Line > 0) " at line " + at.Line.ToString() else "");
         def given = callee != null && !(callee is MethodBuilder) && CallFrames.TakesFunction(callee);
-        def frame = match (callee) { | _ when given && Stops == null => kept.FrameOf(CallFrames.Given(manager, method.DeclaringType, arguments), method.DeclaringType) | b is MethodBuilder when Stops == null && (direct || CallFrames.Fixed(b)) => kept.FrameOf(b, method.DeclaringType) | _ => null };
+        def library = OwnEffects();
+        def named(a : TExpr) : object { CallFrames.NameOf(a) }
+        def known = !given && Stops == null && callee != null && !(callee is MethodBuilder) && LibraryPromises.Changed(manager, callee, null, arguments.Map(named), library);
+        def given = given || known;
+        def frame = match (callee) { | _ when known => kept.FrameOf(library, method.DeclaringType) | _ when given && Stops == null => kept.FrameOf(CallFrames.Given(manager, method.DeclaringType, arguments), method.DeclaringType) | b is MethodBuilder when Stops == null && (direct || CallFrames.Fixed(b)) => kept.FrameOf(b, method.DeclaringType) | _ => null };
         def unknown = match (callee)
         {
           | _ when frame != null => if (frame.Unknown == null && frame.Locks && !now.Held.IsEmpty) "which may leave a lock held here" else frame.Unknown
@@ -2649,7 +3280,7 @@ internal module ProofFacts
         }
         if (unknown == null)
           Changed(frame, if (callee.IsConstructor) callee.DeclaringType.Name else callee.Name, at,
-                  (field, by) => "`" + field + "' may be changed by " + place + (if (by == null || by == callee.Name) "" else ", through `" + CallFrames.Shown(by) + "'"), name => Passed(callee, arguments, given, name))
+                  (field, by) => "`" + field + "' may be changed by " + place + (if (by == null || by == callee.Name) "" else ", through `" + CallFrames.Shown(by) + "'"), name => Passed(callee, arguments, given, name), name => Given(callee, arguments, given, name))
         else Ran(null, field => "`" + field + "' is unknown after " + place + ", " + unknown);
         // (the function may write the variables around it)
         when (given) foreach (local in SCG.List(now.Locals.Keys)) when (captured.Contains(local)) _ = now.Locals.Remove(local)
@@ -2661,6 +3292,27 @@ internal module ProofFacts
     {
       mutable value;
       match (name) { | l is LocalValue when !l.IsMutable && now.Locals.TryGetValue(l, out value) => Named(value) | _ => null }
+    }
+    /// The value a name in a callee's code has here, or null.
+    Given(callee : IMethod, arguments : list[TExpr], own : bool, name : object) : Value
+    {
+      def here_(name : object) : Value
+      {
+        mutable value;
+        match (name)
+        {
+          | text is string when ElementOf.IsNumber(name) => def n = text.Substring(1); Value.Num(if (n.StartsWith("-")) "(" + n + ")" else n)
+          | l is LocalValue when !l.IsMutable && now.Locals.TryGetValue(l, out value) => value
+          | _ => null
+        }
+      }
+      if (own || ElementOf.IsNumber(name)) here_(name)
+      else match (callee)
+      {
+        | m is MethodBuilder when m.GetParameters().Length == arguments.Length =>
+          match (m.GetParameters().Zip(arguments).Find((p, _) => ReferenceEquals(p.Declaration, name))) { | Some((_, a)) => here_(CallFrames.NameOf(a)) | _ => null }
+        | _ => null
+      }
     }
     /// The object that a name in a callee's code is here. `own': the names are those of the code here.
     Passed(callee : IMethod, arguments : list[TExpr], own : bool, name : object) : string
@@ -2902,15 +3554,16 @@ internal module ProofFacts
       around = []; idle = []; near.Clear(); writers.Clear(); referred.Clear(); inputs.Clear();
       leaving = SCG.Dictionary();
       def body = kept.Of[m];
-      mine.Clear(); answers.Clear(); paths.Clear(); inside.Clear(); followed = 0; strict = 0;
+      given_.Clear(); mine.Clear(); answers.Clear(); paths.Clear(); inside.Clear(); followed = 0; strict = 0;
       foreach (p in m.GetParameters()) when (p.Declaration != null) _ = mine.Add(p.Declaration);
       ExprWalker().Walk(body, info => match (info.Node) { | _ is PExpr => info.Skip() | TExpr.LocalRef(l) | TExpr.DefValIn(l, _, _) => _ = mine.Add(l) | _ => () });
       Survey(body);
       Nearby(body);
       Loops(body);
       Shared();
-      alone.Clear(); passed.Clear();
+      alone.Clear(); passed.Clear(); ruled.Clear(); made.Clear(); privately.Clear(); askedOfAll = null;
       def rules = m.GetParameters().Zip(m.GetParameterOwnership());
+      def hasRule(p : TParameter) : bool { rules.Exists((other, rule) => ReferenceEquals(other, p) && rule != null && (rule.Mode == "exclusive" || rule.Mode == "shared")) }
       def exclusive(p : TParameter) : bool { rules.Exists((other, rule) => ReferenceEquals(other, p) && rule != null && rule.Mode == "exclusive") }
       when (proving)
       {
@@ -2923,7 +3576,7 @@ internal module ProofFacts
             when (v.Text != null) { Words(v.Text, inputs); doubtful.ExceptWith(inputs) }
             match (v)
             {
-              | Value.Ref(t) => _ = passed.Add(t); when (exclusive(p)) _ = alone.Add(t)
+              | Value.Ref(t) => given_[t] = SCG.List(m.GetParameters()).FindIndex(q => ReferenceEquals(q, p)); _ = passed.Add(t); when (exclusive(p)) _ = alone.Add(t); when (hasRule(p) || Owing) _ = ruled.Add(t)
               | _ => ()
             }
           }
@@ -3245,6 +3898,12 @@ internal module ProofFacts
           def joined = State();
           foreach (pair in live.Head[0].Items)
             when (live.ForAll((s, _, _) => { mutable v; s.Items.TryGetValue(pair.Key, out v) && ReferenceEquals(v, pair.Value) })) joined.Items[pair.Key] = pair.Value;
+          // (what every way knows of all the elements)
+          foreach (pair in live.Head[0].Every)
+          {
+            def all = pair.Value.Filter(w => live.ForAll((s, _, _) => { mutable v; s.Every.TryGetValue(pair.Key, out v) && v.Exists(o => ReferenceEquals(o, w)) }));
+            unless (all.IsEmpty) joined.Every[pair.Key] = all
+          }
           joined.Returned = live.Head[0].Returned.Filter(shared);
           joined.Calls = live.Head[0].Calls.Filter(c => live.ForAll((s, _, _) => s.Calls.Exists(o => ReferenceEquals(o, c))));
           def (first, value0, _) = live.Head;
@@ -3384,6 +4043,18 @@ internal module ProofFacts
               def tail(s) { def n = noted(most).Length - noted(s).Length; ReferenceEquals(noted(most).ChopFirstN(n), noted(s)) || noted(s).IsEmpty }
               when (live.ForAll((s, _, _) => tail(s)) && noted(most).FirstN(newer).ForAll((i, v) => onlyRead(names, v, id, "[" + i + "]")))
               { joined.Items[id] = noted(most); foreach ((_, v) in noted(most).FirstN(newer)) keep(v) }
+            }
+          // (an array no way wrote is the same in all of them: what one way asked of its elements is about this one)
+          foreach (id in SCG.List(joined.Items.Keys))
+            foreach ((s, _, _) in live)
+            {
+              mutable all; mutable known;
+              when (s.Every.TryGetValue(id, out all))
+              {
+                _ = joined.Every.TryGetValue(id, out known);
+                def before = if (known == null) [] else known;
+                joined.Every[id] = before + all.Filter(w => !before.Exists(o => ReferenceEquals(o, w)))
+              }
             }
           def value = match (live)
           {
@@ -3562,11 +4233,11 @@ internal module ProofFacts
       else Held(obj, at)
     }
 
-    LengthOf(obj : TExpr, at : Location) : Value
+    LengthOf(obj : TExpr, at : Location, list : TypeInfo = null) : Value
     {
       match (Eval(obj))
       {
-        | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", at, "this is always null here"); Value.Num(t)
+        | Value.Ref(t) => MayStop("(0 ≤ " + t + ")", at, "this is always null here"); Value.Num(if (list == null) t else Length(t, list))
         | _ => MayStop(null, at); Fresh(manager.InternalType.Int32)
       }
     }
@@ -3661,9 +4332,10 @@ internal module ProofFacts
               }
               when (value is Value.Ref) MayStop(null, node.Location); // (an array of a subclass takes only that)
               now.Moved = Move.Written; now.At = Shown(node, target);
+              match (Named(items)) { | null => () | id => elements[id] = ty }
               SetItem(items, at, value)
             | TExpr.ArrayIndexer(obj, args) =>
-              now.Items.Clear();
+              now.Items.Clear(); now.Every.Clear();
               Object(obj); foreach (a in args) _ = Eval(a);
               _ = Eval(source);
               MayStop(null, node.Location)
@@ -3777,7 +4449,13 @@ internal module ProofFacts
         | TExpr.MethodRef(obj, getter, _, _) when getter.Name == "get_Length" && operands.IsEmpty && HasLength(TypedProofExport.Plain(obj).Type.Fix()) => LengthOf(obj, node.Location)
         | TExpr.MethodRef(obj, m, _, notvirtual) when reading && Code(m, notvirtual || TypedProofExport.Plain(obj) is TExpr.Base) != null => Asks(m :> MethodBuilder, obj, parms, node.Location, ty)
         | TExpr.StaticRef(_, m is IMethod, _) when reading && m.IsStatic && Code(m, false) != null => Asks(m :> MethodBuilder, null, parms, node.Location, ty)
+        | TExpr.StaticRef(_, m is IMethod, _) when proving && Stops == null && !reading && operands.Length == 3 && Nemerle.Compiler.library_laws.LibraryLaws.Is(m, ["Fold"])
+            && TypedProofExport.Reader.NumberRange(ty).IsSome && Looking(operands.Tail.Tail.Head) =>
+          Folded(operands.Head, operands.Tail.Head, operands.Tail.Tail.Head, node.Location, ty)
+        | TExpr.StaticRef(_, m is IMethod, _) when proving && Stops == null && operands.Length == 2 && Nemerle.Compiler.library_laws.LibraryLaws.Is(m, ["ForAll", "Exists", "Map"]) && Looking(operands.Tail.Head) =>
+          Arrayed(m, operands.Head, parms.Tail, node.Location, ty)
         | TExpr.MethodRef(obj, m, _, _) when Asks(m, parms) => Listed(m, obj, parms, node.Location, ty)
+        | TExpr.MethodRef(obj, getter, _, _) when proving && Stops == null && getter.Name == "get_Length" && operands.IsEmpty && CallFrames.IsList(getter.DeclaringType) => LengthOf(obj, node.Location, getter.DeclaringType)
         | TExpr.StaticRef(_, m is IMethod, _) when reading && proving && m.IsConstructor && CallFrames.IsList(m.DeclaringType) && operands.Length == 2 =>
           def values = Arguments(parms);
           def (id, facts) = (New(m, values, [], now), now.Facts);
@@ -3804,6 +4482,7 @@ internal module ProofFacts
           def keys = if (proving && !reading) Keys(parms) else [];
           def target = if (own) here else KeyOf(obj, id);
           def me = id;
+          Required(m, target, values, parms, node.Location);
           Called(m, node.Location, operands, notvirtual || TypedProofExport.Plain(obj) is TExpr.Base);
           After(parms, node.Location);
           def result = Fresh(ty);
@@ -3869,6 +4548,7 @@ internal module ProofFacts
           def before = now;
           def before = if (proving) before.Copy() else before;
           def keys = if (proving && !reading) Keys(parms) else [];
+          Required(m, null, values, parms, node.Location);
           Called(m, node.Location, operands);
           After(parms, node.Location);
           if (m.IsConstructor) New(m, values, if (keys.IsEmpty) Keys(parms) else keys, before)
@@ -4203,6 +4883,7 @@ internal module ProofFacts
         | _ when reading && given.ContainsKey(plain) => given[plain]
         | _ when !reading && Claimed(node) != null => _ = Stated(Claimed(node), null); Value.Other()
         | _ when TypedProofExport.Tag(plain) != null => Eval(TypedProofExport.Inside(plain))
+        | _ when proving && Stops == null && TypedProofExport.Reader.Expansion(node, "NoMatchBefore") != null => NoMatch(node, null)
         | TExpr.Literal(Literal.Bool(b)) => Value.Truth(if (b) "True" else "False")
         | TExpr.Literal(Literal.Null) => Value.Ref("(-1)")
         | TExpr.Literal(Literal.String(s)) when proving => Text(s)
@@ -4233,8 +4914,10 @@ internal module ProofFacts
         | TExpr.StaticRef | TExpr.ConstantObjectRef => if (reading) throw System.NotSupportedException("it uses something other than the fields") else Fresh(plain.Type.Fix())
         | TExpr.MethodRef(obj, _, _, _) => _ = Eval(obj); Value.Other()
         | TExpr.PropertyMember(obj, p) when p.Name == "Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix()) => LengthOf(obj, node.Location)
+        | TExpr.PropertyMember(obj, p) when proving && Stops == null && p.Name == "Length" && CallFrames.IsList(p.DeclaringType) => LengthOf(obj, node.Location, p.DeclaringType)
         | TExpr.PropertyMember(obj, p) => Getter(node, obj, p.GetGetter(), plain.Type.Fix())
         | TExpr.StaticPropertyRef(_, p) => Getter(node, null, p.GetGetter(), plain.Type.Fix())
+        | TExpr.Call(_, parms, _) when plain.SourceEffectOperation != null && proving && !reading && Answering(plain.SourceEffectOperation) != null => Performed(plain.SourceEffectOperation, parms, plain.Type.Fix())
         | TExpr.Call(func, parms, _) => Call(plain, func, parms)
         | TExpr.Assign(target, source) => Assign(node, target, source); Value.Other()
         | TExpr.MultipleAssign(assigns) =>
@@ -4271,6 +4954,12 @@ internal module ProofFacts
             // (one that goes on when it does not hold, `otherwise', promises nothing: following a call it is the choice it is)
             && (quiet == 0 || Kept(plain)) => Ensured(Promise(plain), Kept(plain)); Value.Other()
         | TExpr.DefFunctionsIn(functions, body) => foreach (f in functions) Function(f); Eval(body)
+        // (what a method requires is for its callers to show, and so is that it can be computed)
+        | _ when Full && quiet == 0 && !reading && (plain is TExpr.If || plain is TExpr.Match) && Asks(plain) =>
+          Full = false;
+          def value = Evaluated(plain);
+          Full = true;
+          value
         | TExpr.If(condition, yes, no, _, _) when reading && proving && !plain.Type.Fix().Equals(manager.InternalType.Boolean) =>
           def ty = plain.Type.Fix(); Chosen(plain, ty, () => Two(Condition(condition), () => Stored(yes, ty), () => Stored(no, ty), ty))
         | TExpr.If(condition, yes, no, _, _) => def ty = plain.Type.Fix(); Two(Condition(condition), () => Stored(yes, ty), () => Stored(no, ty), ty)
@@ -4284,6 +4973,20 @@ internal module ProofFacts
             | _ when reading => throw System.NotSupportedException("it holds a `match'")
             | _ => Cases(plain, scrutinee, cases)
           }
+        | TExpr.HandleEffect(body, clauses) when proving && !reading && Handled(body, clauses) =>
+          def ty = plain.Type.Fix();
+          def since = now.Facts;
+          def exits = SCG.List();
+          def exit = clauses.Head.Header.Declaration;
+          def outer = handlers;
+          leaving[exit] = exits;
+          handlers ::= (clauses, exit);
+          def value = Stored(body, ty);
+          handlers = outer;
+          _ = leaving.Remove(exit);
+          mutable arms = [(now, value, null)];
+          foreach ((s, v) in exits) arms ::= (s, v, null);
+          Join(since, arms.Rev(), ty)
         | TExpr.Block(exit, body) =>
           def ty = plain.Type.Fix();
           def since = now.Facts;
@@ -4298,7 +5001,11 @@ internal module ProofFacts
           when (LeftFromInside(exit, body)) { def s = Handler(before); arms ::= (s, Value.Other(), null) }
           Join(since, arms.Rev(), ty)
         | TExpr.Throw(e) =>
+          // (what makes the exception does not have to go on)
+          def wasFull = Full;
+          Full = false;
           when (e != null) _ = Eval(e);
+          Full = wasFull;
           unless (now.Dead) ends = true;
           when (strict > 0 && quiet == strict && handled == 0 && !Impossible()) Stopping();
           Check("where this exception is thrown", node.Location);
@@ -4443,7 +5150,8 @@ internal module ProofFacts
         _ = running.Remove(name);
         (value, next)
       }
-      def shown(k : void -> string) : bool { match (k()) { | null => false | t => def t = Settled(t); goalOf = "what the loop keeps"; t == "True" || now.Dead || Proof(t, false).Proved } }
+      // (each looked at by itself: what one asks about is no matter to the next)
+      def shown(k : void -> string) : bool { def was = now; now = was.Copy(); try match (k()) { | null => false | t => def t = Settled(t); goalOf = "what the loop keeps"; t == "True" || now.Dead || Proof(t, false).Proved } finally now = was }
 
       mutable kept = [];
       unless (entry.Dead || quiet > 1)
@@ -4508,6 +5216,39 @@ internal module ProofFacts
         found.Add(() => match (read()) { | null => null | t => "(" + start + " ≤ " + t + ")" });
         found.Add(() => match (read()) { | null => null | t => "(" + t + " ≤ " + start + ")" })
       }
+      // (what is asked of all the elements of an array: done up to this number, or true from it on)
+      when (proving && Stops == null && moving.Count <= 4)
+        foreach (asked in AskedOfAll())
+          foreach ((read, _) in moving)
+          {
+            def part(before : bool) : string
+            {
+              def (state, wasReading, wasOutside, wasLearned, wasOwed) = (now, reading, outside, learned, owed);
+              def place = read();
+              if (place == null || wasReading) null
+              else
+              {
+                outside = state; now = state.Copy(); reading = true; owed = [];
+                try
+                {
+                  def text = match (asked)
+                  {
+                    | TExpr.Call(_, [items, function], _) when TypedProofExport.Reader.Expansion(asked, "NoMatchBefore") == null =>
+                      def id = Named(Eval(items.expr));
+                      def p = OfElements(function.expr);
+                      match (TypedProofExport.Plain(items.expr).Type.Fix())
+                      { | FixedType.Array(e, 1) when id != null && p != null => Every(id, (_, v, path) => p.At(v, path), if (before) "0" else place, if (before) place else id, e.Fix(), "True") | _ => null }
+                    | _ when before => match (NoMatch(asked, place)) { | Value.Truth(t) => t | _ => null }
+                    | _ => null
+                  }
+                  if (owed.IsEmpty) text else null
+                }
+                catch { | _ is System.NotSupportedException => null }
+                finally { now = state; reading = wasReading; outside = wasOutside; learned = wasLearned; owed = wasOwed }
+              }
+            }
+            found.Add(() => part(true)); found.Add(() => part(false))
+          }
       // (the numbers the loop's code names: one may go that many times as fast as another)
       def times = SCG.SortedSet.[BigInteger]();
       when (moving.Count <= 4)
@@ -4529,13 +5270,23 @@ internal module ProofFacts
             found.Add(() => match ((one[0](), two[0]())) { | (null, _) | (_, null) => null | (a, b) => "((" + a + " - " + one[1] + ") = (" + b + " - " + two[1] + "))" });
             found.Add(() => match ((one[0](), two[0]())) { | (null, _) | (_, null) => null | (a, b) => "((" + a + " + " + b + ") = (" + one[1] + " + " + two[1] + "))" })
           }
+      // (what reading a limit needs: a loop over an array that is null stops at its condition, and keeps nothing)
+      mutable needs = [];
       def value(e : TExpr) : string
       {
         def (state, wasReading, wasOutside, wasLearned) = (now, reading, outside, learned);
+        def before = state.Facts;
         // (what is read for the first time is what the loop has there)
         unless (wasReading) outside = state;
         now = state.Copy(); reading = true;
-        try number(Eval(e)) catch { | _ is System.NotSupportedException => null }
+        try
+        {
+          def read = number(Eval(e));
+          def told = Since(state.Facts, before);
+          needs = Since(now.Facts, before).Filter(f => !told.Contains(f)) + needs;
+          read
+        }
+        catch { | _ is System.NotSupportedException => null }
         finally { now = state; reading = wasReading; outside = wasOutside; learned = wasLearned }
       }
       def limits(e : TExpr) : void
@@ -4549,7 +5300,7 @@ internal module ProofFacts
             def op = TypedProofExport.Reader.Operator(func);
             when (op != null)
             {
-              def both(sign) { found.Add(() => match ((value(a.expr), value(b.expr))) { | (null, _) | (_, null) => null | (x, y) => if (sign) "(" + x + " ≤ " + y + ")" else "(" + y + " ≤ " + x + ")" }) }
+              def both(sign) { found.Add(() => { needs = []; match ((value(a.expr), value(b.expr))) { | (null, _) | (_, null) => null | (x, y) => Either(needs.Map(Not) + [if (sign) "(" + x + " ≤ " + y + ")" else "(" + y + " ≤ " + x + ")"]) } }) }
               // (a loop goes on while it holds, or ends when it does)
               when (op.Contains("<") || op.Contains(">") || op.StartsWith("!=") || op.StartsWith("==")) { both(true); both(false) }
             }
@@ -4569,6 +5320,103 @@ internal module ProofFacts
       }
       condition(loop.Body);
       NList.FromArray(found.ToArray())
+    }
+
+    // ---- effect handlers ---------------------------------------------------------------------------------------
+
+    /// The handlers around the code followed, the nearest first, each with the name under which its end is left for.
+    mutable handlers : list[list[Nemerle.Compiler.effect_handlers.EffectHandlerClause] * LocalValue] = [];
+
+    /// A clause that goes on with a value as its last step (`Op(x, resume) => resume(e)'), or ends what is handled with
+    /// its own value: the parameters, whether it goes on, and the value. Null for any other.
+    static Clause(clause : Nemerle.Compiler.effect_handlers.EffectHandlerClause) : option[list[LocalValue] * bool * TExpr]
+    {
+      def isResume(p : TParameter) : bool { p.Type.Fix() is FixedType.Fun }
+      match (clause.Header)
+      {
+        | null => None()
+        | header when header.Parameters.Exists(p => p.Declaration == null) => None()
+        | header =>
+          match ((header.body, header.Parameters.Filter(isResume)))
+          {
+            | (FunBody.Typed(body), [resume]) =>
+              def resume = resume.Declaration;
+              def names(e : TExpr) : bool
+              {
+                mutable found = false;
+                ExprWalker().Walk(e, info => match (info.Node) { | _ is PExpr => info.Skip() | TExpr.LocalRef(l) when l.Equals(resume) => found = true | _ => () });
+                found
+              }
+              def last(e : TExpr) : TExpr { match (TypedProofExport.Plain(e)) { | TExpr.Block(_, inner) when !names(e) || TypedProofExport.Plain(inner) is TExpr.Call => last(inner) | plain => plain } }
+              def parameters = header.Parameters.Filter(p => !isResume(p)).Map(p => p.Declaration);
+              match (last(body))
+              {
+                | TExpr.Call(func, [argument], _) when (match (TypedProofExport.Plain(func)) { | TExpr.LocalRef(l) => l.Equals(resume) | _ => false }) =>
+                  if (names(argument.expr)) None() else Some((parameters, true, argument.expr))
+                | _ => if (names(body)) None() else Some((parameters, false, body))
+              }
+            | _ => None()
+          }
+      }
+    }
+    /// Whether all that is handled is code that performs its effects itself: what it calls runs no code that could.
+    Handled(body : TExpr, clauses : list[Nemerle.Compiler.effect_handlers.EffectHandlerClause]) : bool
+    {
+      mutable good = !clauses.IsEmpty && clauses.ForAll(c => Clause(c).IsSome);
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.DefFunctionsIn | TExpr.Try | TExpr.TryFinally | TExpr.Delayed => good = false
+        | TExpr.TypeConversion(_, _, ConversionKind.MethodCall, _) => good = false
+        | TExpr.PropertyMember(obj, p) => unless (p.Name == "Length" && HasLength(TypedProofExport.Plain(obj).Type.Fix())) good = false
+        | TExpr.StaticPropertyRef => good = false
+        | TExpr.Call(func, parms, _) as call =>
+          when (call.HigherKindOperation != null) good = false;
+          when (call.SourceEffectOperation == null)
+            match (TypedProofExport.Plain(func))
+            {
+              | _ when TypedProofExport.Reader.Operator(func) != null => ()
+              | TExpr.LocalRef(l) | TExpr.LocalFunRef(l, _) when blocks.Contains(l) => ()
+              | TExpr.StaticRef(_, m is IMethod, _) | TExpr.MethodRef(_, m, _, _) => unless (OnItsOwn(m, parms.Map(p => p.expr))) good = false
+              | _ => good = false
+            }
+        | _ => ()
+      });
+      good
+    }
+    /// The handlers from the one that answers this operation on, or null.
+    Answering(operation : Nemerle.Compiler.effect_operations.EffectOperation) : list[list[Nemerle.Compiler.effect_handlers.EffectHandlerClause] * LocalValue]
+    {
+      def find(all)
+      {
+        | [] => null
+        | (clauses, _) :: rest => if (clauses.Exists(c => c.Operation.Identity == operation.Identity)) all else find(rest)
+      }
+      find(handlers)
+    }
+    Performed(operation : Nemerle.Compiler.effect_operations.EffectOperation, parms : list[Parm], ty : FixedType) : Value
+    {
+      def values = Arguments(parms);
+      match (Answering(operation))
+      {
+        | (clauses, exit) :: outer =>
+          def clause = clauses.Find(c => c.Operation.Identity == operation.Identity).Value;
+          def (parameters, goesOn, result) = Clause(clause).Value;
+          foreach ((p, v) in parameters.Zip(Fitted(parameters.Length, values))) match (v) { | Value.Other => _ = now.Locals.Remove(p) | _ => now.Locals[p] = v; Another(p) }
+          def was = handlers;
+          // (what the clause itself performs is for the handlers around)
+          handlers = outer;
+          def value = Stored(result, if (goesOn) ty else TypedProofExport.Plain(result).Type.Fix());
+          handlers = was;
+          if (goesOn) value
+          else
+          {
+            unless (now.Dead) leaving[exit].Add((now.Copy(), value));
+            now.Dead = true;
+            Value.Other()
+          }
+        | _ => Fresh(ty)
+      }
     }
 
     // ---- a method's own claims ---------------------------------------------------------------------------------
@@ -5274,6 +6122,10 @@ internal module ProofFacts
       }
     }
 
+    /// Whether this is the check of what a method requires.
+    static Asks(node : TExpr) : bool
+    { match (Choice(node)) { | Some((condition, _, _)) => TypedProofExport.Tag(TypedProofExport.Plain(condition)) == "requires" | _ => false } }
+
     Ensured(mark : TExpr, stops : bool) : void
     {
       def (at, text) = Source(mark);
@@ -5297,7 +6149,7 @@ internal module ProofFacts
     Readable(text : string) : string
     {
       mutable shown = text;
-      ExprWalker().Walk(kept.Of[method], info => match (info.Node)
+      ExprWalker().Walk(CodeAround, info => match (info.Node)
       {
         | _ is PExpr => info.Skip()
         | TExpr.DefValIn(l, TExpr.MacroEnvelope(PExpr.Call(_, [e]), _, _, _), _) when l.Name.StartsWith("_N_contract_old_") => shown = shown.Replace(l.Name, "old(" + e.ToString() + ")")
@@ -5306,10 +6158,23 @@ internal module ProofFacts
       shown
     }
 
+    /// The parameters of the functions written in a condition (`a.ForAll(x => ...)').
+    static OwnNames(condition : TExpr) : SCG.HashSet[LocalValue]
+    {
+      def own = SCG.HashSet();
+      ExprWalker().Walk(condition, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.DefFunctionsIn(made, _) => foreach (f in made) foreach (p in f.Parameters) when (p.Declaration != null) _ = own.Add(p.Declaration)
+        | _ => ()
+      });
+      own
+    }
+
     /// What a method promises when it returns, and the entry values that speaks of. Only one whose code is sure to be
     /// what runs, whose check stops the program when it fails, and whose body ends when the call does.
     contracts : SCG.Dictionary[MethodBuilder, option[TExpr * list[LocalValue * TExpr]]] = SCG.Dictionary();
-    Contract(m : MethodBuilder) : option[TExpr * list[LocalValue * TExpr]]
+    public Contract(m : MethodBuilder) : option[TExpr * list[LocalValue * TExpr]]
     {
       mutable known;
       if (contracts.TryGetValue(m, out known)) known
@@ -5340,14 +6205,18 @@ internal module ProofFacts
         mutable whole = count == 1 && condition != null;
         // (a parameter the body may change, or one passed by reference, is not the argument by then)
         when (whole)
+        {
+          def own = OwnNames(condition);
           foreach (part in condition :: NList.FromArray(snapshots.ToArray()).Map((_, e) => e))
             ExprWalker().Walk(part, info => match (info.Node)
             {
               | _ is PExpr => info.Skip()
+              | TExpr.LocalRef(l) when own.Contains(l) => ()
               | TExpr.LocalRef(l) when l.ValKind is LocalValue.Kind.FunParm => when (l.IsMutable || !m.GetParameters().Exists(p => p.Name == l.Name && p.Kind == ParmKind.Normal)) whole = false
               | TExpr.LocalRef(l) when l.Name == "value" => unless (l.Type.Fix().Equals(result)) whole = false
               | _ => ()
-            });
+            })
+        }
         def found = if (whole) Some((condition, NList.FromArray(snapshots.ToArray()))) else None();
         contracts[m] = found;
         found
@@ -5357,31 +6226,50 @@ internal module ProofFacts
     { match (TypedProofExport.Plain(e)) { | TExpr.Throw => true | TExpr.Sequence(_, last) => Throws(last) | TExpr.Block(_, inner) | TExpr.TypeConversion(inner, _, _, _) => Throws(inner) | _ => false } }
 
     /// Whether it promises its callers something (`ensures').
-    Promising(callee : IMethod) : bool { match (callee) { | m is MethodBuilder when !reading && !now.Dead && kept.Has(m) => Contract(m).IsSome | _ => false } }
+    Promising(callee : IMethod) : bool { !reading && !now.Dead && Promises(callee) != null }
+    /// What it promises, over its parameters: read from its code here, or from the library it is in.
+    Promises(callee : IMethod) : LibraryPromise
+    {
+      match (callee)
+      {
+        | null => null
+        | m is MethodBuilder =>
+          if (!kept.Has(m)) null
+          else match (Contract(m)) { | Some((condition, snapshots)) => LibraryPromise(condition, snapshots, m.GetParameters().Map(p => p.Declaration)) | _ => null }
+        | _ =>
+          mutable known;
+          unless (libraries.TryGetValue(callee, out known)) { known = LibraryPromises.Of(manager, callee); libraries[callee] = known }
+          known
+      }
+    }
+    libraries : SCG.Dictionary[IMethod, LibraryPromise] = SCG.Dictionary();
 
     /// After a call: what the callee ensures, for these arguments, is known.
     Promised(callee : IMethod, target : object, values : list[Value], parms : list[Parm], before : State, result : Value, ty : FixedType) : void
     {
       match (callee)
       {
-        | m is MethodBuilder when proving && !reading && !now.Dead && kept.Has(m) && values.Length == m.GetParameters().Length && parms.ForAll(p => p.kind == ParmKind.Normal) =>
-          match (Contract(m))
+        | m when proving && !reading && !now.Dead && values.Length == m.GetParameters().Length && parms.ForAll(p => p.kind == ParmKind.Normal) =>
+          match (Promises(m))
           {
-            | Some((condition, snapshots)) =>
+            | promise when promise != null =>
+              def (condition, snapshots) = (promise.Condition, promise.Before);
               def after = now;
               def (wasHere, wasAliases) = (here, SCG.Dictionary(aliases));
               def keys = Keys(parms);
               try
               {
                 // (its variables name the objects it was given: they are the caller's own when it is the same method)
-                foreach ((p, key) in m.GetParameters().Zip(keys)) when (p.Declaration != null) aliases[p.Declaration] = key;
+                foreach ((l, key) in promise.Parameters.Zip(keys)) when (l != null) aliases[l] = key;
                 def bound = SCG.Dictionary();
                 foreach ((p, v) in m.GetParameters().Zip(values)) bound[p.Name] = v;
                 def bind(e : TExpr) : void
                 {
+                  def own = OwnNames(e);
                   ExprWalker().Walk(e, info => match (info.Node)
                   {
                     | _ is PExpr => info.Skip()
+                    | TExpr.LocalRef(l) when own.Contains(l) => ()
                     | TExpr.LocalRef(l) when l.ValKind is LocalValue.Kind.FunParm => now.Locals[l] = bound[l.Name]
                     | TExpr.LocalRef(l) when l.Name == "value" => now.Locals[l] = result
                     | _ => ()
@@ -5429,9 +6317,15 @@ internal module ProofFacts
           when (Place(e, false) != null && (key is LocalValue || ReferenceEquals(key, This)) && !(now.Key != null && now.Key.Equals(key))) _ = Beside(key)
         | _ => ()
       });
-      def wasReading = reading;
-      reading = true;
-      try Eval(e) finally reading = wasReading
+      if (reading) Eval(e)
+      else
+      {
+        // (what is read for the first time is what the code has there)
+        def (state, wasOutside, wasLearned) = (now, outside, learned);
+        outside = state; learned = [];
+        now = state.Copy(); reading = true;
+        try Eval(e) finally { now = state; reading = false; outside = wasOutside; learned = wasLearned }
+      }
     }
 
     static Known(node : TExpr) : bool

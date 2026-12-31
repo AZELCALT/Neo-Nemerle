@@ -98,8 +98,8 @@ namespace Nemerle.Platform
                     foreach (var a in pair.Key.CustomAttributes) names.Add(a.AttributeType.FullName);
                     have[pair.Key] = names;
                 }
-                if (!names.Contains(pair.Value.AttributeType.FullName)) pair.Key.CustomAttributes.Add(pair.Value);
-                else if (pair.Value.AttributeType.FullName == SummaryName) MergeSummary(pair.Key, pair.Value);
+                if (pair.Value.AttributeType.FullName == SummaryName) MergeSummary(pair.Key, pair.Value);
+                else if (!names.Contains(pair.Value.AttributeType.FullName)) pair.Key.CustomAttributes.Add(pair.Value);
             }
             reusedAttributes.Clear();
         }
@@ -107,19 +107,29 @@ namespace Nemerle.Platform
         // A method's summary (Nemerle.Internal.SummaryAttribute, a `kind<TAB>text' line per fact): a reused method keeps
         // the facts its typing found in the previous build, in their order, and gets the kinds this build adds.
         const string SummaryName = "Nemerle.Internal/SummaryAttribute";
+        static readonly string[] ThroughCalls = { "races", "changes" };
         static void MergeSummary(MethodDefinition method, CustomAttribute previous)
         {
             CustomAttribute current = null;
             foreach (var a in method.CustomAttributes)
                 if (a.AttributeType.FullName == SummaryName && a.ConstructorArguments.Count == 1) { current = a; break; }
-            if (current == null || previous.ConstructorArguments.Count != 1) return;
-            var old = previous.ConstructorArguments[0].Value as string ?? "";
-            var lines = new List<string>(old.Split('\n'));
+            if (previous.ConstructorArguments.Count != 1) return;
+            var found = new List<string>();
+            if (current != null)
+                foreach (var line in (current.ConstructorArguments[0].Value as string ?? "").Split('\n')) if (line.Length > 0) found.Add(line);
+            var lines = new List<string>();
             var kinds = new HashSet<string>();
-            foreach (var line in lines) kinds.Add(line.Split('\t')[0]);
-            foreach (var line in (current.ConstructorArguments[0].Value as string ?? "").Split('\n'))
-                if (line.Length > 0 && kinds.Add(line.Split('\t')[0])) lines.Add(line);
-            current.ConstructorArguments[0] = new CustomAttributeArgument(current.ConstructorArguments[0].Type, string.Join("\n", lines));
+            foreach (var line in (previous.ConstructorArguments[0].Value as string ?? "").Split('\n'))
+            {
+                var kind = line.Split('\t')[0];
+                // (what is found through the calls is this build's: a method it calls may have changed)
+                var kept = System.Array.IndexOf(ThroughCalls, kind) < 0 ? line : found.Find(l => l.Split('\t')[0] == kind);
+                if (kept != null && kept.Length > 0) { lines.Add(kept); kinds.Add(kind); }
+            }
+            foreach (var line in found) if (kinds.Add(line.Split('\t')[0])) lines.Add(line);
+            var into = current ?? previous;
+            if (current == null && lines.Count > 0) method.CustomAttributes.Add(previous);
+            into.ConstructorArguments[0] = new CustomAttributeArgument(into.ConstructorArguments[0].Type, string.Join("\n", lines));
         }
 
         // every type of a module by its full name (FindType walks them all, building each name, per call)

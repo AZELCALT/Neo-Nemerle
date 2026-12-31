@@ -205,6 +205,27 @@ try:
             again = [f for f in kept if f in plain.compiled()]
             check(name + ': what no proof needs is reused', not plain.whole() and not again, 'compiled again: ' + ', '.join(again) + '\n' + '\n'.join(plain.notes))
 
+    # what a method may change is found through its calls: when only the called file changes, the reused one says it anew
+    def records(folder):
+        return sorted(re.findall(rb'(?:changes|races)\t[ -~]*', (folder / 'main.exe').read_bytes())) if (folder / 'main.exe').exists() else []
+    calling = {
+        'data.n': 'public class Box { public mutable N : int; public mutable Other : int; public mutable Third : int; }\n',
+        'claim.n': 'public Set(b : data.Box) : int { b.Third = 1; fact { b.Third == 1 } b.Third }\n',
+        'inner.n': 'public Fill(b : data.Box) : void { b.N = 3 }\n',
+        'outer.n': 'public Put(b : data.Box) : void { inner.Fill(b) }\n',
+        'main.n': 'def b = data.Box();\nouter.Put(b);\nSystem.Console.WriteLine(b.N);\n',
+    }
+    part, whole = Project('records'), Project('records-full', full=True)
+    part.build(calling); whole.build(calling)
+    before = records(part.d)
+    check('records of a new build', part.code == whole.code == 0 and before != [] and before == records(whole.d),
+          '\n'.join(part.said) + str(before) + str(records(whole.d)))
+    calling['inner.n'] = 'public Fill(b : data.Box) : void { b.Other = 3 }\n'
+    part.build(calling); whole.build(calling)
+    after = records(part.d)
+    check('records after a called method changes', part.code == whole.code == 0 and after != before and after == records(whole.d),
+          '\n'.join(part.said + part.notes) + str(after) + str(records(whole.d)))
+
     # random edits: numbers and comparisons inside the functions, and all of them back now and then
     random.seed(a.seed)
     accepted = 0

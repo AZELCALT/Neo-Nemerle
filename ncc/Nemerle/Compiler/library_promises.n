@@ -1,0 +1,283 @@
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.call_frames;
+using Nemerle.Compiler.fixed_type;
+using Nemerle.Compiler.local_value;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.method_summary;
+using Nemerle.Compiler.proof_typed;
+using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.type_var;
+using Nemerle.Compiler.type_var_env;
+using Nemerle.Collections;
+using System.Text.Json;
+using SCG = System.Collections.Generic;
+
+/// What a compiled method promises its callers, as a condition over its parameters.
+internal sealed class LibraryPromise
+{
+  public Condition : TExpr;
+  /// The values `old' reads, each by the name the condition has for it.
+  public Before : list[LocalValue * TExpr];
+  public Parameters : list[LocalValue];
+  public this(condition : TExpr, before : list[LocalValue * TExpr], parameters : list[LocalValue])
+  { Condition = condition; Before = before; Parameters = parameters }
+}
+
+/// What a library tells the prover of the code that calls it, in the method summaries of its DLL:
+///   promise   the condition its `ensures' says, as nested JSON lists (the typed code of a condition, written small)
+///   changes   the fields its call may write, with everything it leads to, each with the parameters it writes them on
+/// Both are said only of code that is sure to be what runs, and checked or proved where that code was compiled.
+internal module LibraryPromises
+{
+  // ---- writing ---------------------------------------------------------------------------------------------------
+
+  Scalars(manager : ManagerClass) : list[FixedType]
+  {
+    def own = manager.InternalType;
+    [own.Int32, own.Int64, own.UInt32, own.UInt64, own.Int16, own.UInt16, own.Byte, own.SByte, own.Boolean, own.Char, own.Single, own.Double, own.String]
+  }
+  Quoted(text : string) : string { JsonSerializer.Serialize(text) }
+
+  /// The condition as text, or null when a part of it has no form here.
+  public Text(manager : ManagerClass, m : MethodBuilder, condition : TExpr, before : list[LocalValue * TExpr]) : string
+  {
+    def parameters = m.GetParameters().Map(p => p.Declaration);
+    def bound = SCG.Dictionary.[LocalValue, string]();
+    def none() : string { throw System.NotSupportedException() }
+    def typeOf(ty : TypeVar) : string
+    {
+      def ty = ty.Fix();
+      def names = Scalars(manager).Filter(s => s.Equals(ty));
+      match ((names, ty))
+      {
+        | (one :: _, _) => match (one) { | FixedType.Class(info, _) => Quoted(info.FullName) | _ => none() }
+        | (_, FixedType.Array(element, 1)) => "[" + typeOf(element) + "]"
+        | _ => none()
+      }
+    }
+    def write(e : TExpr) : string
+    {
+      def plain = TypedProofExport.Plain(e);
+      def written = TypedProofExport.Written(e);
+      def list(parts : list[string]) { "[" + string.Join(",", parts.ToArray()) + "]" }
+      match (TypedProofExport.Branch(plain))
+      {
+        | Some((a, b, _)) when written == "&&" => list(["\"and\"", write(a), write(b)])
+        | Some((a, _, b)) when written == "||" => list(["\"or\"", write(a), write(b)])
+        | Some((c, a, b)) => list(["\"if\"", write(c), write(a), write(b), typeOf(plain.Type)])
+        | _ => match (plain)
+        {
+          | TExpr.This => list(["\"this\""])
+          | TExpr.Literal(Literal.Bool(v)) => list(["\"bool\"", if (v) "true" else "false"])
+          | TExpr.Literal(Literal.Null) => list(["\"null\""])
+          | TExpr.Literal(Literal.Integer(n, negative, _)) => list(["\"int\"", typeOf(plain.Type), Quoted(n.ToString()), if (negative) "true" else "false"])
+          | TExpr.LocalRef(l) when bound.ContainsKey(l) => list(["\"local\"", Quoted(bound[l])])
+          | TExpr.LocalRef(l) when parameters.Exists(p => p != null && p.Equals(l)) => list(["\"local\"", Quoted(l.Name)])
+          | TExpr.LocalRef(l) when l.Name == "value" => list(["\"value\""])
+          | TExpr.LocalRef(l) => match (before.Find((o, _) => o.Equals(l))) { | Some((_, inner)) => list(["\"old\"", write(inner), Quoted(l.Name)]) | _ => none() }
+          | TExpr.FieldMember(obj, f) when !f.IsStatic => list(["\"field\"", write(obj), Quoted(f.Name)])
+          | TExpr.PropertyMember(obj, p) => list(["\"property\"", write(obj), Quoted(p.Name)])
+          | TExpr.Call(TExpr.MethodRef(obj, getter, _, _), [], _) when getter.Name == "get_Length" => list(["\"property\"", write(obj), "\"Length\""])
+          | TExpr.ArrayIndexer(obj, [i]) => list(["\"at\"", write(obj), write(i)])
+          | TExpr.TypeConversion(inner, target, kind, _) =>
+            if (inner.Type.Fix().Equals(target.Fix())) write(inner)
+            else match (kind)
+            {
+              | ConversionKind.IL(stops) | ConversionKind.DownCast(stops) => list(["\"as\"", write(inner), typeOf(target), if (stops) "true" else "false"])
+              | _ => none()
+            }
+          | TExpr.Call(func, parms, _) when TypedProofExport.Reader.Operator(func) != null =>
+            list("\"op\"" :: Quoted(TypedProofExport.Reader.Operator(func)) :: typeOf(plain.Type) :: parms.Map(p => write(p.expr)))
+          | TExpr.Call(func, parms, _) =>
+            def (obj, m, given) = match ((TypedProofExport.Plain(func), parms))
+            {
+              | (TExpr.StaticRef(_, m is IMethod, _), [items, function]) when Nemerle.Compiler.library_laws.LibraryLaws.Is(m, ["ForAll", "Exists"]) => (items.expr, m, function.expr)
+              | (TExpr.MethodRef(obj, m, _, _), [function]) when CallFrames.IsList(m.DeclaringType) && ["ForAll", "Exists"].Contains(m.Name) => (obj, m, function.expr)
+              | _ => throw System.NotSupportedException()
+            }
+            match (TypedProofExport.Reader.Lambda(given))
+            {
+              | Some((x, body)) =>
+                def name = "_" + bound.Count.ToString();
+                bound[x] = name;
+                list(["\"each\"", Quoted(m.Name), write(obj), Quoted(name), typeOf(x.Type), write(body)])
+              | _ => none()
+            }
+          | _ => none()
+        }
+      }
+    }
+    try write(condition) catch { | _ is System.NotSupportedException => null }
+  }
+
+  // ---- reading ---------------------------------------------------------------------------------------------------
+
+  /// What this compiled method promises, or null.
+  public Of(manager : ManagerClass, m : IMethod) : LibraryPromise
+  {
+    match (MethodSummary.Of(manager, m, "promise"))
+    {
+      | null => null
+      | text => try Read(manager, m, text) catch { | _ is System.NotSupportedException => null | _ is JsonException => null }
+    }
+  }
+
+  Read(manager : ManagerClass, m : IMethod, text : string) : LibraryPromise
+  {
+    def none['a]() : 'a { throw System.NotSupportedException() }
+    def at = Location.Default;
+    def truth = manager.InternalType.Boolean;
+    def header(name : string, result : TypeVar, parameters : list[TParameter]) { TFunHeader(at, name, result, at, parameters, [], TypeVarEnv(manager)) }
+    def outer = header(m.Name, m.ReturnType, []);
+    def local(name : string, ty : TypeVar, kind : LocalValue.Kind) { LocalValue(outer, name, ty, kind, false) }
+    def parameters = m.GetParameters().Map(p => local(p.Name, p.Type, LocalValue.Kind.FunParm(ParmKind.Normal)));
+    def names = SCG.Dictionary.[string, LocalValue]();
+    foreach (p in parameters) names[p.Name] = p;
+    def result = local("value", m.ReturnType, LocalValue.Kind.Plain());
+    def before = SCG.List();
+    def typeOf(e : JsonElement) : FixedType
+    {
+      match (e.ValueKind)
+      {
+        | JsonValueKind.Array => FixedType.Array(typeOf(e[0]), 1)
+        | _ =>
+          def name = e.GetString();
+          match (Scalars(manager).Find(s => match (s) { | FixedType.Class(info, _) => info.FullName == name | _ => false })) { | Some(ty) => ty | _ => none() }
+      }
+    }
+    def refer(l : LocalValue) { TExpr.LocalRef(at, l.Type, l) }
+    def member(ty : TypeVar, name : string, wanted : IMember -> bool) : IMember
+    {
+      def info = match (ty.Fix())
+      {
+        | FixedType.Class(info, _) => info
+        | FixedType.Array => match (manager.CoreEnv.LookupType(["System", "Array"])) { | Some(info) => info | _ => none() }
+        | _ => none()
+      }
+      match (info.LookupMember(name).Filter(wanted)) { | one :: _ => one | _ => none() }
+    }
+    // (a list's element type stands where its declaration says `T')
+    def inside(ty : TypeVar, obj : TypeVar) : TypeVar { match ((ty.Fix(), obj.Fix())) { | (FixedType.StaticTypeVarRef, FixedType.Class(_, [one])) => one | (FixedType.StaticTypeVarRef, _) => none() | (fixed, _) => fixed } }
+    def read(e : JsonElement) : TExpr
+    {
+      def part(i : int) : TExpr { read(e[i]) }
+      match (e[0].GetString())
+      {
+        | "and" => TExpr.If(at, truth, part(1), part(2), TExpr.Literal(at, truth, Literal.Bool(false)), at, at)
+        | "or" => TExpr.If(at, truth, part(1), TExpr.Literal(at, truth, Literal.Bool(true)), part(2), at, at)
+        | "if" => TExpr.If(at, typeOf(e[4]), part(1), part(2), part(3), at, at)
+        | "this" => TExpr.This(at, FixedType.Class(m.DeclaringType, []))
+        | "bool" => TExpr.Literal(at, truth, Literal.Bool(e[1].GetBoolean()))
+        | "null" => TExpr.Literal(at, manager.InternalType.Object, Literal.Null())
+        | "int" => def ty = typeOf(e[1]); TExpr.Literal(at, ty, Literal.Integer(ulong.Parse(e[2].GetString()), e[3].GetBoolean(), ty :> FixedType.Class))
+        | "local" => mutable l; if (names.TryGetValue(e[1].GetString(), out l)) refer(l) else none()
+        | "value" => refer(result)
+        | "old" =>
+          def inner = part(1);
+          def l = local("_N_contract_old_" + before.Count.ToString(), inner.Type, LocalValue.Kind.Plain());
+          before.Add((l, inner));
+          refer(l)
+        | "field" =>
+          def obj = part(1);
+          match (member(obj.Type, e[2].GetString(), f => f is IField)) { | f is IField when !f.IsStatic => TExpr.FieldMember(at, inside(f.GetMemType(), obj.Type), obj, f) | _ => none() }
+        | "property" =>
+          def obj = part(1);
+          match (member(obj.Type, e[2].GetString(), p => p is IProperty)) { | p is IProperty => TExpr.PropertyMember(at, inside(p.GetMemType(), obj.Type), obj, p) | _ => none() }
+        | "at" => def obj = part(1); TExpr.ArrayIndexer(at, match (obj.Type.Fix()) { | FixedType.Array(element, 1) => element | _ => none() }, obj, [part(2)])
+        | "as" => def ty = typeOf(e[2]); TExpr.TypeConversion(at, ty, part(1), ty, ConversionKind.IL(e[3].GetBoolean()))
+        | "op" =>
+          mutable operands = [];
+          for (mutable i = e.GetArrayLength() - 1; i >= 3; i--) operands ::= Parm(part(i));
+          def ty = typeOf(e[2]);
+          TExpr.Call(at, ty, TExpr.OpCode(at, ty, e[1].GetString()), operands, false)
+        | "each" =>
+          def (method_, obj, name) = (e[1].GetString(), part(2), e[3].GetString());
+          def ty = typeOf(e[4]);
+          def parameter = TParameter(name, 0, ty, AttributesAndModifiers(), ParmKind.Normal);
+          def function = header("_N_each" + name, truth, [parameter]);
+          parameter.decl = LocalValue(function, name, ty, LocalValue.Kind.FunParm(ParmKind.Normal), false);
+          names[name] = parameter.decl;
+          function.body = FunBody.Typed(part(5));
+          def type = FixedType.ConstructFunctionType(function);
+          function.decl = local(function.Name, type, LocalValue.Kind.Function(function, [outer]));
+          def given = Parm(TExpr.DefFunctionsIn(at, type, [function], TExpr.LocalFunRef(at, type, function.decl, [])));
+          match (obj.Type.Fix())
+          {
+            | FixedType.Array =>
+              def home = match (manager.CoreEnv.LookupType(["Nemerle", "Collections", "NCollectionsExtensions"])) { | Some(info) => info | _ => none() };
+              match (home.LookupMember(method_).Filter(x => match (x) { | x is IMethod => Nemerle.Compiler.library_laws.LibraryLaws.Is(x, [method_]) | _ => false }))
+              { | x :: _ => TExpr.Call(at, truth, TExpr.StaticRef(at, type, FixedType.Class(home, []), x, []), [Parm(obj), given], false) | _ => none() }
+            | FixedType.Class(info, _) when CallFrames.IsList(info) =>
+              match (member(obj.Type, method_, x => x is IMethod)) { | x is IMethod => TExpr.Call(at, truth, TExpr.MethodRef(at, type, obj, x, [], false), [given], false) | _ => none() }
+            | _ => none()
+          }
+        | _ => none()
+      }
+    }
+    def condition = read(JsonDocument.Parse(text).RootElement);
+    LibraryPromise(condition, NList.FromArray(before.ToArray()), parameters)
+  }
+
+  // ---- what a call changes ---------------------------------------------------------------------------------------
+
+  /// The fields a call of this method may write (`field@*' or `field@this,0,2'; an element `[]@0[1]': of the first, at the second), or null: that is not known.
+  public Changes(m : MethodBuilder, frame : CallFrame) : string
+  {
+    if (frame.Unknown != null || frame.Locks) null
+    else
+    {
+      def order = SCG.List(frame.Writes.Keys);
+      order.Sort(string.CompareOrdinal);
+      string.Join(" ", order.ConvertAll(field => field + "@" + match (frame.On.Names(field))
+      {
+        | null => "*"
+        | names =>
+          def places = SCG.SortedSet(System.StringComparer.Ordinal);
+          def shown(name : object) : string
+          {
+            match (name)
+            {
+              | e is ElementOf => match ((shown(e.Items), shown(e.Index))) { | (null, _) => null | (items, null) => items | (items, index) => items + "[" + index + "]" }
+              | text is string => if (ElementOf.IsNumber(name)) text else "this"
+              | _ => match (SCG.List(m.GetParameters()).FindIndex(p => ReferenceEquals(p.Declaration, name))) { | -1 => null | i => i.ToString() }
+            }
+          }
+          mutable any = false;
+          foreach (name in names) match (shown(name)) { | null => any = true | text => _ = places.Add(text) }
+          if (any) "*" else string.Join(",", places)
+      }))
+    }
+  }
+
+  /// Notes what a call of this compiled method writes, on the objects it is given; false when that is not known.
+  public Changed(manager : ManagerClass, m : IMethod, self : object, arguments : list[object], into : OwnEffects) : bool
+  {
+    match (if (m == null || m is MethodBuilder) null else MethodSummary.Of(manager, m, "changes"))
+    {
+      | null => false
+      | text =>
+        foreach (one when one != "" in text.Split(' '))
+        {
+          def cut = one.LastIndexOf('@');
+          def field = one.Substring(0, cut);
+          def named(text : string) : object
+          {
+            if (text == "*") null else if (text == "this") self else if (text.StartsWith("#")) text
+            else { def i = int.Parse(text); if (i < arguments.Length) arguments.Nth(i) else null }
+          }
+          foreach (place in one.Substring(cut + 1).Split(','))
+          {
+            def inner = place.IndexOf('[');
+            into.Write(field, if (inner < 0) named(place)
+                              else match ((named(place.Substring(0, inner)), named(place.Substring(inner + 1, place.Length - inner - 2))))
+                                   { | (null, _) => null | (items, null) => items | (items, index) => ElementOf(items, index) })
+          }
+        }
+        true
+    }
+  }
+}

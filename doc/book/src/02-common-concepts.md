@@ -1726,6 +1726,10 @@ the error would say that `total` may be changed by the call to `Note`, and at wh
 can see here: a method a subclass can override, a function passed in, a library method that may call
 back. After those every field is unknown, and the error says which call it was and why.
 
+A library written in Nemerle that makes claims of its own also says, in its DLL, what each public method's
+`ensures` promises and which fields it can write. Claims in a program that uses the library know both,
+as they do for a method in the same program.
+
 A claim can call functions, and a result is known from the code that gave it, without an `ensures`:
 
 ```nemerle
