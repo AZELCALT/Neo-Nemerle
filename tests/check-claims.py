@@ -58,6 +58,39 @@ public class A
 RUN = 'Run() : void { System.Console.WriteLine("ran") }\nRun();\n'
 
 # (name, source, expected): None compiles and runs; a list must all be in the error
+APART = '''rule W { exclusive; }
+rule R { shared; }
+sealed class C { public mutable N : int; public mutable M : int; public mutable Next : C; }
+module G { public mutable It : C = C(); }
+Tick(t[W] : C) : void { when (t.N < 100) t.N = t.N + 1; }
+Global(t[W] : C) : void { t.N = 1; G.It.N = 5; }
+Chain(t[W] : C, o : C) : void { t.N = 1; when (o.Next != null) o.Next.N = 5; }
+Pick(t[W] : C, o : C) : void { mutable u = o; when (t.N > 0) u = o; u.N = 5; }
+Rec(a[W] : C, b[W] : C, n : int) : void { when (n > 0) { a.N = 5; Rec(b, a, n - 1) } }
+Second(a[W] : C, b[W] : C) : void { b.N = 5; when (a.N < 0) a.N = 0 }
+Deep(a[W] : C, b[W] : C) : void { Second(b, a) }
+Apply(t[W] : C, f : void -> void) : void { t.N = 1; f() }
+Set(a : array[int], i : int) : void { when (a != null && 0 <= i && i < a.Length) a[i] = 7; }
+subtype P : int [range 10 .. 20];
+'''
+ITSELF = '''class C
+{
+  public mutable N : int;
+  public static Set(c : C, d : C, k : int) : void
+    [requires c != null && d != null, ensures c.N == 5]
+  { when (k > 0) { Set(d, c, k - 1); %s } c.N = 5 }
+}
+module M
+{
+  G(n : int) : int
+    [requires n >= 0 && n < 100, ensures value >= n]
+  {
+    if (n == 0) 0 else { def r = G(n - 1); %s; r + 1 }
+  }
+  public Main() : void { C.Set(C(), C(), 1); _ = G(3); System.Console.WriteLine("ran") }
+}
+'''
+DOTTED = 'sealed class C { public mutable N : int; }\nmodule E { public Plus(this x : int, y : int) : int { x + y } }\nChange(c : C) : int { c.N = 5; 1 }\n'
 DIVIDE = 'D(a : int, b : int) : int { a / b }\nR(a : int, b : int) : int { a % b }\n'
 CASES = [
     # property: every value of its names
@@ -119,6 +152,48 @@ CASES = [
      'Fill(counter : Counter, limit : int) : void { while (counter.Count < limit) { counter.Count = counter.Count + 1; } fact { counter.Count >= limit } }\n' + RUN, None),
     ('no-loop-other-object', 'class Counter { public mutable Count : int; }\n'
      'Fill(counter : Counter, limit : int) : void { while (counter.Count < limit) { counter.Count = counter.Count + 1; } fact { counter.Count == limit } }\n' + RUN, ['main.n:2:']),
+    # (which object a call or a loop writes: one the ownership rules keep apart from it stays as it was)
+    ('apart-tick', APART + 'Work(c[W] : C, s[R] : C) : void { def was = s.N; Tick(c); fact { s.N == was } }\n' + RUN, None),
+    ('apart-tick-plain', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; Tick(c); fact { s.N == was } }\n' + RUN, None),
+    ('apart-tick-other-field', APART + 'Work(c[W] : C, s[R] : C) : void { def was = c.M; Tick(c); fact { c.M == was } }\n' + RUN, None),
+    ('no-apart-tick-self', APART + 'Work(c[W] : C, s[R] : C) : void { def was = c.N; Tick(c); fact { c.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-two-plain', APART + 'Work(c : C, s : C) : void { def was = s.N; c.N = 7; fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-global', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; Global(c); fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-chain', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; Chain(c, s); fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-pick', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; Pick(c, s); fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-rec', APART + 'Work(c[W] : C, s[W] : C) : void { def was = s.N; Rec(c, s, 2); fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-second', APART + 'Work(c[W] : C, s[W] : C) : void { def was = s.N; Second(c, s); fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('apart-second', APART + 'Work(c[W] : C, s[W] : C, q[W] : C) : void { def was = q.N; Second(c, s); fact { q.N == was } }\n' + RUN, None),
+    ('no-apart-deep', APART + 'Work(c[W] : C, s[W] : C) : void { def was = c.N; Deep(c, s); fact { c.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-apply', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; Apply(c, () => s.N = 9); fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('apart-loop', APART + 'Work(c[W] : C, s[R] : C) : void { def was = s.N; mutable i = 0; while (i < 5) { c.N = i; i = i + 1 } fact { s.N == was } }\n' + RUN, None),
+    ('apart-loop-call', APART + 'Work(c[W] : C, s[R] : C) : void { def was = s.N; mutable i = 0; while (i < 5) { Tick(c); i = i + 1 } fact { s.N == was } }\n' + RUN, None),
+    ('no-apart-loop-mut', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; mutable u = s; mutable i = 0; while (i < 2) { u.N = 5; u = s; i = i + 1 } fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-loop-chain', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; mutable i = 0; while (i < 2) { when (s.Next != null) s.Next.N = 5; i = i + 1 } fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-loop-global', APART + 'Work(c[W] : C, s : C) : void { def was = s.N; mutable i = 0; while (i < 2) { G.It.N = 5; c.N = 1; i = i + 1 } fact { s.N == was } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-idx', APART + 'Work(a : array[int], i : int, j : int) : void { when (a != null && 0 <= i && i < a.Length && 0 <= j && j < a.Length) { def was = a[j]; a[i] = 7; fact { a[j] == was } } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('apart-idx', APART + 'Work(a : array[int], i : int, j : int) : void { when (a != null && 0 <= i && i < a.Length && 0 <= j && j < a.Length && i != j) { def was = a[j]; a[i] = 7; fact { a[j] == was } } }\n' + RUN, None),
+    ('no-apart-idx-cond', APART + 'Work(a : array[int], i : int, j : int) : void { when (a != null && 0 <= i && i < a.Length && 0 <= j && j < a.Length) { def was = a[j]; a[i] = 7; fact { i == j || a[j] == was } fact { a[j] == was } } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('apart-idx-cond', APART + 'Work(a : array[int], i : int, j : int) : void { when (a != null && 0 <= i && i < a.Length && 0 <= j && j < a.Length) { def was = a[j]; a[i] = 7; fact { i == j || a[j] == was } fact { i != j || a[j] == 7 } } }\n' + RUN, None),
+    ('no-apart-idx-branch', APART + 'Work(a : array[int], i : int, j : int, k : int) : void { when (a != null && 0 <= i && i < a.Length && 0 <= j && j < a.Length) { def was = a[j]; a[i] = 7; mutable r = 0; if (i != j) r = a[j] else r = a[j]; fact { r == was } } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('no-apart-arr-call', APART + 'Work(a : array[int]) : void { when (a != null && a.Length > 2) { def was = a[1]; Set(a, 1); fact { a[1] == was } } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('apart-sub', APART + 'Work(x : P) : void { fact { x.Value >= 10 && x.Value <= 20 } }\n' + RUN, None),
+    ('no-apart-sub', APART + 'Work(x : P) : void { fact { x.Value <= 19 } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('apart-sub-put', APART + 'Work(x : int) : void { when (x > 12 && x < 15) { def y : P = x; fact { y.Value == x } } }\n' + RUN, None),
+    ('apart-sub-unset', APART + 'Work(n : int) : void { def y = array(3) : array[P]; fact { y[0].Value >= 10 } }\n' + RUN, None),
+    ('no-apart-sub-put', APART + 'Work(x : int) : void { when (x > 12 && x < 15) { def y : P = x; fact { y.Value == 13 } } }\n' + RUN, ['main.n:15:', 'cannot prove']),
+    ('requires-ranges', 'Area(w : int, h : int) : int\n  [requires 0 <= w && w <= 1000 && 0 <= h && h <= 1000]\n{ def r = w * h; fact { r <= 1000000 }; r }\n'
+     'Grow(x : int, y : int) : void { when (x >= 3 && x <= 1000 && y >= x && y <= 1000) { fact { x * y >= 9 } } }\n'
+     'Sums(a : int, b : int) : void { when (a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000) { fact { (a + b) * (a + b) == a * a + 2 * a * b + b * b } } }\n' + RUN, None),
+    ('no-requires-ranges', 'Area(w : int, h : int) : int\n  [requires 0 <= w && w <= 1000 && 0 <= h && h <= 1001]\n{ def r = w * h; fact { r <= 1000000 }; r }\n' + RUN, ['main.n:4:', 'cannot prove']),
+    # (the value before `.:' is a part of the call: what it does counts, and the function is given it)
+    ('dotted', DOTTED + 'Work(c : C, x : int) : void { when (c != null && x > 0 && x < 9) { def r = Change(c).:Plus(x); fact { r == x + 1 } } }\n' + RUN, None),
+    ('no-dotted-change', DOTTED + 'Work(c : C) : void { when (c != null && c.N == 1) { def r = Change(c).:Plus(2); fact { c.N == 1 } System.Console.WriteLine(r) } }\n' + RUN, ['main.n:4:', 'cannot prove']),
+    # (a method that calls itself: its names are the caller's too, and what it promises is about what it was given)
+    ('itself', ITSELF % ('fact { d.N == 5 }', 'fact { r >= n - 1 }'), None),
+    ('no-itself-object', ITSELF % ('fact { c.N == 5 }', 'fact { r >= n - 1 }'), ['main.n:7:', 'cannot prove']),
+    ('no-itself-number', ITSELF % ('fact { d.N == 5 }', 'fact { r >= n }'), ['main.n:14:', 'cannot prove']),
+    ('no-dotted-value', DOTTED + 'Work(x : int) : void { when (x > 0 && x < 9) { def r = x.:Plus(2); fact { r == 2 } } }\n' + RUN, ['main.n:4:', 'cannot prove']),
     ('no-divide-up', DIVIDE + 'property { b == 0 || D(a, b) <= a }\n' + RUN, ['main.n:3:', 'a = -1']),
     ('no-divide-sign', DIVIDE + 'property { b <= 0 || R(a, b) >= 0 }\n' + RUN, ['main.n:3:', 'false for', 'a = -1']),
     ('no-divide-back', DIVIDE + 'property { b <= 0 || a <= 0 || D(a, b) * b == a }\n' + RUN, ['main.n:3:', 'false for']),
