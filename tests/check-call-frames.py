@@ -61,6 +61,10 @@ PRE + 'class C { public mutable a : int; public mutable b : int; Sum(l : list[in
 }
 # (the program, a part of the error)
 LOST = {
+    'struct-replaced': (PRE + 'struct S { public mutable a : int; public this(n : int) { a = n } public Reset() : void { this = S(43) } public Work() : void { a = 5; Reset(); fact { a == 5 } } }\nmutable s = S(1); s.Work();\n',
+        "`Reset'"),
+    'struct-replaced-deep': (PRE + 'struct S { public mutable a : int; public this(n : int) { a = n } Reset() : void { this = S(43) } Again() : void { Reset() } public Work() : void { a = 5; Again(); fact { a == 5 } } }\nmutable s = S(1); s.Work();\n',
+        "through `Reset'"),
     'first-use': (PRE + 'class G { public static mutable c : C; }\nmodule Tick { public mutable V : int = Go(); Go() : int { G.c.a = 1; 3 } }\nclass C { public mutable a : int; public Work() : void { a = 5; def x = Tick.V; _ = x; fact { a == 5 } } }\ndef c = C(); G.c = c; c.Work();\n',
         "changed by the first use of `Tick'"),
     'first-use-write': (PRE + 'class G { public static mutable c : C; }\nmodule Tick { public mutable V : int = Go(); Go() : int { G.c.a = 1; 3 } }\nclass C { public mutable a : int; public Work() : void { a = 5; Tick.V = 2; fact { a == 5 } } }\ndef c = C(); G.c = c; c.Work();\n',

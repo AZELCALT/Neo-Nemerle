@@ -230,6 +230,11 @@ error. What it borrows is read-only through it, and its borrow fields are set
 in its constructors from parameters borrowed as they are. A holder can be a
 class or a struct, and can hold another holder. Libraries keep all of this.
 
+Whether a call changes the object is read from the code it runs, with everything
+that code calls: a property that counts its reads does, and so does a `ToString`
+that writes a field. A call of a method that subclasses override, or an interface
+declares, counts as all of them. Filling an object the method made itself is fine.
+
 Another name for a borrowed object counts too. A field, a local or a result may
 refer to it (`h.file` after `h.file = f`, `Holder(f)`, `h.Set(f)`, or `h.Get()`),
 and changing it through that name while the borrow lives is the same error.

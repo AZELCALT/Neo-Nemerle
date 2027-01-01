@@ -8,6 +8,7 @@ using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.type_builder;
+using Nemerle.Compiler.what_runs;
 using Nemerle.Compiler.Utility;
 using Nemerle.Collections;
 using Nemerle.Imperative;
@@ -46,6 +47,9 @@ internal module StaleChecks
   }
 
   internal FullName(m : IMethod) : string { m.DeclaringType.FullName + "." + m.Name }
+
+  /// What tells a method from every other, also from one with the same name.
+  internal Id(m : IMethod) : string { FullName(m) + "(" + string.Join(",", m.GetParameters().Map(p => p.Type.ToString()).ToArray()) + ")" }
 
   static Starter(func : TExpr) : option[bool]
   {
@@ -86,7 +90,8 @@ internal module StaleChecks
     {
       | builder is MethodBuilder =>
         foreach (p in builder.GetHeader().Parameters)
-          unless (p.Type.Fix().IsValueType) { _ = parameters.Add(p.Declaration); names.Add(p.Name) }
+          // (one that holds no object keeps its place)
+          if (p.Type.Fix().IsValueType) names.Add(Summary.NoObject) else { _ = parameters.Add(p.Declaration); names.Add(p.Name) }
       | _ => ()
     }
     unless (method.IsStatic || method.DeclaringType.IsValueType) names.Insert(0, "this");
@@ -100,7 +105,7 @@ internal module StaleChecks
     { when (flow == null) flow = Nemerle.Compiler.borrow_holders.BorrowHolders.OpenFlow(body); flow }
     whole.Aliases = aliases;
     whole.Run(body);
-    lock (store) store.Summaries[FullName(method)] = summary;
+    lock (store) store.Summaries[Id(method)] = summary;
     // (functions handed to a thread starter, and the code around them)
     def functions = SCG.Dictionary.[LocalValue, TFunHeader]();
     def started = SCG.List.[TFunHeader * bool]();
@@ -218,7 +223,7 @@ internal module StaleChecks
     foreach ((m, obj, many, at) in startedMethods)
     {
       def path = if (obj == null) null else around.Path(obj);
-      def key = FullName(m) + " " + path;
+      def key = Id(m) + " " + path;
       mutable unit;
       if (named.TryGetValue(key, out unit)) unit.Count = 2
       else
@@ -226,14 +231,14 @@ internal module StaleChecks
         unit = Unit("`" + m.Name + "'", if (many) 2 else 1, null);
         def arguments = SCG.List();
         when (obj != null) arguments.Add(path);
-        unit.Calls.Add(Passing(FullName(m), m, m.Name, arguments, obj != null, at, 0));
+        unit.Calls.Add(Passing(Id(m), m, m.Name, arguments, obj != null, at, 0));
         named[key] = unit;
         group.Add(unit)
       }
     }
     // (those not waited for go on when this method ends)
     when (around.Alive) summary.Own = group.FindAll(u => !ReferenceEquals(u, outer));
-    lock (store) store.Groups.Add((FullName(method), body.Location, group));
+    lock (store) store.Groups.Add((Id(method), body.Location, group));
     match (method) { | builder is MethodBuilder when manager.Incremental != null => manager.Incremental.MarkThreads(builder) | _ => () }
   }
 
@@ -248,12 +253,15 @@ internal module StaleChecks
       foreach (m in manager.Incremental.ReusedMethods)
       {
         def summary = Summary.Decode(manager.Incremental.PreviousRaces(m));
-        when (summary != null) { summary.Method = m; store.Summaries[FullName(m)] = summary }
+        when (summary != null) { summary.Method = m; store.Summaries[Id(m)] = summary }
       }
     // (a name for an object another path reaches is that path too)
     def holders = Nemerle.Compiler.borrow_holders.BorrowHolders.For(manager);
     foreach (summary in store.Summaries.Values) when (summary != null) { summary.Spell(holders); foreach (unit in summary.Own) unit.Spell(holders) }
     foreach ((_, _, group) in store.Groups) foreach (unit in group) unit.Spell(holders);
+    // (a call of a method that others override may run any of those)
+    foreach (summary in store.Summaries.Values) when (summary != null) { summary.Spread(manager, store.Summaries); foreach (unit in summary.Own) unit.Spread(manager, store.Summaries) }
+    foreach ((_, _, group) in store.Groups) foreach (unit in group) unit.Spread(manager, store.Summaries);
     // (a method writes and relies on what its callees write and rely on through the arguments it gives them)
     mutable changed = true;
     mutable rounds = 0;
@@ -465,6 +473,8 @@ internal module StaleChecks
     /// How much of what the callee writes and relies on was taken in.
     [RecordIgnore] public mutable TakenWrites : int;
     [RecordIgnore] public mutable TakenRelies : int;
+    /// It runs this method's own code, whatever overrides it (`base.M()').
+    [RecordIgnore] public mutable Direct : bool;
   }
 
   /// What some code writes and relies on, keyed by the paths it reaches through its roots.
@@ -514,8 +524,29 @@ internal module StaleChecks
               {
                 def given = SCG.List(call.Arguments);
                 given[i] = path;
-                Calls.Add(Passing(call.Callee, call.Method, call.CalleeName, given, call.OnObject, call.At, call.Order))
+                def other = Passing(call.Callee, call.Method, call.CalleeName, given, call.OnObject, call.At, call.Order);
+                other.Direct = call.Direct;
+                Calls.Add(other)
               }
+      }
+    }
+
+    /// Adds the calls of the methods that override or implement the one called, and do something.
+    public Spread(manager : ManagerClass, summaries : SCG.Dictionary[string, Summary]) : void
+    {
+      foreach (call when !call.Direct && call.Method != null && WhatRuns.Replaceable(call.Method) in Calls.ToArray())
+      {
+        call.Direct = true;
+        foreach (body in WhatRuns.Bodies(manager, call.Method))
+        {
+          def id = Id(body);
+          when (id != call.Callee && summaries.ContainsKey(id))
+          {
+            def other = Passing(id, body, call.CalleeName, call.Arguments, call.OnObject, call.At, call.Order);
+            other.Direct = true;
+            Calls.Add(other)
+          }
+        }
       }
     }
 
@@ -627,6 +658,8 @@ internal module StaleChecks
   /// A method's effects through its reference parameters (by name, in order).
   internal sealed class Summary : Effects
   {
+    /// Stands for a parameter that holds no object.
+    public static NoObject : string = "-";
     public Parameters : SCG.List[string];
     public mutable Method : MethodBuilder;
     /// The threads it starts itself and leaves running, and all it leaves running: also those of the methods it calls.
@@ -951,13 +984,18 @@ internal module StaleChecks
     }
 
     /// A call that lets the lock go; `obj' is what it is called on.
-    LetGo(m : IMethod, obj : TExpr, parms : list[Parm], at : Location) : void
+    LetGo(m : IMethod, obj : TExpr, parms : list[Parm], at : Location, direct : bool = false) : void
     {
       def arguments = SCG.List();
       def path(e : TExpr) : string { if (e.Type.Fix().IsValueType) null else Path(e) }
       when (obj != null) arguments.Add(path(obj));
       foreach (p in parms) arguments.Add(path(p.expr));
-      unless (Waiting) into.Calls.Add(Passing(FullName(m), m, Nice(m), arguments, obj != null, at, into.Now));
+      unless (Waiting)
+      {
+        def call = Passing(Id(m), m, Nice(m), arguments, obj != null, at, into.Now);
+        call.Direct = direct;
+        into.Calls.Add(call)
+      }
       Next(m, at)
     }
     static Nice(m : IMethod) : string { if (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) m.Name.Substring(4) else m.Name }
@@ -1094,7 +1132,7 @@ internal module StaleChecks
                       | [value] => def sources = Collecting(value.expr); Accessor(m, obj, node.Location, key, () => when (key != null) Write(key, node.Location, sources))
                       | _ => Accessor(m, obj, node.Location, key, () => when (key != null) Read(key, node.Location))
                     }
-                  | _ => LetGo(m, obj, parms, node.Location)
+                  | _ => LetGo(m, obj, parms, node.Location, match (plain) { | TExpr.MethodRef(_, _, _, notvirtual) => notvirtual | _ => true })
                 }
               }
           }

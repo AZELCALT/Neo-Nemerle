@@ -48,6 +48,34 @@ CASES = [
     ('classic-generic','class Box[x] { public items : list[x]; public this(i:list[x]) { items=i; } } def b=Box([1,2]); W(b.items.Length);','2'),
     ('classic-typo','Foo(a:list[strng]):int { a.Length } W(1);','!unbound type name'),
     ('holder-fresh','class File { public mutable N:int; public Close():void { N=0 } public Read():int { N } } struct LineReader[x] { public file : File[x]; public mutable line : int; public this(file:File[x], line:int) { this.file=file; this.line=line; } public Next():int { line++; file.Read()+line } } Open(f:File[x]):LineReader[x] { LineReader(f, 0) } Use():int { def r=Open(File()); r.Next() } W(Use());','1'),
+    # what a call changes: its own code, and everything it may run
+    ('calls-getter-writes','class File { public mutable N:int; public Next : int { get { N=N+1; N } } }  P(f:File[x]):void { _=f.Next; } P(File()); W(1);','!read-only'),
+    ('calls-tostring-writes','class File { public mutable N:int; public override ToString():string { N=N+1; "" } }  P(f:File[x]):void { _=f.ToString(); } P(File()); W(1);','!read-only'),
+    ('calls-equals-writes','class File { public mutable N:int; public override Equals(o:object):bool { N=1; o==null } public override GetHashCode():int { 1 } }  P(f:File[x]):void { _=f.Equals(null); } P(File()); W(1);','!read-only'),
+    ('calls-override-writes','class File { public mutable N:int; public virtual Look():int { N } } class Sub : File { public override Look():int { N=N+1; N } } P(f:File[x]):void { _=f.Look(); } P(Sub()); W(1);','!read-only'),
+    ('calls-override-of-override','class File { public mutable N:int; public virtual Look():int { N } } class Sub : File { public override Look():int { N+1 } } class Low : Sub { public override Look():int { N=N+1; N } } P(f:File[x]):void { _=f.Look(); } P(Low()); W(1);','!read-only'),
+    ('calls-interface-writes','interface I { Look():int; } class File : I { public mutable N:int; public Look():int { N=N+1; N } } P(f:I[x]):void { _=f.Look(); } P(File()); W(1);','!read-only'),
+    ('calls-interface-reads','interface I { Look():int; } class File : I { public mutable N:int; public Look():int { N } } P(f:I[x]):void { _=f.Look(); } P(File()); W(1);','1'),
+    ('calls-abstract-getter','public abstract class Shape { public abstract Area:int { get; } } class Sq : Shape { public mutable N:int; public override Area:int { get { N=N+1; N } } } P(f:Shape[x]):void { _=f.Area; } P(Sq()); W(1);','!read-only'),
+    ('calls-abstract-getter-reads','public abstract class Shape { public abstract Area:int { get; } } class Sq : Shape { public mutable N:int; public override Area:int { get { N+1 } } } P(f:Shape[x]):void { _=f.Area; } P(Sq()); W(1);','1'),
+    ('calls-generic-over','interface I[T] { Look(t:T):int; } class Sub : I[int] { public mutable N:int; public Look(t:int):int { N=t; N } } class K { public I:I[int]=Sub(); public Go():int { I.Look(2) } } P(f:K[x]):void { _=f.Go(); } P(K()); W(1);','!read-only'),
+    ('calls-recursive-writes','class File { public mutable N:int; public A(n:int):int { if(n==0) B(n) else A(n-1) } public B(n:int):int { if(n>5) A(n) else { N=1; n } } }  P(f:File[x]):void { _=f.A(2); } P(File()); W(1);','!read-only'),
+    ('calls-recursive-reads','class File { public mutable N:int; public A(n:int):int { if(n==0) N else A(n-1) } }  P(f:File[x]):void { _=f.A(2); } P(File()); W(1);','1'),
+    ('calls-closure-writes','class File { public mutable N:int; public A():int { def g() { N=3 } g(); N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','!read-only'),
+    ('calls-closure-local','class File { public mutable N:int; public A():int { mutable s=0; def g(i) { s=s+i } g(1); g(N); s } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-closure-given','class File { public mutable N:int; public A():int { mutable s=0; [1,2].Iter(i => s=s+i); s+N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-closure-given-writes','class File { public mutable N:int; public A():int { [1,2].Iter(i => N=N+i); N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','!read-only'),
+    ('calls-local-recursive','class File { public mutable N:int; public A():int { def g(i) { if (i > 3) g(i-1) else i } g(1) + g(N) } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-local-in-other','class File { public mutable N:int; public A():int { Tool.Of(3) + N } } module Tool { public Of(n:int):int { def g(i) { if (i > 3) g(i-1) else i } g(n) + g(1) } } P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-local-array','class File { public mutable N:int; public A():int { def a=array(3); a[0]=N; a[0] } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-new-object','class File { public mutable N:int; public A():int { def o=File(); o.N=5; o.N+N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-new-holds-it','class File { public mutable N:int; public A():int { def b=Box(this); b.F.N=5; N } } class Box { public F:File; public this(f:File) { F=f } } P(f:File[x]):void { _=f.A(); } P(File()); W(1);','!read-only'),
+    ('calls-struct-local','struct Pt { public mutable X:int; } class File { public mutable N:int; public A():int { mutable p=Pt(); p.X=N; p.X } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-struct-self','struct Pt { public mutable X:int; public Up():void { X=X+1 } } class File { public mutable N:int; public mutable At:Pt; public A():int { At.Up(); N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','!read-only'),
+    ('calls-list-field','class File { public mutable N:int; public L:System.Collections.Generic.List[int]=System.Collections.Generic.List(); public A():int { L.Add(1); N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','!read-only'),
+    ('calls-array-field','class File { public mutable N:int; public L:array[int]=array(3); public A():int { L[0]=1; N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','!read-only'),
+    ('calls-library-list','class File { public mutable N:int; public A():int { def l=System.Collections.Generic.List.[int](); l.Add(N); l.Count } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
+    ('calls-other-static','module Count { public mutable n:int; } class File { public mutable N:int; public A():int { Count.n=Count.n+1; N } }  P(f:File[x]):void { _=f.A(); } P(File()); W(1);','1'),
 ]
 
 def ncc(path, out, *extra):
@@ -108,3 +136,22 @@ public Open(f:File[x]):LineReader[x] { LineReader(f) }
         code, text = ncc(main, out, '-r:' + str(dll))
         check(name, want, code, text, out)
         print('PASS:', name, flush=True)
+
+# A file with a borrow is looked at again when code it relies on changes in another file, or a new file overrides it.
+if not a.case or 'incremental' in a.case:
+    parts = work / 'parts'; parts.mkdir(); shutil.copy(tc / 'Nemerle.dll', parts)
+    out = parts / 'use.exe'
+    def step(name, want, **files):
+        for file, text in files.items(): (parts / (file + '.n')).write_text(text + '\n')
+        sources = [str(f) for f in sorted(parts.glob('*.n')) if f.name != 'main.n']
+        code, text = ncc(parts / 'main.n', out, *sources, '-incremental:' + str(parts / 'state'))
+        check(name, want, code, text, out)
+        print('PASS:', name, flush=True)
+    step('incremental', '1', store='public class File { public mutable N:int; public virtual Read():int { helper.Same(N) } }',
+         helper='public Same(n:int):int { n }\npublic mutable last:store.File;',
+         look='using store;\npublic Look(f:File[x]):int { f.Read() }',
+         main='using store;\nusing look;\ndef f=File(); f.N=1;\nSystem.Console.WriteLine(Look(f));')
+    step('incremental-helper-writes', '!read-only', helper='public Same(n:int):int { when(last!=null) last.N=n; n }\npublic mutable last:store.File;')
+    step('incremental-mended', '1', helper='public Same(n:int):int { n }\npublic mutable last:store.File;')
+    step('incremental-override-writes', '!read-only', sub='public class Sub : store.File { public override Read():int { N=N+1; N } }')
+    step('incremental-override-mended', '1', sub='public class Sub : store.File { public override Read():int { N+1 } }')

@@ -12,6 +12,9 @@ using Nemerle.Compiler.type_builder;
 using Nemerle.Compiler.type_info;
 using Nemerle.Compiler.Utility;
 using Nemerle.Compiler.borrow_types;
+using Nemerle.Compiler.call_frames;
+using Nemerle.Compiler.library_promises;
+using Nemerle.Compiler.what_runs;
 using Nemerle.Compiler.alias_origins;
 using Nemerle.Imperative;
 using SCG = System.Collections.Generic;
@@ -105,13 +108,12 @@ internal sealed class BorrowHolders
 
   manager : ManagerClass;
   signatures : SCG.Dictionary[IMethod,BorrowSignature]=SCG.Dictionary();
-  // whether a method can change its object or its arguments: own writes, and the methods it calls
-  writes : SCG.Dictionary[IMethod,bool*list[IMethod]]=SCG.Dictionary();
+  // what each method's own code changes, and the methods it calls
+  writes : SCG.Dictionary[IMethod,OwnEffects]=SCG.Dictionary();
   // typed bodies, alias summaries, and the paths a method changes while it borrows an argument
   bodies : SCG.Dictionary[IMethod,TExpr]=SCG.Dictionary();
   aliasSummaries : SCG.Dictionary[IMethod,AliasSummary]=SCG.Dictionary();
   recordedApart : SCG.Dictionary[IMethod,SCG.List[string*string]]=SCG.Dictionary();
-  busy : SCG.HashSet[IMethod]=SCG.HashSet();
   // members whose signature names borrows (for the library's metadata)
   public Marked : SCG.List[IMember]=SCG.List();
   this(manager : ManagerClass) { this.manager=manager; }
@@ -191,34 +193,17 @@ internal sealed class BorrowHolders
         || owner.FullName=="System.Console" && (name=="WriteLine" || name=="Write"))
   }
 
-  /// Records what a method's body changes (when it is typed).
+  /// Records what a method's own code changes (when it is typed, before it is lowered).
   public RecordWrites(method : MethodBuilder, body : TExpr) : void
   {
-    mutable own=false;
-    mutable calls=[];
-    ExprWalker().Walk(body,info=>
-      match(info.Node)
-      {
-        | _ is PExpr => info.Skip();
-        | TExpr.Assign(target,_) =>
-          match(Ownership.Strip(target))
-          {
-            | TExpr.LocalRef(local) when local.ValKind is LocalValue.Kind.Plain && !local.InClosure => ();
-            | _ => own=true;
-          }
-        | TExpr.Call(function,_,_) =>
-          match(Ownership.Strip(function))
-          {
-            | TExpr.OpCode | TExpr.LocalFunRef => ();
-            | TExpr.MethodRef(_,callee,_,_) | TExpr.StaticRef(_,callee is IMethod,_) =>
-              unless(Reader(callee)) calls ::= callee;
-            | _ => own=true;
-          }
-        | TExpr.HandleEffect | TExpr.CoroutineSuspend => own=true;
-        | argument is Parm when argument.kind!=ParmKind.Normal => own=true;
-        | _ => ();
-      });
-    manager.OnCommit(()=>{ lock(writes) writes[method]=(own,calls); lock(bodies) bodies[method]=body; });
+    def own=CallFrames.Read(manager,method,method.DeclaringType,body);
+    manager.OnCommit(()=>{ lock(writes) writes[method]=own; lock(bodies) bodies[method]=body; });
+  }
+  /// The same for a method whose code is taken from the last build (-incremental): its summaries come from there too.
+  public ReadWrites(method : MethodBuilder, body : TExpr) : void
+  {
+    def own=CallFrames.Read(manager,method,method.DeclaringType,body);
+    lock(writes) writes[method]=own
   }
 
   /// What each value of `body' may be, with the callees' summaries as they are now (AliasFlow).
@@ -502,31 +487,65 @@ internal sealed class BorrowHolders
       });
   }
 
-  /// Whether calling a method can change its object or what it is given.
+  /// Whether calling a method can change its object or what it is given, with everything it calls.
   public Writes(method : IMethod) : bool
   {
-    when(method==null) return true;
-    when(Reader(method)) return false;
-    lock(writes) when(busy.Contains(method)) return false;
     match(method)
     {
+      | null => true
       | source is MethodBuilder =>
-        unless(lock(writes) writes.ContainsKey(method))
-        {
-          manager.CheckShared("borrow holder writes");
-          Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).TypeNow(source);
-        }
-        mutable known;
-        unless(lock(writes) writes.TryGetValue(method,out known)) return true;
-        def (own,calls)=known;
-        if(own) true
-        else
-        {
-          lock(writes) _=busy.Add(method);
-          try calls.Exists(Writes) finally lock(writes) _=busy.Remove(method);
-        }
-      | _ => !method.IsConstructor || method.DeclaringType==null || !method.DeclaringType.IsValueType
+        // (the answer rests on code of other files)
+        manager.Incremental?.OnUserMacro();
+        def start=OwnEffects();
+        def named=CallFrames.Self :: source.GetParameters().Map(p=>p.Declaration : object);
+        foreach(body in WhatRuns.Bodies(manager,source)) start.Calls.Add((body,Location.Default,named));
+        Changes(CallFrames.Follow(start,null,null,OwnOf))
+      | _ =>
+        def own=OwnEffects();
+        def promised=LibraryPromises.Changed(manager,method,CallFrames.Self,method.GetParameters().Map(_=>null),own);
+        if(promised) Changes(CallFrames.Follow(own,null,null,OwnOf))
+        else !Reader(method) && (!method.IsConstructor || method.DeclaringType==null || !method.DeclaringType.IsValueType)
     }
+  }
+
+  static Changes(frame : CallFrame) : bool
+  { frame.Unknown!=null || SCG.List(frame.Writes.Keys).Exists(field => !frame.Statics.Contains(field)) }
+
+  /// What a method does by itself, as this check looks at it: a call of a method that others override may run any of
+  /// them, and a library's method is taken by its name (`Reader').
+  OwnOf(method : MethodBuilder) : OwnEffects
+  {
+    def own=OwnEffects();
+    mutable known;
+    if(method.AutoField!=null)
+      unless(method.Name.StartsWith("get_"))
+      {
+        own.Write(CallFrames.Key(method.AutoField),CallFrames.Self);
+        when(method.IsStatic) _=own.Statics.Add(CallFrames.Key(method.AutoField));
+      }
+    // (the object the compiler keeps a local function's variables in: making it stores them there, and it has no code yet)
+    else if(method.DeclaringType.Name.StartsWith("_N_") && method.IsConstructor) ()
+    else
+    {
+      unless(method.HasAbstractBody || lock(writes) writes.ContainsKey(method))
+      {
+        manager.CheckShared("borrow holder writes");
+        if(manager.Incremental!=null && manager.Incremental.IsReused(method)) _=manager.Incremental.ReadForProof(method)
+        else Nemerle.Compiler.inferred_borrows.InferredBorrows.For(manager).TypeNow(method);
+      }
+      if(lock(writes) writes.TryGetValue(method,out known))
+      {
+        foreach(field in known.Writes)
+          match(known.On.Names(field)) { | null => own.Write(field,null) | names => foreach(name in names) own.Write(field,name) }
+        own.Statics.UnionWith(known.Statics);
+        own.Calls.AddRange(known.Calls);
+        foreach((other,at,given) in known.Replaced) foreach(body in WhatRuns.Bodies(manager,other)) own.Calls.Add((body,at,given));
+        own.Unknown=if(known.Unseen==null && known.Library.Exists(m => !Reader(m))) "which gets to library code" else known.Unseen;
+      }
+      // (a method with no code of its own: those that implement it are looked at, if there are any)
+      else unless(Reader(method) || method.HasAbstractBody && WhatRuns.Bodies(manager,method).Length>1) own.Unknown="whose code is not known";
+    }
+    own
   }
 
   // ---- the check of a body -------------------------------------------------------------------------------------

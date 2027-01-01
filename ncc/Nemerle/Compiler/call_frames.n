@@ -61,6 +61,14 @@ internal sealed class OwnEffects
   public mutable Locks : bool;
   /// Why nothing is known of what it changes (as `, which ...' goes on after the call's name), or null.
   public mutable Unknown : string;
+  /// The same, where it is neither a method that others override nor a library's: `Replaced' and `Library' have those.
+  public mutable Unseen : string;
+  /// Its calls of methods that others may override, as `Calls' has the rest.
+  public Replaced : SCG.List[MethodBuilder * Location * list[object]] = SCG.List();
+  /// The library's methods it calls on an object it did not make, or that may run code of the program.
+  public Library : SCG.List[IMethod] = SCG.List();
+  /// The fields of `Writes' that are static: no object has them.
+  public Statics : SCG.HashSet[string] = SCG.HashSet();
   public this() {}
   /// A write of this field, on the object with this name (null: on some object).
   public Write(field : string, name : object) : void { _ = Writes.Add(field); On.Add(field, name) }
@@ -70,8 +78,10 @@ internal sealed class OwnEffects
     foreach (field in part.Writes)
       match (part.On.Names(field)) { | null => Write(field, null) | names => foreach (name in names) Write(field, name) }
     Calls.AddRange(part.Calls); Types.UnionWith(part.Types); Locals.UnionWith(part.Locals);
+    Replaced.AddRange(part.Replaced); Library.AddRange(part.Library); Statics.UnionWith(part.Statics);
     when (part.Locks) Locks = true;
-    when (Unknown == null) Unknown = part.Unknown
+    when (Unknown == null) Unknown = part.Unknown;
+    when (Unseen == null) Unseen = part.Unseen
   }
 }
 
@@ -82,6 +92,8 @@ internal sealed class CallFrame
   public Writes : SCG.Dictionary[string, string] = SCG.Dictionary();
   /// The objects written, by the names of the code asked about.
   public On : WrittenOn = WrittenOn();
+  /// Those of them that are static.
+  public Statics : SCG.HashSet[string] = SCG.HashSet();
   public mutable Locks : bool;
   public mutable Unknown : string;
   public this() {}
@@ -253,7 +265,38 @@ internal module CallFrames
     ExprWalker().Walk(body, info => match (info.Node) { | _ is PExpr => info.Skip() | TExpr.SelfTailCall => jumps = true | _ => () });
     def named(e : TExpr) : object { if (e == null) null else match (NameOf(e)) { | _ is LocalValue when jumps => null | name => name } }
     def making = method != null && method.IsConstructor && !method.IsStatic;
-    def unknown(why : string) : void { when (own.Unknown == null) own.Unknown = why }
+    def unread(why : string) : void { when (own.Unknown == null) own.Unknown = why }
+    def unknown(why : string) : void { unread(why); when (own.Unseen == null) own.Unseen = why }
+    // What the method made itself and no name can change: no object its caller knows. (Only for a whole method: a part
+    // of one is followed by code that knows its variables.)
+    def made = SCG.HashSet.[LocalValue]();
+    def isNew(e : TExpr) : bool
+    {
+      match (Plain(e))
+      {
+        | TExpr.Array => true
+        | TExpr.Call(func, _, _) => match (Plain(func)) { | TExpr.StaticRef(_, m is IMethod, _) | TExpr.MethodRef(_, m, _, _) => m.IsConstructor | _ => false }
+        | _ => false
+      }
+    }
+    when (method != null)
+      ExprWalker().Walk(body, info => match (info.Node)
+      {
+        | _ is PExpr => info.Skip()
+        | TExpr.DefValIn(l, value, _) when !l.IsMutable && isNew(value) => _ = made.Add(l)
+        | _ => ()
+      });
+    def isOwn(obj : TExpr) : bool
+    {
+      method != null && obj != null && !IsSelf(obj) && match (Plain(obj))
+      {
+        | TExpr.LocalRef(l) => made.Contains(l) || { def ty = Known(l.Type); ty != null && ty.IsValueType && !(ty is FixedType.Ref) && !(ty is FixedType.Out) }
+        // (a struct in a field or an element is part of it)
+        | TExpr.FieldMember(inner, _) as part => def ty = Known(part.Type); ty != null && ty.IsValueType && isOwn(inner)
+        | TExpr.ArrayIndexer(inner, _) as part => def ty = Known(part.Type); ty != null && ty.IsValueType && isOwn(inner)
+        | _ => false
+      }
+    }
     def line(at : Location) : string { if (at.Line > 0) " at line " + at.Line.ToString() else "" }
     def uses(member : IMember) : void
     { match (member.DeclaringType) { | tb is TypeBuilder => unless (tb.Equals(owner)) _ = own.Types.Add(tb) | _ => () } }
@@ -266,11 +309,20 @@ internal module CallFrames
         | null => unknown("which runs code" + line(at) + " that the prover cannot read")
         | b is MethodBuilder =>
           when (b.IsStatic || b.IsConstructor) uses(b);
-          if (!direct && !Fixed(b)) unknown("which gets to a call of `" + Shown(b.Name) + "'" + line(at) + (if (b.DeclaringType.IsInterface) ", and each class writes that its own way" else ", and a subclass can override that"))
-          else if (b.AutoField != null) when (b.Name.StartsWith("set_") || !b.Name.StartsWith("get_")) own.Write(Key(b.AutoField), named(on))
+          if (!direct && !Fixed(b))
+          {
+            own.Replaced.Add((b, at, named(on) :: arguments.Map(a => named(a))));
+            unread("which gets to a call of `" + Shown(b.Name) + "'" + line(at) + (if (b.DeclaringType.IsInterface) ", and each class writes that its own way" else ", and a subclass can override that"))
+          }
+          else if (b.AutoField != null)
+            when ((b.Name.StartsWith("set_") || !b.Name.StartsWith("get_")) && !isOwn(on))
+            {
+              own.Write(Key(b.AutoField), named(on));
+              when (b.IsStatic) _ = own.Statics.Add(Key(b.AutoField))
+            }
           else own.Calls.Add((b, at, named(on) :: arguments.Map(a => named(a))))
         | _ when WhatRuns.LockStep(m) != null => own.Locks = true
-        | _ when RunsNothing(manager, m, arguments) => ()
+        | _ when RunsNothing(manager, m, arguments) => unless (on == null || m.IsConstructor || isOwn(on)) own.Library.Add(m)
         | _ when TakesFunction(m) || Nemerle.Compiler.library_laws.LibraryLaws.CallsOnly(m) =>
           // (a function written there is read as part of this code)
           foreach (a in arguments)
@@ -282,7 +334,7 @@ internal module CallFrames
               | plain => match (Known(plain.Type)) { | FixedType.Fun | null => unknown("which calls a function value" + line(at) + ", whose code is not known here") | _ => () }
             }
         | _ when LibraryPromises.Changed(manager, m, named(on), arguments.Map(named), own) => ()
-        | _ => unknown("which gets to a call of `" + (if (m.DeclaringType == null) "" else m.DeclaringType.Name + ".") + Shown(m.Name) + "'" + line(at) + ", library code that may call back into the program")
+        | _ => own.Library.Add(m); unread("which gets to a call of `" + (if (m.DeclaringType == null) "" else m.DeclaringType.Name + ".") + Shown(m.Name) + "'" + line(at) + ", library code that may call back into the program")
       }
     }
     // (a struct in a field is part of it)
@@ -290,16 +342,21 @@ internal module CallFrames
     {
       match (Plain(target))
       {
+        // (a struct's own method replaces all of it: each field has another value. `this' may be a variable here)
+        | _ when owner.IsValueType && IsSelf(target) =>
+          unless (making)
+            foreach (f is IField in owner.GetMembers())
+              unless (f.IsStatic) own.Write(Key(f), Self)
         | TExpr.FieldMember(obj, f) =>
           // (an object being made is no object the caller knows)
-          unless (making && IsSelf(obj)) own.Write(Key(f), named(obj));
+          unless (making && IsSelf(obj) || isOwn(obj)) own.Write(Key(f), named(obj));
           inside(obj)
-        | TExpr.StaticRef(_, f is IField, _) => own.Write(Key(f), null)
+        | TExpr.StaticRef(_, f is IField, _) => own.Write(Key(f), null); _ = own.Statics.Add(Key(f))
         | TExpr.LocalRef(l) =>
           // (a parameter by reference is the caller's to look at; another reference may be to anything)
           match (Known(l.Type)) { | FixedType.Ref | FixedType.Out => unless (l.ValKind is LocalValue.Kind.FunParm) unknown("which writes through the reference `" + l.Name + "'") | _ => () }
         | TExpr.ArrayIndexer(obj, places) =>
-          own.Write(Elements, match ((named(obj), places))
+          unless (isOwn(obj)) own.Write(Elements, match ((named(obj), places))
           {
             | (null, _) => null
             | (items, [at]) => match (named(at)) { | null => items | index => ElementOf(items, index) }
@@ -419,6 +476,7 @@ internal module CallFrames
         unless (frame.Writes.ContainsKey(f)) frame.Writes[f] = by;
         match (own.On.Names(f)) { | null => frame.On.Add(f, null) | on => foreach (name in on) frame.On.Add(f, ElementOf.Renamed(names, name)) }
       }
+      frame.Statics.UnionWith(own.Statics);
       when (own.Locks) frame.Locks = true;
       when (own.Unknown != null) frame.Unknown = own.Unknown;
       foreach (l in own.Locals)
