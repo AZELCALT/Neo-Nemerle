@@ -13,6 +13,7 @@ using Nemerle.Compiler.local_value;
 using Nemerle.Compiler.manager_class;
 using Nemerle.Compiler.method_summary;
 using Nemerle.Compiler.proof_claims;
+using Nemerle.Compiler.proof_debts;
 using Nemerle.Compiler.proof_float;
 using Nemerle.Compiler.proof_solver;
 using Nemerle.Compiler.proof_book;
@@ -233,6 +234,7 @@ internal module ProofFacts
     when (Any(manager) || Wanted(manager))
     {
       def kept = Bodies(manager);
+      when (kept.Owed != null) kept.Owed.Publish();
       // (also those whose code was taken from the last build: what they call may have changed)
       def all = SCG.HashSet(kept.Own.Keys);
       when (manager.Incremental != null) all.UnionWith(manager.Incremental.ReusedMethods);
@@ -301,7 +303,59 @@ internal module ProofFacts
   }
 
   /// Proves a statement about every value of its names by following the code of the functions it calls. The number proved.
-  public ProveGeneral(manager : ManagerClass, claim : Claim, books : SCG.List[ProofBook]) : int
+  public ProveGeneral(manager : ManagerClass, books : SCG.List[ProofBook]) : int
+  {
+    def all = NList.FromArray(Postponed(manager).ToArray());
+    mutable proved = 0;
+    def lemmas = Bodies(manager).Lemmas;
+    // (in the order they are written: one may use those before it. An assumption may be used by any other claim and shown
+    // from any other: where a claim could not be proved, it is tried again with what was proved since, never with itself.
+    // A goal comes last, and nothing uses it.)
+    def tried(claim : Claim) : Claim * int * SCG.List[Location * string] * SCG.List[ProofBook]
+    {
+      def (known, told, book) = (lemmas.Count, SCG.List(), if (books == null) null else SCG.List());
+      proved += ProveGeneral(manager, claim, book, told);
+      when (told.Count == 0 && books != null) books.AddRange(book);
+      (claim, known, told, book)
+    }
+    def failed(one) { def (_, _, told, _) = one; told.Count > 0 }
+    mutable open = [];
+    mutable assumed = 0;
+    foreach (claim when claim.Kind != "goal" in all)
+    {
+      def one = tried(claim);
+      if (failed(one)) open ::= one else when (claim.Kind == "assume") assumed = lemmas.Count
+    }
+    open = open.Rev();
+    mutable more = true;
+    while (more)
+    {
+      more = false;
+      def again = open;
+      open = [];
+      foreach (one in again)
+      {
+        def (claim, known, _, _) = one;
+        // (one that is false stays false)
+        if (lemmas.Count > known && (claim.Kind == "assume" || assumed > known))
+        {
+          def now = tried(claim);
+          if (failed(now)) open ::= now else { more = true; when (claim.Kind == "assume") assumed = lemmas.Count }
+        }
+        else open ::= one
+      }
+      open = open.Rev()
+    }
+    foreach (claim when claim.Kind == "goal" in all) { def one = tried(claim); when (failed(one)) open = open + [one] }
+    foreach ((_, _, told, book) in open)
+    {
+      foreach ((at, text) in told) Message.Error(at, text);
+      when (books != null) books.AddRange(book)
+    }
+    proved
+  }
+
+  ProveGeneral(manager : ManagerClass, claim : Claim, books : SCG.List[ProofBook], told : SCG.List[Location * string]) : int
   {
     def kept = Bodies(manager);
     def (parameters, mark) = TypedProofExport.Marked(kept.Facts[claim]);
@@ -311,6 +365,7 @@ internal module ProofFacts
     {
       kept.Reader = claim.Method.Location.File;
       def follower = Follower(manager, kept, owner, false, SCG.List());
+      follower.Trial = told;
       when (books != null) follower.Book = ProofBook(claim.Method, "The " + claim.Kind + " `" + claim.Text + "'", claim.At);
       try follower.General(claim.Method, parameters, mark)
       finally
@@ -365,6 +420,83 @@ internal module ProofFacts
         }
     }
     proved
+  }
+
+  /// What the assumptions that are not decided where they stand ask of the callers, and whether every call shows it: a call
+  /// that cannot passes it on, until it is shown or no caller is left (then the build stops). Null when there are none.
+  public CallersOwe(manager : ManagerClass) : Debts
+  {
+    def kept = Bodies(manager);
+    def starts = SCG.HashSet();
+    foreach (claim when claim.Kind == "assume" && claim.General == null in SCG.List(ProofClaims.All(manager))) _ = starts.Add(claim.Method);
+    if (starts.Count == 0 && !manager.UserData.Contains("Nemerle.LibraryOwes")) null
+    else
+    {
+      def debts = Debts(manager);
+      // (this is every call of the program: the next compile reads all of them again)
+      when (manager.Incremental != null)
+      {
+        manager.Incremental.EveryCall = true;
+        foreach (m in manager.Incremental.ReusedMethods) _ = manager.Incremental.ReadForProof(m)
+      }
+      def uses = SCG.Dictionary.[IMethod, SCG.List[MethodBuilder * TExpr * bool]]();
+      def note(by : MethodBuilder, body : TExpr) : void
+      {
+        foreach ((m, node, call) in Debts.Uses(body))
+        {
+          when (!(m is MethodBuilder) && !debts.Of(m).IsEmpty) _ = starts.Add(by);
+          mutable all;
+          unless (uses.TryGetValue(m, out all)) { all = SCG.List(); uses[m] = all }
+          all.Add((by, node, call))
+        }
+      }
+      foreach (pair in kept.Of)
+      {
+        note(pair.Key, pair.Value);
+        mutable first;
+        when (pair.Key.IsConstructor && !pair.Key.IsStatic && kept.Initializers.TryGetValue(pair.Key.DeclaringType, out first)) note(pair.Key, first)
+      }
+      def follow(m : MethodBuilder) : void
+      {
+        if (kept.Unread.Contains(m) || !kept.Of.ContainsKey(m)) debts.Fail(m.Location, "the prover cannot read `" + m.Name + "', which calls something that assumes more than it shows")
+        else
+        {
+          def facts = SCG.List();
+          for (mutable ty = m.DeclaringType : TypeInfo; ty != null; ty = match (ty.SuperClass()) { | Some(up) => up | _ => null })
+          { mutable own; when (kept.Proved.TryGetValue(ty, out own)) facts.AddRange(own) }
+          def follower = Follower(manager, kept, m.DeclaringType, false, facts);
+          follower.Trial = SCG.List();
+          follower.Owes = debts;
+          _ = follower.Method(m, ProofClaims.Of(manager, m).FindAll(c => c.General == null));
+          debts.Look(m, follower.Looked)
+        }
+      }
+      def order = SCG.List(starts);
+      order.Sort((a, b) => { def c = a.Location.CompareTo(b.Location); if (c != 0) c else string.CompareOrdinal(a.Name, b.Name) });
+      foreach (m in order) follow(m);
+      while (debts.News.Count > 0)
+      {
+        def m = debts.News.Dequeue();
+        mutable all;
+        when (uses.TryGetValue(m, out all))
+        {
+          def by = SCG.List();
+          foreach ((b, _, _) in all) unless (by.Contains(b)) by.Add(b);
+          foreach (b in by) follow(b)
+        }
+      }
+      // (never silent: a use of the method that was not followed shows nothing)
+      foreach (pair in uses)
+      {
+        def owed = debts.Of(pair.Key);
+        unless (owed.IsEmpty)
+          foreach ((_, node, call) in pair.Value)
+            if (!call) debts.Fail(node.Location, "`" + CallFrames.Shown(pair.Key.Name) + "' is used as a value here, so nothing shows " + owed.Head.Words + " when it is called: write a function that checks it and calls it")
+            else unless (debts.Came.Contains(node)) debts.Fail(node.Location, "the prover never came to this call, which must show " + owed.Head.Words)
+      }
+      kept.Owed = debts;
+      debts
+    }
   }
 
   /// (`-prove') Everything a method with a contract has to show. Two objects it is given may be one and the same; where
@@ -570,8 +702,8 @@ internal module ProofFacts
     public Initializers : SCG.Dictionary[TypeInfo, TExpr] = SCG.Dictionary();
     /// The methods whose own claims are proved here.
     public Taken : SCG.HashSet[MethodBuilder] = SCG.HashSet();
-    /// The assumptions about every value that are neither proved nor broken, as the reports say them.
-    public Assumed : SCG.SortedSet[string] = SCG.SortedSet(System.StringComparer.Ordinal);
+    /// What the assumptions of this compile ask of callers.
+    public mutable Owed : Debts;
     /// The statements about every value.
     public General : SCG.List[Claim] = SCG.List();
     /// The statements about every value proved so far: their names, the condition, and the calls in it, inner ones first.
@@ -1846,6 +1978,36 @@ internal module ProofFacts
           }
       }
     }
+    /// The variables a file or a class shares: fields of one object that is always there.
+    Shares(f : IField) : bool { proving && Stops == null && !general && f != null && f.IsStatic && !f.IsVolatile && f.DeclaringType != null }
+    static SharedBy(f : IField) : string { "static:" + f.DeclaringType.FullName }
+    Shared(f : IField, ty : FixedType) : Value
+    {
+      def key = (SharedBy(f), CallFrames.Key(f));
+      looked[key[1]] = f; paths[key[0]] = key[0];
+      mutable known;
+      if (now.Cells.TryGetValue(key, out known)) known[0]
+      else
+      {
+        def was = now.Facts;
+        def value = Found(ty, f.Name);
+        unless (value is Value.Other)
+        {
+          now.Cells[key] = (value, false);
+          reads[value.Text] = (key[0], key[1], Since(now.Facts, was));
+          when (reading) outside.Cells[key] = (value, false);
+          now.Quiet = null
+        }
+        value
+      }
+    }
+    SetShared(f : IField, value : Value) : void
+    {
+      def key = (SharedBy(f), CallFrames.Key(f));
+      looked[key[1]] = f; paths[key[0]] = key[0];
+      if (value is Value.Other) _ = now.Cells.Remove(key) else now.Cells[key] = (value, false);
+      now.Quiet = null
+    }
     /// Parameters the ownership rules let nothing else name while the method runs, and the other parameters.
     alone : SCG.HashSet[string] = SCG.HashSet();
     passed : SCG.HashSet[string] = SCG.HashSet();
@@ -2993,7 +3155,6 @@ internal module ProofFacts
       when (outside.Count > 0) Book.Notes.Add("Not proved here: whether these library calls stop with an exception of their own: " + string.Join(", ", outside));
       Book.Itself = thrown.Count > 0; Book.Throws = Book.Itself;
       when (Book.Whole && thrown.Count > 0) Book.Notes.Add("May stop with an exception it throws itself, at line " + string.Join(", ", thrown));
-      foreach (note in kept.Assumed) Book.Notes.Add(note);
       when (kept.LongLists) Book.Notes.Add("Taken as given: a list has at most 2147483647 items")
     }
     /// The lines where the method throws an exception itself.
@@ -3073,7 +3234,7 @@ internal module ProofFacts
           when (!stays && paths.TryGetValue(id, out named))
           {
             def field = looked[name];
-            now.Cells[pair.Key] = (again(value, field.GetMemType().Fix(), field.Name, named + "." + field.Name), false)
+            now.Cells[pair.Key] = (again(value, field.GetMemType().Fix(), field.Name, named + (if (field.IsStatic) "::" else ".") + field.Name), false)
           }
         }
         when (changed) { now.Moved = Move.Ran; now.At = at; now.Within = null }
@@ -3517,7 +3678,9 @@ internal module ProofFacts
       {
         | tb is TypeBuilder when Stops == null && method != null && !tb.Equals(method.DeclaringType) =>
           def frame = kept.StartOf(tb);
-          if (frame.Unknown != null || SCG.List(fields.Values).Exists(f => frame.Writes.ContainsKey(CallFrames.Key(f)))) frame else null
+          if (frame.Unknown != null || SCG.List(fields.Values).Exists(f => frame.Writes.ContainsKey(CallFrames.Key(f)))
+              || SCG.List(now.Cells.Keys).Exists((_, field) => frame.Writes.ContainsKey(field))
+              || (now.Items.Count > 0 || now.Every.Count > 0) && frame.Writes.ContainsKey(CallFrames.Elements)) frame else null
         | _ => null
       }
     }
@@ -3749,14 +3912,15 @@ internal module ProofFacts
       def exclusive(p : TParameter) : bool { rules.Exists((other, rule) => ReferenceEquals(other, p) && rule != null && rule.Mode == "exclusive") }
       when (proving)
       {
-        begun.Clear();
+        begun.Clear(); begins.Clear();
         foreach (p in m.GetParameters())
-          if (p.Declaration == null || p.Kind != ParmKind.Normal) begun.Add(null)
+          if (p.Declaration == null || p.Kind != ParmKind.Normal) { begun.Add(null); begins.Add(null) }
           else
           {
             def v = Fresh(p.Type.Fix(), p.Name);
             now.Locals[p.Declaration] = v;
             begun.Add(if (Book == null) null else Measure(v, p.Type.Fix()));
+            begins.Add(if (v.Text != null && Fresh_(v.Text)) v.Text else null);
             when (Book != null && v is Value.Ref) _ = Book.Lengths.Add(begun.Count - 1);
             Seen(p.Declaration, v);
             when (v.Text != null) { Words(v.Text, inputs); doubtful.ExceptWith(inputs) }
@@ -3779,6 +3943,8 @@ internal module ProofFacts
       Check(if (starts) (if (isStatic) "when the variables have their first values" else "when the constructor ends") else "when `" + m.Name + "' ends", m.Location);
       Rely()
     }
+
+    static Fresh_(text : string) : bool { text.Length > 1 && text[0] == 'x' && SCG.List(text.Substring(1)).TrueForAll(System.Char.IsDigit) }
 
     InClass(ty : TypeInfo) : bool { ty != null && (ty.Equals(owner) || InClass(match (ty.SuperClass()) { | Some(s) => s | _ => null })) }
 
@@ -4497,6 +4663,11 @@ internal module ProofFacts
               now.Locals[l] = value
             | TExpr.PropertyMember(obj, p) => Object(obj); _ = Eval(source); Called(p.GetSetter(), node.Location, [])
             | TExpr.StaticPropertyRef(_, p) => _ = Eval(source); Called(p.GetSetter(), node.Location, [])
+            | TExpr.StaticRef(_, f is IField, _) when Shares(f) =>
+              def value = Stored(source, ty);
+              Touch(f, node.Location);
+              now.Moved = Move.Written; now.At = Shown(node, target);
+              SetShared(f, value)
             | TExpr.StaticRef(_, member, _) => _ = Eval(source); Touch(member, node.Location)
             | TExpr.FieldMember(obj, f) when proving && !f.DeclaringType.IsValueType =>
               def of = Owned(obj, node.Location);
@@ -4666,6 +4837,7 @@ internal module ProofFacts
           def target = if (own) here else KeyOf(obj, id);
           def me = id;
           Required(m, target, values, parms, node.Location);
+          Pay(m, values, node);
           Called(m, node.Location, operands, notvirtual || TypedProofExport.Plain(obj) is TExpr.Base);
           After(parms, node.Location);
           def result = Fresh(ty);
@@ -4677,10 +4849,11 @@ internal module ProofFacts
           result
         | TExpr.Base(ctor) when proving && inside.Count > 0 && inside[inside.Count - 1].IsConstructor && self != null =>
           def values = Arguments(parms);
+          Pay(ctor, values, node);
           when (ctor is MethodBuilder) unless (Make(ctor :> MethodBuilder, self, values, Keys(parms))) throw System.NotSupportedException("its constructors go too deep");
           Value.Other()
         | TExpr.Base(ctor) =>
-          _ = Arguments(parms);
+          Pay(ctor, Arguments(parms), node);
           when (!isStatic && now.Building)
           {
             if (proving && !ctor.DeclaringType.Equals(owner) && ctor.DeclaringType is TypeBuilder)
@@ -4732,6 +4905,7 @@ internal module ProofFacts
           def before = if (proving) before.Copy() else before;
           def keys = if (proving && !reading) Keys(parms) else [];
           Required(m, null, values, parms, node.Location);
+          Pay(m, values, node);
           Called(m, node.Location, operands);
           After(parms, node.Location);
           if (m.IsConstructor) New(m, values, if (keys.IsEmpty) Keys(parms) else keys, before)
@@ -5064,6 +5238,7 @@ internal module ProofFacts
       {
         | null => Value.Other()
         | _ when reading && given.ContainsKey(plain) => given[plain]
+        | _ when !reading && Aim(node) != null => Aimed(Aim(node), null)
         | _ when !reading && Claimed(node) != null => _ = Stated(Claimed(node), null); Value.Other()
         | _ when TypedProofExport.Tag(plain) != null => Eval(TypedProofExport.Inside(plain))
         | _ when proving && Stops == null && TypedProofExport.Reader.Expansion(node, "NoMatchBefore") != null => NoMatch(node, null)
@@ -5092,6 +5267,7 @@ internal module ProofFacts
           Object(obj); Fresh(plain.Type.Fix())
         | TExpr.StaticRef(_, f is IField, _) when Tracked(f) => Read(This, f.Name, node.Location)
         | _ when Known(plain) && TypedProofExport.Reader.ScalarRange(plain.Type.Fix()).IsSome => Computed(plain, [])
+        | TExpr.StaticRef(_, f is IField, _) when Shares(f) => unless (reading) Touch(f, node.Location); Shared(f, plain.Type.Fix())
         | TExpr.StaticRef(_, member, _) when !reading => when (member is IField) Touch(member, node.Location); Fresh(plain.Type.Fix())
         | TExpr.ConstantObjectRef(_, member) when proving && (CallFrames.IsList(member.DeclaringType) || OptionOf(member.DeclaringType) > 0) => Empty(member)
         | TExpr.StaticRef | TExpr.ConstantObjectRef => if (reading) throw System.NotSupportedException("it uses something other than the fields") else Fresh(plain.Type.Fix())
@@ -5122,6 +5298,7 @@ internal module ProofFacts
           Another(l);
           Seen(l, known);
           Eval(body)
+        | TExpr.Sequence(first, second) when !reading && Aim(first) != null => Aimed(Aim(first), second)
         | TExpr.Sequence(first, second) when !reading && Claimed(first) != null =>
           match (Stated(Claimed(first), second))
           {
@@ -5309,8 +5486,9 @@ internal module ProofFacts
         // (with every write in it known, `Changed' below forgets those alone)
         unless (loop.Touches && known)
         {
-          def (items, every) = (SCG.Dictionary(now.Items), SCG.Dictionary(now.Every));
+          def (items, every, cells) = (SCG.Dictionary(now.Items), SCG.Dictionary(now.Every), SCG.List(now.Cells));
           Forget();
+          when (known) foreach (pair in cells) unless (loop.Frame.Writes.ContainsKey(pair.Key[1])) now.Cells[pair.Key] = pair.Value;
           // (one that only writes elements: those of another array stay)
           when (known) { now.Items = items; now.Every = every; Rewritten(loop.Frame, ObjectOf, null) }
         }
@@ -5802,9 +5980,50 @@ internal module ProofFacts
       ty != null && up(owner)
     }
 
-    /// The mark of a claim to be read as one. (Following a class's fact, an assumption is the check it is at run time.)
+    /// The mark of a claim to be read as one. (Following a class's fact, or the code of a call, an assumption is the check it is at run time.)
     Claimed(node : TExpr) : TExpr
-    { match (TypedProofExport.ClaimMark(node)) { | null => null | mark => if (proving || TypedProofExport.Tag(mark) != "assume") mark else null } }
+    { match (TypedProofExport.ClaimMark(node)) { | null => null | mark => match (TypedProofExport.Tag(mark))
+        {
+          | "goal" => null
+          | "assume" => if (proving && inside.Count == 0) mark else null
+          | _ => mark
+        } } }
+    /// The mark of what the block it is written in must reach, or null.
+    static Aim(node : TExpr) : TExpr
+    { match (TypedProofExport.ClaimMark(node)) { | null => null | mark => if (TypedProofExport.Tag(mark) == "goal") mark else null } }
+
+    /// What must hold where a block ends, each way out of it but an exception, whatever happens on the way there.
+    Aimed(mark : TExpr, rest : TExpr) : Value
+    {
+      def asked = proving && quiet == 0 && inside.Count == 0 && Stops == null && !general && !now.Dead;
+      def exits = if (asked) SCG.List(leaving.Values).ConvertAll(l => (l, l.Count)) else SCG.List();
+      def rounds = if (asked) SCG.List(running.Values).ConvertAll(l => (l, l.Count)) else SCG.List();
+      def value = if (rest == null) Value.Other() else Eval(rest);
+      when (asked)
+      {
+        def (at, text) = Source(mark);
+        def end = now;
+        def ways = SCG.List([end]);
+        foreach ((l, n) in exits) for (mutable i = n; i < l.Count; i++) ways.Add(l[i][0]);
+        foreach ((l, n) in rounds) for (mutable i = n; i < l.Count; i++) ways.Add(l[i][0]);
+        mutable (good, reached) = (true, false);
+        foreach (way when good && !way.Dead in ways)
+          try
+          {
+            now = way.Copy();
+            reached = true;
+            def goal = Statement(TypedProofExport.Inside(mark));
+            goalOf = "the goal `" + text + "'";
+            def outcome = if (goal == "True") null else Proof(goal);
+            unless (outcome == null || outcome.Proved) { good = false; Tell(at, "the code here does not reach the goal `" + text + "'" + Failed(goal, outcome)) }
+          }
+          catch { | error is System.NotSupportedException => good = false; Tell(at, "cannot prove the goal `" + text + "': " + error.Message) }
+        now = end;
+        if (!reached) Tell(at, "cannot prove the goal `" + text + "': the code never comes to the end of its block")
+        else when (good) proved++
+      }
+      value
+    }
 
     static Source(mark : TExpr) : Location * string
     { match (mark) { | TExpr.MacroEnvelope(PExpr.Call(_, [_, e]), _, _, _) => (e.Location, TypedProofExport.Quoted(e)) | _ => (mark.Location, "") } }
@@ -6075,15 +6294,92 @@ internal module ProofFacts
       }
     }
 
-    /// An assumption that is neither proved nor broken: said now, and in the report of what rests on it.
-    Assumed_(text : string, at : Location, everywhere : bool) : void
+    /// An assumption the callers show: said in the report of what rests on it.
+    Assumed_(text : string, at : Location) : void
     {
       when (Book != null)
       {
-        Message.Hint(at, "assumed: `" + text + "' is neither proved nor broken; it is checked when the program runs");
-        def note = "Proved, assuming `" + text + "' (line " + at.Line.ToString() + ")";
-        if (everywhere) { def later = "Proved, where it uses it, assuming `" + text + "' (line " + at.Line.ToString() + ")"; _ = kept.Assumed.Add(later) }
-        else unless (Book.Notes.Contains(note)) Book.Notes.Add(note)
+        def note = "Proved for what its callers give it: every call here shows `" + text + "' (assumed at line " + at.Line.ToString() + ") first";
+        unless (Book.Notes.Contains(note)) Book.Notes.Add(note)
+      }
+    }
+
+    // ---- what the callers owe ----------------------------------------------------------------------------------
+
+    /// (looking for what assumptions ask of the callers, and whether each call shows it) What is known of that so far.
+    public mutable Owes : Debts;
+    /// What was looked at in this method.
+    public Looked : SCG.HashSet[string] = SCG.HashSet();
+    /// The names of what the method is given, by place.
+    begins : SCG.List[string] = SCG.List();
+    static Placed_(at : Location) : string { at.File + ":" + at.Line.ToString() + ":" + at.Column.ToString() }
+
+    /// What is not decided here goes to the callers of this method, with what is known here.
+    Owe(key : string, text : string, by : string, line : int, through : list[string], goal : string, broken : string, at : Location) : void
+    {
+      _ = Looked.Add(key);
+      when (Owes.IsNew(method, key))
+      {
+        def words = Debt(text, by, line, key, through, [], [], goal).Words;
+        def refuse(why : string)
+        { Owes.Fail(at, (if (through.IsEmpty) "cannot prove the assumption `" + text + "', and no caller can be asked for it: " else "this call does not show " + words + ", and no caller can be asked for it: ") + why + (if (string.IsNullOrEmpty(broken)) "" else "; it is false for " + broken)) }
+        def names = NList.FromArray(begins.ToArray());
+        // (with what the way here says of what the method is given)
+        def about = SCG.HashSet(NamesOf(goal));
+        def all = SCG.HashSet(about);
+        foreach (f in About(now.Facts, about, null, 400)) all.UnionWith(NamesOf(f));
+        foreach (n in names) when (n != null) _ = about.Add(n);
+        def facts = About(now.Facts, about, null, 400).Rev();
+        match (Owes.Silent(method))
+        {
+          | null =>
+            if (!names.Exists(n => n != null && all.Contains(n))) refuse("nothing `" + method.Name + "' is given says anything about it")
+            // (a method that calls itself, and never shows it for the inner call)
+            else if (key.Split('|').Length > 12 || SCG.HashSet(key.Split('|')).Count < key.Split('|').Length) refuse("each call of `" + method.Name + "' inside asks for it again")
+            else Owes.Add(method, Debt.Of(text, by, line, key, through, names, facts, goal))
+          | why => refuse(why)
+        }
+      }
+    }
+
+    /// Whether this call shows what the assumptions of the method called ask.
+    Pay(m : IMethod, values : list[Value], node : TExpr) : void
+    {
+      when (Owes != null && inside.Count == 0 && !reading && (now.Dead || quiet == 0))
+      {
+        _ = Owes.Came.Add(TypedProofExport.Plain(node));
+        unless (now.Dead)
+          foreach (debt in Owes.Of(m))
+          {
+            def key = debt.Key + "|" + Placed_(node.Location);
+            _ = Looked.Add(key);
+            when (Owes.IsNew(method, key))
+            {
+              def state = now;
+              now = state.Copy();
+              def (facts, goal) = debt.For(values.Map(v => v.Text), () => Name(null));
+              foreach (f in facts) Assume(f);
+              // (what this method asks itself was shown before it was called)
+              def names = NList.FromArray(begins.ToArray());
+              foreach (own in Owes.Of(method))
+                match (own.Closed)
+                {
+                  | null => ()
+                  | _ => def (known, last) = own.For(names, () => Name(null)); Assume(Either(known.Map(Not) + [last]))
+                }
+              unless (now.Dead || goal == "True")
+              {
+                goalOf = "what `" + m.Name + "' assumes, `" + debt.Text + "'";
+                def outcome = Proof(goal);
+                unless (outcome.Proved || Never())
+                {
+                  if (goal == "False" || Proof(Not(goal)).Proved) Owes.Fail(node.Location, "this call breaks " + debt.Words)
+                  else Owe(key, debt.Text, debt.Method, debt.Line, ("in `" + method.Name + "' at line " + node.Location.Line.ToString()) :: debt.Through, goal, Breaks(goal, outcome), node.Location)
+                }
+              }
+              now = state
+            }
+          }
       }
     }
 
@@ -6301,7 +6597,8 @@ internal module ProofFacts
       else if (general && quiet == 0)
       {
         // (`a && b': a, then b knowing a, as it is computed)
-        mutable (good, sure) = (true, kind != "assume");
+        def named = if (kind == "assume") "assumption" else kind;
+        mutable good = true;
         foreach (part when good in Clauses(condition))
           try
           {
@@ -6321,14 +6618,12 @@ internal module ProofFacts
             }
             if (Never()) { good = false; Tell(at, "cannot prove the " + kind + " `" + text + "': it can never be evaluated, so it says nothing") }
             else if (outcome == null || outcome.Proved) ()
-            else if (broken != null) { good = false; Tell(at, "the " + (if (kind == "assume") "assumption" else kind) + " `" + text + "' does not hold: " + broken) }
-            else if (kind != "assume") { good = false; Tell(at, "cannot prove the " + kind + " `" + text + "'" + Failed(goal, outcome)) }
-            else if (Proof(Not(goal)).Proved) { good = false; Tell(at, "the assumption `" + text + "' does not hold") }
-            else Assumed_(text, at, true);
+            else if (broken != null) { good = false; Tell(at, "the " + named + " `" + text + "' does not hold: " + broken) }
+            else { good = false; Tell(at, "cannot prove the " + named + " `" + text + "'" + Failed(goal, outcome)) }
             Assume(goal)
           }
           catch { | error is System.NotSupportedException => good = false; Tell(at, "cannot prove the " + kind + " `" + text + "': " + error.Message) }
-        when (good) { proved += 1; kept.Lemmas.Add((names_, condition, CallsIn(condition))) }
+        when (good) { proved += 1; unless (kind == "goal") kept.Lemmas.Add((names_, condition, CallsIn(condition))) }
         null
       }
       else try
@@ -6342,11 +6637,10 @@ internal module ProofFacts
           if (outcome == null || outcome.Proved) proved += 1
           else if (kind == "assume")
           {
-            // (tested: false for some input is an error, neither shown nor broken is an assumption, checked when it runs)
-            def broken = Breaks(goal, outcome);
-            if (broken != null || Proof(Not(goal)).Proved)
-              Tell(at, "the assumption `" + text + "' does not hold" + (if (string.IsNullOrEmpty(broken)) " here" else ": it is false for " + broken))
-            else Assumed_(text, at, false);
+            // (false whatever it is given is an error; else it is for the callers to show: see `Debt')
+            if (Proof(Not(goal)).Proved) Tell(at, "the assumption `" + text + "' does not hold here")
+            else if (Owes != null) Owe("assume " + Placed_(at), text, method.Name, at.Line, [], goal, Breaks(goal, outcome), at)
+            else Assumed_(text, at);
             now.Exact = false
           }
           else Tell(at, "cannot prove the " + kind + " `" + text + "'" + Failed(goal, outcome))
@@ -6365,7 +6659,7 @@ internal module ProofFacts
             | TExpr.LocalRef(l) as e when !IsSelf(e) =>
               mutable by;
               when (referred.Contains(l) || writers.TryGetValue(l, out by) && !by.IsSubsetOf(inside)) stable = false
-            | TExpr.FieldMember | TExpr.PropertyMember => stable = false
+            | TExpr.FieldMember | TExpr.PropertyMember | TExpr.StaticRef(_, _ is IField, _) | TExpr.StaticPropertyRef => stable = false
             | _ => ()
           });
           def standing = Standing(text, at.Line, condition, inside, stable);

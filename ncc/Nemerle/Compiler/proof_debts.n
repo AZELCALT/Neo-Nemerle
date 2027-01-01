@@ -1,0 +1,224 @@
+using Nemerle.Collections;
+using Nemerle.Compiler;
+using Nemerle.Compiler.AST;
+using Nemerle.Compiler.ClassMembers;
+using Nemerle.Compiler.Typedtree;
+using Nemerle.Compiler.manager_class;
+using Nemerle.Compiler.method_summary;
+using Nemerle.Compiler.proof_typed;
+using Nemerle.Compiler.expr_walker;
+using Nemerle.Compiler.type_info;
+using Nemerle.Compiler.Utility;
+using Nemerle.Imperative;
+using System.Text.Json;
+using SCG = System.Collections.Generic;
+
+/// What an `assume' asks of a method's callers. An assumption that is neither proved nor broken where it stands is used
+/// from there on and owed: every call of the method has to show it before it is made, from what the call gives, or passes
+/// it on to its own callers. It is shown before the call, so nothing that follows from it can be used to show it.
+internal sealed class Debt
+{
+  /// The assumption, as it is written, and where: the method and the place.
+  public Text : string;
+  public Method : string;
+  public Line : int;
+  /// The place of the assumption and of every call it was passed on by, the last first.
+  public Key : string;
+  public Through : list[string];
+  /// The names of what the method is given, by place (null: it has none), and, for every value of all other names, what is
+  /// known where the assumption stands (oldest first) and what has to follow from it.
+  public Names : list[string];
+  public Facts : list[string];
+  public Goal : string;
+
+  public this(text : string, method : string, line : int, key : string, through : list[string], names : list[string], facts : list[string], goal : string)
+  { Text = text; Method = method; Line = line; Key = key; Through = through; Names = names; Facts = facts; Goal = goal }
+
+  static name : System.Text.RegularExpressions.Regex = System.Text.RegularExpressions.Regex("x[0-9]+");
+
+  /// What it asks where these values are given: the facts and the goal, every other name a new one.
+  public For(values : list[string], another : void -> string) : list[string] * string
+  {
+    def known = SCG.Dictionary.[string, string]();
+    foreach ((name, value) in Names.Zip(values)) when (name != null && value != null) known[name] = value;
+    def put(text : string) : string
+    { name.Replace(text, m => { mutable value; unless (known.TryGetValue(m.Value, out value)) { value = another(); known[m.Value] = value } value }) }
+    (Facts.Map(put), put(Goal))
+  }
+
+  /// The same with its names counted from the first: what is asked does not depend on how it was found.
+  public static Of(text : string, method : string, line : int, key : string, through : list[string], names : list[string], facts : list[string], goal : string) : Debt
+  {
+    mutable count = 0;
+    def next() : string { count++; "x" + count.ToString() }
+    def own = names.Map(n => if (n == null) null else next());
+    def (facts, goal) = Debt(text, method, line, key, through, names, facts, goal).For(own, next);
+    Debt(text, method, line, key, through, own, facts, goal)
+  }
+
+  /// Whether it speaks only of what the method is given: a condition its own code may then use.
+  public Closed : string
+  {
+    get
+    {
+      def all = SCG.HashSet();
+      foreach (text in Goal :: Facts) foreach (m is System.Text.RegularExpressions.Match in name.Matches(text)) _ = all.Add(m.Value);
+      if (SCG.List(all).TrueForAll(n => Names.Contains(n)))
+        if (Facts.IsEmpty) Goal else "((¬ (" + (match (Facts) { | [one] => one | _ => "(" + string.Join(" ∧ ", Facts.ToArray()) + ")" }) + ")) ∨ " + Goal + ")"
+      else null
+    }
+  }
+
+  public Same(other : Debt) : bool { Text == other.Text && Line == other.Line && Goal == other.Goal && string.Join("\n", Facts) == string.Join("\n", other.Facts) }
+
+  /// `b > 0' (assumed in `Div', line 3)
+  public Words : string
+  {
+    get { "`" + Text + "' (assumed in `" + Method + "', line " + Line.ToString() + (if (Through.IsEmpty) "" else ", called " + string.Join(", ", Through.ToArray())) + ")" }
+  }
+
+  // ---- in a library ----------------------------------------------------------------------------------------------
+
+  public static Kind : string = "owes";
+
+  public static Write(debts : list[Debt]) : string
+  {
+    def quoted(text : string) { JsonSerializer.Serialize(text) }
+    def many(texts : list[string]) { "[" + string.Join(",", texts.Map(quoted).ToArray()) + "]" }
+    "[" + string.Join(",", debts.Map(d => "[" + string.Join(",", array[quoted(d.Text), quoted(d.Method), d.Line.ToString(), many(d.Through), many(d.Names), many(d.Facts), quoted(d.Goal)]) + "]").ToArray()) + "]"
+  }
+
+  public static Read(text : string) : list[Debt]
+  {
+    mutable found = [];
+    foreach (d in JsonDocument.Parse(text).RootElement.EnumerateArray())
+    {
+      def many(e : JsonElement) : list[string] { mutable all = []; foreach (one in e.EnumerateArray()) all ::= one.GetString(); all.Rev() }
+      found ::= Debt(d[0].GetString(), d[1].GetString(), d[2].GetInt32(), "library " + found.Length.ToString(), many(d[3]), many(d[4]), many(d[5]), d[6].GetString())
+    }
+    found.Rev()
+  }
+}
+
+/// What each method of a compile owes, and what became of it at each call.
+internal sealed class Debts
+{
+  manager : ManagerClass;
+  owed : SCG.Dictionary[MethodBuilder, SCG.List[Debt]] = SCG.Dictionary();
+  libraries : SCG.Dictionary[IMethod, list[Debt]] = SCG.Dictionary();
+  /// What was looked at in a method already: an assumption, or a call with what it was asked for.
+  looked : SCG.HashSet[MethodBuilder * string] = SCG.HashSet();
+  /// The calls that were followed (or are never made).
+  public Came : SCG.HashSet[object] = SCG.HashSet(SCG.ReferenceEqualityComparer.Instance);
+  /// Why the build stops.
+  public Failed : SCG.List[Location * string] = SCG.List();
+  /// The methods that got a new one since they were last taken.
+  public News : SCG.Queue[MethodBuilder] = SCG.Queue();
+
+  public this(manager : ManagerClass) { this.manager = manager }
+
+  public Of(m : IMethod) : list[Debt]
+  {
+    match (m)
+    {
+      | null => []
+      | b is MethodBuilder => mutable own; if (owed.TryGetValue(b, out own)) NList.FromArray(own.ToArray()) else []
+      | _ =>
+        mutable known;
+        unless (libraries.TryGetValue(m, out known))
+        {
+          known = match (MethodSummary.Of(manager, m, Debt.Kind)) { | null => [] | text => Debt.Read(text) };
+          libraries[m] = known
+        }
+        known
+    }
+  }
+  public Owing : SCG.List[MethodBuilder] { get { SCG.List(owed.Keys) } }
+
+  public IsNew(by : MethodBuilder, key : string) : bool { !looked.Contains((by, key)) }
+  /// (once the whole method was followed)
+  public Look(by : MethodBuilder, keys : SCG.HashSet[string]) : void { foreach (key in keys) _ = looked.Add((by, key)) }
+
+  public Add(by : MethodBuilder, debt : Debt) : void
+  {
+    mutable own;
+    unless (owed.TryGetValue(by, out own)) { own = SCG.List(); owed[by] = own }
+    unless (own.Exists(debt.Same)) { own.Add(debt); unless (News.Contains(by)) News.Enqueue(by) }
+  }
+
+  public Fail(at : Location, text : string) : void { unless (Failed.Exists((a, t) => a.Equals(at) && t == text)) Failed.Add((at, text)) }
+
+  /// Why a method cannot ask anything of its callers, or null.
+  public Silent(m : MethodBuilder) : string
+  {
+    def shown = m.Name;
+    if (m.HasAsyncBody) "`" + shown + "' is async: its code goes on after the call"
+    else if (m.IsStatic && m.Name == "Main") "the program starts there"
+    else if (m.Name.StartsWith("_N_")) "the compiler makes this code of an async method or of a file's own code"
+    else if (manager.UserData.Contains("Nemerle.LateAssumption")) "it comes from a macro, and calls of `" + shown + "' may have been read before it"
+    else if (m.GetParameters().IsEmpty) (if (m.IsConstructor) "its constructor" else "`" + shown + "'") + " is given nothing that could show it"
+    else if (m.Attributes %&& NemerleModifiers.Override || !m.InheritedContractMethods.IsEmpty) "`" + shown + "' can be called by the name of what it overrides or implements, which does not ask for it"
+    else if (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) "a property asks nothing of the code that uses it"
+    else if (m.Name == "op_Implicit" || m.Name == "op_Explicit") "a conversion asks nothing of the code that uses it"
+    else null
+  }
+
+  /// Says in the DLL what each method asks, and keeps compilers that do not read it from calling the method: other
+  /// languages use a method written for them that calls it safely.
+  public Publish() : void
+  {
+    mutable any = false;
+    foreach (m when !m.IsPrivate && !m.SkipEmiting in Owing)
+    {
+      any = true;
+      MethodSummary.Put(manager, m, Debt.Kind, Debt.Write(Of(m)));
+      match (manager.CoreEnv.LookupType(["System", "Runtime", "CompilerServices", "CompilerFeatureRequiredAttribute"]))
+      {
+        | Some(marker) => manager.Hierarchy.ClrEmitter.SetAttribute(m.GetMethodBase(), manager.AttributeCompiler.MakeEmittedAttribute(marker.SystemType, "NemerleAssumptions"))
+        | _ => when (m.IsPublic && m.DeclaringType.IsExternallyAccessible && manager.Options.TargetIsLibrary)
+                 Message.Error(m.Location, "this target cannot keep other languages from calling `" + m.Name + "', which assumes something of its callers; use a target with CompilerFeatureRequiredAttribute")
+      }
+    }
+    when (any) MethodSummary.Put(manager, null, Debt.Kind, "1")
+  }
+
+  /// Whether a library this compile uses asks something of its callers: every call is then read, and proved.
+  public static Referenced(manager : ManagerClass) : bool
+  {
+    manager.ReferencedAssemblies.Exists(library =>
+      library.Assembly.GetReferencedAssemblies().:Exists(name => name.Name == "Nemerle")
+      && try library.Assembly.GetCustomAttributesData().:Exists(attribute =>
+        {
+          def found = SCG.List();
+          when ((attribute.AttributeType.FullName ?? "").Replace('+', '.') == MethodSummary.AttributeName && attribute.ConstructorArguments.Count == 1)
+            MethodSummary.Parse(attribute.ConstructorArguments[0].Value :> string, found);
+          found.Exists((kind, _) => kind == Debt.Kind)
+        }) catch { | _ is System.Exception => false })
+  }
+
+  /// Where a body names each method: the calls, and the places that do something else with it.
+  public static Uses(body : TExpr) : SCG.List[IMethod * TExpr * bool]
+  {
+    def found = SCG.List();
+    def heads = SCG.HashSet.[object](SCG.ReferenceEqualityComparer.Instance);
+    ExprWalker().Walk(body, info => match (info.Node)
+    {
+      | _ is Nemerle.Compiler.Parsetree.PExpr => info.Skip()
+      // (what a claim calls is not run)
+      | TExpr.MacroEnvelope as e when TypedProofExport.ClaimMark(e) != null => info.Skip()
+      | TExpr.Call(func, _, _) as e =>
+        def head = TypedProofExport.Plain(func);
+        match (Method(head)) { | null => () | m => _ = heads.Add(head); found.Add((m, e, true)) }
+      | e is TExpr => match (Method(e)) { | null => () | m => unless (heads.Contains(e)) found.Add((m, e, false)) }
+      | _ => ()
+    });
+    found
+  }
+  static Method(e : TExpr) : IMethod
+  {
+    | TExpr.StaticRef(_, m is IMethod, _) => m
+    | TExpr.MethodRef(_, m, _, _) => m
+    | TExpr.Base(m) => m
+    | _ => null
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`fact { e }', `property { e }' and `assume { e }': what each proves, what each rejects (and where the error is), and that
+"""`fact { e }', `property { e }', `assume { e }' and `goal { e }': what each proves, what each rejects (and where the error is), and that
 the words stay ordinary names everywhere else. A claim is checked in a plain compile, without -prove."""
 
 import argparse
@@ -92,6 +92,9 @@ module M
 '''
 DOTTED = 'sealed class C { public mutable N : int; }\nmodule E { public Plus(this x : int, y : int) : int { x + y } }\nChange(c : C) : int { c.N = 5; 1 }\n'
 DIVIDE = 'D(a : int, b : int) : int { a / b }\nR(a : int, b : int) : int { a % b }\n'
+IMP = 'using Nemerle.Imperative;\n'
+ID = 'private Id(n : int) : int { int.Parse(n.ToString()) }\n'
+DIV = 'Div(a : int, b : int) : int {\n  assume { b > 0 }\n  fact { b >= 1 }\n  a / b\n}\n'
 CASES = [
     # property: every value of its names
     ('property-code', DOUBLE + 'property { Double(x) == 2 * x }\n' + RUN, None),
@@ -114,9 +117,9 @@ CASES = [
     ('fact-loop', 'F(n : int) : int {\n  mutable i = 0;\n  fact { i >= 0 }\n  while (i < n) { i = i + 1 }\n  i\n}\n' + RUN, None),
     ('fact-undefined-name', 'F(n : int) : int { fact { q > 0 } n }\n' + RUN, ["`q' is defined here"]),
     ('fact-in-lambda', 'F(n : int) : int { def g(k) { fact { k > 0 } k } g(n) }\n' + RUN, ['cannot prove']),
-    # assume: tested; kept only while nothing contradicts it
+    # assume: false for some input, or not decided
     ('assume-false', DOUBLE + 'assume { Double(x) < 100 }\n' + RUN, ['main.n:3:', 'the assumption', 'x = 100']),
-    ('assume-open', 'F(a : int, b : int) : int requires a > 0 && a < 1000 && b > 0 && b < 1000 { def c = a * b; assume { c != 999983 } c }\n' + RUN, 'any'),
+    ('assume-open', 'F(a : int, b : int) : int requires a > 0 && a < 1000 && b > 0 && b < 1000 { def c = a * b; assume { c != 999983 } c }\n' + RUN, None),
     ('property-and', SUM + 'property { Sum(x) >= 0 && Sum(x) >= 0 - 1 }\n' + RUN, None),
     # what must never be accepted
     ('no-endless-self', 'Bad(n : int) : int { Bad(n) + 1 }\nproperty { Bad(x) == 0 }\n' + RUN, ['main.n:2:', 'can never be evaluated']),
@@ -355,8 +358,8 @@ CASES = [
     ('object-ctor', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public this(n : int) { b = if (n < 0) 0 else n; fact { b >= 0 } }\n}\n\nmodule M { Main() : void { WriteLine(A(4).b) } }\n', None),
     ('object-autoprop', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A { public L : int { get; set; }\n public F() : void { L = 5; fact { L == 5 } WriteLine(L) } }\nmodule M { Main() : void { A().F() } }\n', None),
     ('object-property', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { property { x >= 0 || x < 0 } x }\n}\n\nmodule M { Main() : void { WriteLine(1) } }\n', None),
-    ('object-assume', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { Clear(); assume { b < 5 } b }\n Clear() : void { b = 0; WriteLine("c") }\n}\n\nmodule M { Main() : void { WriteLine(A().F(1)) } }\n', None),
-    ('object-assumeuse', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F() : int { Clear(); assume { b < 5 } fact { b < 9 } b }\n Clear() : void { b = 0; WriteLine("c") }\n}\n\nmodule M { Main() : void { WriteLine(A().F()) } }\n', None),
+    ('object-assume', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { Clear(); assume { b < 5 } b }\n Clear() : void { b = 0; WriteLine("c") }\n}\n\nmodule M { Main() : void { WriteLine(A().F(1)) } }\n', ['cannot prove the assumption `b < 5\'', 'no caller can be asked']),
+    ('object-assumeuse', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F() : int { Clear(); assume { b < 5 } fact { b < 9 } b }\n Clear() : void { b = 0; WriteLine("c") }\n}\n\nmodule M { Main() : void { WriteLine(A().F()) } }\n', ['cannot prove the assumption `b < 5\'', 'no caller can be asked']),
     ('object-lambda', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { def f = (y : int) => { if (y > 3) { fact { y > 2 } y } else 0 }; f(x) }\n}\n\nmodule M { Main() : void { WriteLine(A().F(4)) } }\n', None),
     ('object-staticlambda', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public static F(x : int) : int { def f = (y : int) => { if (y > 3) { fact { y > 2 } y } else 0 }; f(x) }\n}\n\nmodule M { Main() : void { WriteLine(A.F(4)) } }\n', None),
     ('object-inherited', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A { protected mutable b : int; fact { b >= 0 } public Set(n : int) : void { when (n > 0) b = n } }\npublic class B : A { public Get() : int { fact { b >= 0 } b } }\nmodule M { Main() : void { WriteLine(B().Get()) } }\n', None),
@@ -393,7 +396,7 @@ CASES = [
     ('object-no-otherwrite', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(o : A) : void { b = 5; fact { b == 5 } o.b = 1 }\n}\n\nmodule M { Main() : void { { def a = A(); a.F(a) } } }\n', ['the fact']),
     ('object-no-byref', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n static R(x : ref int) : void { x = -4 }\n public F() : int { mutable m = 1; fact { m > 0 } R(ref m); m }\n}\n\nmodule M { Main() : void { WriteLine(A().F()) } }\n', ['the fact']),
     ('object-no-byrefcatch', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n static R(x : ref int) : void { x = -4; throw System.Exception() }\n public F() : int { mutable m = 1; try { fact { m > 0 } R(ref m); } catch { | _ is System.Exception => fact { m > 0 } } m }\n}\n\nmodule M { Main() : void { WriteLine(A().F()) } }\n', ['the fact']),
-    ('object-no-assumefalse', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { assume { x < 5 } x }\n}\n\nmodule M { Main() : void { WriteLine(A().F(7)) } }\n', ['the assumption']),
+    ('object-no-assumefalse', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { assume { x < 5 } x }\n}\n\nmodule M { Main() : void { WriteLine(A().F(7)) } }\n', ['this call breaks `x < 5\'']),
     ('object-no-overflow', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { fact { x + 1 > x } x }\n}\n\nmodule M { Main() : void { WriteLine(1) } }\n', ['the fact']),
     ('object-no-afterthrow', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic class A {\n public mutable b : int; mutable c : int;\n public F(x : int) : int { try { b = 1; WriteLine(x); b = 2; } catch { | _ is System.Exception => () } fact { b == 2 } b }\n}\n\nmodule M { Main() : void { WriteLine(1) } }\n', ['the fact']),
     ('object-no-struct', 'using Nemerle.Assertions;\nusing Nemerle.Imperative;\nusing System.Console;\npublic struct P { public mutable x : int; public F() : void { x = 5; Z(); fact { x == 5 } } Z() : void { x = 1 } }\nmodule M { Main() : void { { mutable p = P(); p.F() } } }\n', ['the fact']),
@@ -625,6 +628,74 @@ CASES = [
     ('file-fact-false', 'mutable total : int = 5;\nfact { total >= 0 }\nAdd(n : int) : void {\n  total = n\n}\n' + RUN, ['main.n:4:', 'may break the fact']),
     ('file-fact-start', 'mutable total : int = 0 - 5;\nfact { total >= 0 }\n' + RUN, ['may break the fact']),
     ('file-fact-top-level', 'mutable total : int = 5;\nfact { total >= 0 }\nLook() : void { System.Console.WriteLine(total) }\ntotal = 0 - 1;\nLook();\ntotal = 2;\n' + RUN, ['main.n:4:', 'may break the fact']),
+    # assume: used at once, owed by every call; goal: where a block ends, never used; a file's variables in a method
+    ('owe-paid', DIV + '_ = Div(6, 3);\n' + RUN, None),
+    ('owe-broken', DIV + '_ = Div(6, 0);\n' + RUN, ['main.n:6:', "this call breaks `b > 0'", 'line 2']),
+    ('owe-guarded', IMP + DIV + 'Go(n : int) : void { when (n > 5) _ = Div(1, n) }\nGo(3);\n' + RUN, None),
+    ('owe-passed', DIV + 'Go(n : int) : int { Div(1, n) }\n_ = Go(3);\n' + RUN, None),
+    ('owe-passed-broken', DIV + 'Go(n : int) : int { Div(1, n) }\n_ = Go(-3);\n' + RUN, ['main.n:7:', 'breaks', "in `Go' at line 6"]),
+    ('owe-unknown', IMP + ID + DIV + '_ = Div(1, Id(4));\n' + RUN, ['main.n:8:', 'does not show', 'the program starts there']),
+    ('owe-checked', IMP + ID + DIV + 'def k = Id(4);\nwhen (k > 0) _ = Div(1, k);\n' + RUN, None),
+    ('owe-nothing', ID + 'F() : int { def c = Id(2); assume { c > 0 } c }\n_ = F();\n' + RUN, ['main.n:2:', "cannot prove the assumption `c > 0'", 'given nothing']),
+    ('owe-local', ID + 'F(n : int) : int { def c = Id(2); assume { c > 0 } c + n - n }\n_ = F(1);\n' + RUN, ['main.n:2:', 'says anything about it']),
+    ('owe-computed', 'F(a : int, b : int) : int { def c = a / 2 + b; assume { c > 10 } c }\n_ = F(20, 1);\n' + RUN, None),
+    ('owe-computed-broken', 'F(a : int, b : int) : int { def c = a / 2 + b; assume { c > 10 } c }\n_ = F(20, 0);\n' + RUN, ['main.n:2:', 'breaks']),
+    ('owe-path', 'F(a : int, b : int) : int { if (a > 0) { assume { b > 0 } b } else 0 }\n_ = F(0, -5);\n_ = F(1, 5);\n' + RUN, None),
+    ('owe-path-broken', 'F(a : int, b : int) : int { if (a > 0) { assume { b > 0 } b } else 0 }\n_ = F(1, -5);\n' + RUN, ['main.n:2:', 'breaks']),
+    ('owe-value', DIV + 'def f = Div;\n_ = f(1, 2);\n' + RUN, ['main.n:6:', 'used as a value']),
+    ('owe-lambda', IMP + DIV + 'def f = x => if (x > 0) Div(1, x) else 0;\n_ = f(2);\n' + RUN, None),
+    ('owe-lambda-broken', IMP + DIV + 'def f = (x : int) => Div(1, x);\n_ = f(2);\n' + RUN, ['main.n:7:', 'does not show']),
+    ('owe-self', 'Down(n : int, k : int) : int { assume { k > 0 } if (n <= 0) k else Down(n - 1, k) }\n_ = Down(5, 1);\n' + RUN, None),
+    ('owe-self-broken', 'Down(n : int, k : int) : int { assume { k > 0 } if (n <= 0) k else Down(n - 1, k - 1) }\n_ = Down(5, 1);\n' + RUN, ['main.n:1:']),
+    ('owe-mutual', 'A(n : int, k : int) : int { assume { k > 0 } if (n <= 0) k else B(n - 1, k) }\nB(n : int, k : int) : int { if (n <= 0) 0 else A(n - 1, k) }\n_ = B(5, 1);\n' + RUN, None),
+    ('owe-mutual-broken', 'A(n : int, k : int) : int { assume { k > 0 } if (n <= 0) k else B(n - 1, k) }\nB(n : int, k : int) : int { if (n <= 0) 0 else A(n - 1, k) }\n_ = B(5, 0);\n' + RUN, ['main.n:3:', 'breaks']),
+    ('owe-loop', IMP + DIV + 'mutable s = 0;\nfor (mutable i = 1; i < 5; i++) s += Div(10, i);\n' + RUN, None),
+    ('owe-loop-broken', IMP + DIV + 'mutable s = 0;\nfor (mutable i = 0; i < 5; i++) s += Div(10, i);\n' + RUN, ['main.n:8:']),
+    ('owe-ctor', 'class P { public N : int; public this(n : int) { assume { n > 0 } N = n } }\n_ = P(3);\n' + RUN, None),
+    ('owe-ctor-broken', 'class P { public N : int; public this(n : int) { assume { n > 0 } N = n } }\n_ = P(0);\n' + RUN, ['main.n:2:', 'breaks']),
+    ('owe-base', 'class P { public N : int; public this(n : int) { assume { n > 0 } N = n } }\nclass Q : P { public this() { base(1) } }\n_ = Q();\n' + RUN, None),
+    ('owe-base-broken', 'class P { public N : int; public this(n : int) { assume { n > 0 } N = n } }\nclass Q : P { public this() { base(0) } }\n_ = Q();\n' + RUN, ['main.n:2:', 'breaks']),
+    ('owe-init', 'class P { public N : int; public this(n : int) { assume { n > 0 } N = n } }\nclass Q { public p : P = P(1); }\n_ = Q();\n' + RUN, None),
+    ('owe-init-broken', 'class P { public N : int; public this(n : int) { assume { n > 0 } N = n } }\nclass Q { public p : P = P(0); }\n_ = Q();\n' + RUN, ['main.n:2:']),
+    ('owe-virtual', 'class P { public virtual F(n : int) : int { n } }\nclass Q : P { public override F(n : int) : int { assume { n > 0 } n } }\n_ = Q().F(1);\n' + RUN, ['main.n:2:', 'overrides or implements']),
+    ('owe-method', 'class P { public F(n : int) : int { assume { n > 0 } n } }\n_ = P().F(1);\n' + RUN, None),
+    ('owe-method-broken', 'class P { public F(n : int) : int { assume { n > 0 } n } }\n_ = P().F(-1);\n' + RUN, ['main.n:2:', 'breaks']),
+    ('owe-array', 'F(a : array[int]) : int { assume { a != null && a.Length > 0 } a[0] }\n_ = F(array[1, 2]);\n' + RUN, None),
+    ('owe-array-broken', 'F(a : array[int]) : int { assume { a != null && a.Length > 0 } a[0] }\n_ = F(array(0));\n' + RUN, ['main.n:2:']),
+    ('owe-after', 'F(n : int) : int { assume { n > 0 } n }\nG(n : int) : int { def r = F(n); if (n > 0) r else 0 }\n_ = G(-1);\n' + RUN, ['main.n:3:', 'breaks']),
+    ('owe-property', IMP + 'F(n : int) : int { assume { n > 0 } n }\nproperty { F(x) > 0 }\n' + RUN, None),
+    ('owe-throws', IMP + 'F(n : int) : int { assume { n > 0 } n }\nG(n : int) : int { when (n <= 0) throw System.Exception("n"); F(n) }\n_ = G(1);\n' + RUN, None),
+    ('assume-later', 'G(n : int) : int { if (n < 3) 3 else n }\nassume { G(x) >= 0 }\nproperty { G(x) >= 3 }\n' + RUN, None),
+    ('assume-unread', ID + 'assume { Id(x) >= 0 }\nH(n : int) : int { def g = Id(n); fact { g >= 0 } g }\n' + RUN, ['main.n:2:', 'cannot prove the assumption']),
+    ('assume-circle', ID + 'assume { Id(x) >= 0 }\nassume { Id(x) >= 0 }\n' + RUN, ['main.n:2:', 'main.n:3:']),
+    ('goal-end', IMP + 'F(n : int) : int {\n  mutable k = -5;\n  goal { k >= 0 }\n  k = if (n > 0) n else 0;\n  k\n}\n' + RUN, None),
+    ('goal-missed', IMP + 'F(n : int) : int {\n  mutable k = 0;\n  goal { k >= 0 }\n  k = n;\n  k\n}\n' + RUN, ['main.n:4:', 'does not reach the goal', 'n = -']),
+    ('goal-return', IMP + 'F(n : int) : int {\n  mutable k = -5;\n  goal { k >= 0 }\n  when (n > 3) return 1;\n  k = 2;\n  k\n}\n' + RUN, ['main.n:4:', 'does not reach the goal']),
+    ('goal-throw', IMP + 'F(n : int) : int {\n  mutable k = -5;\n  goal { k >= 0 }\n  when (n > 3) throw System.Exception("a");\n  k = 2;\n  k\n}\n' + RUN, None),
+    ('goal-round', IMP + 'F(n : int) : int {\n  mutable s = 0;\n  for (mutable i = 0; i < n; i++) {\n    goal { s >= 0 }\n    s = s - 1;\n    s = 7\n  }\n  s\n}\n' + RUN, None),
+    ('goal-unused', IMP + 'F(n : int) : int {\n  goal { n > 0 }\n  fact { n > 0 }\n  n\n}\n' + RUN, ['main.n:4:', 'cannot prove the fact']),
+    ('shared-write', IMP + 'mutable t : int = 0;\nF() : void { t = 3; fact { t == 3 } }\nF();\n' + RUN, None),
+    ('shared-other', IMP + 'mutable t : int = 0;\nmutable u : int = 0;\nG() : void { u = 9 }\nF() : void { t = 3; G(); fact { t == 3 } }\nF();\n' + RUN, None),
+    ('shared-called', IMP + 'mutable t : int = 0;\nG() : void { t = 9 }\nF() : void { t = 3; G(); fact { t == 3 } }\nF();\n' + RUN, ['main.n:4:', 'fact']),
+    ('shared-lambda', IMP + 'mutable t : int = 0;\nF() : void { t = 3; def g() : void { t = 5 } g(); fact { t == 3 } }\nF();\n' + RUN, ['main.n:3:', 'fact']),
+    ('shared-standing', IMP + 'mutable t : int = 0;\nF() : void { t = 3; fact { t == 3 }\n t = 4 }\nF();\n' + RUN, ['main.n:4:', 'may break']),
+    ('shared-ref', IMP + 'mutable t : int = 0;\nR(x : ref int) : void { x = 9 }\nF() : void { t = 3; R(ref t); fact { t == 3 } }\nF();\n' + RUN, ['main.n:4:', 'fact']),
+    ('shared-loop', IMP + 'mutable t : int = 0;\nF(n : int) : void { t = 3; for (mutable i = 0; i < n; i++) t = i; fact { t == 3 } }\nF(1);\n' + RUN, ['main.n:3:', 'fact']),
+    ('shared-loop-other', IMP + 'mutable t : int = 0;\nF(n : int) : void { t = 3; mutable s = 0; for (mutable i = 0; i < n; i++) s = i; fact { t == 3 } }\nF(1);\n' + RUN, None),
+    ('shared-given', IMP + 'mutable t : int = 0;\nCall(f : void -> void) : void { f() }\nF() : void { t = 3; Call(() => t = 4); fact { t == 3 } }\nF();\n' + RUN, ['main.n:4:', 'fact']),
+    ('shared-unknown', IMP + 'mutable t : int = 0;\nF() : void { fact { t >= 0 } }\nF();\n' + RUN, ['main.n:3:', 'cannot prove']),
+    ('shared-thread', IMP + 'using System.Threading;\nmutable t : int = 0;\nF() : void { t = 3; System.Console.Write(""); fact { t == 3 } }\nG() : void { t = 5 }\ndef w = Thread(G); w.Start(); F(); w.Join();\n' + RUN, ['logic race', 'line 4']),
+    ('shared-other-type', IMP + 'class S { public static mutable N : int = 4; }\nF() : void { S.N = 2; fact { S.N == 2 } }\nF();\n' + RUN, None),
+    ('shared-first-use', IMP + 'class S { public static mutable N : int = Go(); static Go() : int { T.V = 9; 1 } }\nclass T { public static mutable V : int; }\nF() : void { T.V = 2; def a = S.N; fact { T.V == 2 || a > 9 } }\nF();\n' + RUN, ['main.n:4:', 'fact']),
+    ('first-use-object', IMP + 'class O { public mutable V : int; public static mutable It : O = O(); }\nclass S { public static mutable N : int = Go(); static Go() : int { O.It.V = 9; 1 } }\nF(o : O) : void { when (o != null) { o.V = 2; def a = S.N; fact { o.V == 2 || a > 9 } } }\nF(O.It);\n' + RUN, ['main.n:4:', 'fact']),
+    ('first-use-array', IMP + 'class O { public static It : array[int] = array(3); }\nclass S { public static mutable N : int = Go(); static Go() : int { O.It[0] = 9; 1 } }\nF(o : array[int]) : void { when (o != null && o.Length > 2) { o[0] = 2; def a = S.N; fact { o[0] == 2 || a > 9 } } }\nF(O.It);\n' + RUN, ['main.n:4:', 'fact']),
+    ('fact-top-nested', IMP + 'mutable t : int = 1;\nwhen (t > 0) { t = 5; fact { t == 5 } }\n' + RUN, None),
+    ('goal-file', 'mutable total : int = -1;\ngoal { total == 4 }\ntotal = 4;\n' + RUN, None),
+    ('goal-file-missed', 'mutable total : int = -1;\ngoal { total == 4 }\ntotal = 5;\n' + RUN, ['main.n:2:', 'goal']),
+    ('goal-general', 'G(n : int) : int { if (n < 3) 3 else n }\ngoal { G(x) >= 3 }\n' + RUN, None),
+    ('goal-general-unused', ID + 'goal { Id(x) >= 0 }\nH(n : int) : int { def g = Id(n); fact { g >= 0 } g }\n' + RUN, ['main.n:2:', 'cannot prove the goal']),
+    ('goal-not-run', 'goal { 10 / x == 10 / x || x == 0 }\n' + RUN, 'any'),
+    ('goal-is-name', 'goal(n : int) : int { n }\ndef assume = goal(3);\nif (assume == 3) System.Console.WriteLine("ran") else ();\n', None),
     # the words are names everywhere else
     ('words-are-names', 'fact(n : int) : int { if (n <= 1) 1 else n * fact(n - 1) }\nproperty(s : string) : string { s }\n'
      'Run() : void { def assume = 1; def fact2 = fact(5); System.Console.WriteLine(if (fact2 + assume == 121) property("ran") else "no") }\nRun();\n', None),
@@ -749,10 +820,39 @@ d, code, out = build('no-unchecked-ensures', 'using Nemerle.Imperative;\nusing N
                      '-prove:' + str(work / 'unchecked-out'))
 check('no-unchecked-ensures', code != 0 and 'cannot prove that `W\' ensures `value > n\': it is false for n = 2147483647' in out, out)
 
-# a proof that rests on an assumption says so
-d, code, out = build('assuming', 'G(n : int) : int { int.Parse(n.ToString()) }\nassume { G(x) >= 0 }\nH(n : int) : int { def g = G(n); fact { g >= 0 } g }\n' + RUN, '-prove:' + str(work / 'assuming-out'))
+# a proof that rests on an assumption says so, and that every call shows it
+d, code, out = build('assuming', DIV + '_ = Div(6, 3);\n' + RUN, '-prove:' + str(work / 'assuming-out'))
 text = (work / 'assuming-out' / 'proof.txt').read_text() if (work / 'assuming-out' / 'proof.txt').exists() else ''
-check('assuming', code == 0 and 'assuming `G(x) >= 0\' (line 2)' in text, out + text[-800:])
+check('assuming', code == 0 and 'every call here shows `b > 0\' (assumed at line 2) first' in text, out + text[-800:])
+
+# a library's assumptions are owed by the programs that call it, also by one that claims nothing; other languages must
+# use a method made for them
+d = work / 'owing'; d.mkdir()
+(d / 'ops.n').write_text('''public module Ops
+{
+  public Div(a : int, b : int) : int { assume { b > 0 } a / b }
+  public Safe(a : int, b : int) : int { if (b > 0) Div(a, b) else 0 }
+  public Deep(a : int, b : int) : int { Div(a, b - 1) }
+}
+''')
+r = subprocess.run(['dotnet', str(tc / 'ncc.exe'), str(d / 'ops.n'), '-t:library', '-out:' + str(d / 'ops.dll'), '-target-references:' + str(tc / 'references'), '-no-color'],
+                   capture_output=True, text=True, timeout=300, cwd=d)
+check('owing-library', r.returncode == 0, r.stdout + r.stderr)
+check('owing-library: no paths of this computer', str(work).encode() not in (d / 'ops.dll').read_bytes())
+for name, body, says in [('good', '_ = Ops.Div(4, 2); _ = Ops.Deep(4, 2)', None), ('broken', '_ = Ops.Div(4, 0)', 'breaks `b > 0\''),
+                         ('deep', '_ = Ops.Deep(4, 1)', 'in `Deep\' at line 5'), ('safe', '_ = Ops.Safe(4, 0)', None), ('value', 'def f = Ops.Div; _ = f(1, 2)', 'used as a value')]:
+    _, code, out = build('owing-' + name, 'using ops;\nmodule M { public Main() : void {\n' + body + '; System.Console.WriteLine("ran") } }\n', '-r:' + str(d / 'ops.dll'))
+    check('owing-' + name, code == 0 if says is None else code != 0 and 'main.n:3:' in out and says in out, out)
+csc = None
+for line in subprocess.run(['dotnet', '--list-sdks'], capture_output=True, text=True).stdout.splitlines():
+    version, root = line.split(' ', 1)
+    candidate = pathlib.Path(root.strip('[]')) / version / 'Roslyn' / 'bincore' / 'csc.dll'
+    csc = candidate if candidate.exists() else csc
+for call, allowed in (('Div', False), ('Deep', False), ('Safe', True)):
+    (d / 'use.cs').write_text('public static class Use { public static void Main() { System.Console.WriteLine(ops.Ops.' + call + '(4, 2)); } }\n')
+    r = subprocess.run(['dotnet', str(csc), '-nologo', '-target:exe', '-out:' + str(d / 'use.dll'), *['-r:' + str(x) for x in sorted((tc / 'references').glob('*.dll'))],
+                        '-r:' + str(tc / 'Nemerle.dll'), '-r:' + str(d / 'ops.dll'), str(d / 'use.cs')], capture_output=True, text=True, timeout=120)
+    check('owing-csharp-' + call, r.returncode == 0 if allowed else r.returncode != 0 and 'NemerleAssumptions' in r.stdout, r.stdout + r.stderr)
 
 # the report: what a proof rests on, and Lean's agreement on the obligations
 d, code, out = build('report', 'using Nemerle.Imperative;\n' + SUM + DOUBLE + 'property { Sum(x) >= 0; Half(Double(x)) == x; Sum(10) == 55; (unchecked { x + 1 }) > x || x == 2147483647; (unchecked { (unchecked { x + 100 }) - 100 }) == x }\n' + RUN, '-prove:' + str(work / 'report-out'))

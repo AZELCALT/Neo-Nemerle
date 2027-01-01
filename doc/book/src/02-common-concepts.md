@@ -1565,7 +1565,7 @@ big
 
 ## Facts, properties and assumptions
 
-Three statements say something about the program that the compiler checks while it
+Four statements say something about the program that the compiler checks while it
 compiles. No option is needed, and `-prove:DIR` writes the proofs out.
 
 A `property` is about every value of the names nothing else defines. It is proved
@@ -1854,14 +1854,87 @@ names the writer, and an explicit `lock` around the operation settles it.
 At the top level of a file, a `fact` is about the file's variables in the same way, from
 the values they start with.
 
-An `assume` is a claim to test. One that some input breaks is an error; one that is
-neither broken nor proved is kept as a check when the program runs, and the report
-of every proof that uses it says `Proved, assuming`.
+In a method, a `fact` may speak of those variables too: it knows what the method wrote
+to them, and which calls can change them.
 
-A statement the prover cannot read is an error, never skipped. Each of the three may stand in a method, in a class or in a file. `fact`, `property` and `assume` stay ordinary names
+An `assume` is used from where it stands, and has to be shown before the build ends. Where
+the method's own code does not decide it, every call of the method must show it first:
+
+```nemerle
+using Nemerle.Imperative;
+
+Share(total : int, people : int) : int
+{
+  assume { people > 0 }
+  total / people
+}
+
+// (nothing here says what `people` is: the callers of `Each` are asked in its place)
+Each(people : int) : int { Share(100, people) }
+
+Read(text : string) : int
+{
+  def people = int.Parse(text);
+  if (people > 0) Each(people) else 0
+}
+
+foreach (n in [Each(4), Read("5"), Read("0")]) System.Console.WriteLine(n);
+```
+
+```text
+25
+20
+0
+```
+
+`Each(0)` would not compile: the message names the call, the assumption and the calls in
+between. When a caller cannot tell either, it passes the question on to its own callers,
+until one shows it. Where nobody is left to ask, the build stops: the program starts there,
+or the value comes from a file or a user. An ordinary check settles that, as `if (people > 0)`
+does in `Read`. An assumption is shown before the call it is for, so what follows from it is
+never used to show it.
+
+The callers show it from the numbers, conditions and lengths they give, and from what the
+method's code works out from those. A method that assumes something can be called, but not
+used as a value, and an override cannot ask for more than what it overrides. In a library
+the assumption is part of the method: programs written in Nemerle have to show it, and
+other languages cannot call the method. Give them one that checks and then calls it.
+
+An `assume` about every value of its names, as a `property` is, has no callers to ask. It is shown from the other
+claims, wherever they are written, and never from itself.
+
+A `goal` is what the code must reach. It may be broken on the way, and must hold where its
+block ends, on every way out of it but an exception:
+
+```nemerle
+using Nemerle.Imperative;
+
+Level(wanted : int) : int
+{
+  mutable level = -1;
+  goal { 0 <= level && level <= 10 }
+  level = wanted;
+  when (level < 0) level = 0;
+  when (level > 10) { level = 10; return level }
+  level
+}
+
+foreach (n in [-3, 4, 40]) System.Console.WriteLine(Level(n));
+```
+
+```text
+0
+4
+10
+```
+
+At the top level of a file with code of its own, a `goal` is about where that code ends. No proof uses a goal: use a
+`property` or a `fact` for something other claims should build on.
+
+A statement the prover cannot read is an error, never skipped. Each of the four may stand in a method, in a class or in a file. `fact`, `property`, `assume` and `goal` stay ordinary names
 everywhere else: `fact(5)` is a call.
 
-Without any of the three, the compiler still warns (`N10015`) where code always stops the program
+Without any of the four, the compiler still warns (`N10015`) where code always stops the program
 whenever it runs: an index outside its array, a member of `null`, a number that does not fit, a
 division by zero, a function that calls itself on every way through. It says nothing about code that
 only may stop, nor inside a `try` that handles exceptions; `-nowarn:10015` turns it off.

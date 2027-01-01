@@ -165,6 +165,9 @@ loops, exceptions and effect handlers. Pinned DLLs supply what was
 proved of their methods. The Lean file it also writes is an optional
 independent check.
 
+- **Assumptions about objects.** A caller shows an `assume` from the
+  numbers, conditions and lengths it passes, not yet from what it knows of
+  the fields of the objects it passes.
 - **Storage origins.** Export typed origins for local aliases, nested
   object paths, and arrays reached through those paths. Carry disjointness
   and invalidation through alias joins and calls.
