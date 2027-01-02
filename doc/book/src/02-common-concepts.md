@@ -1798,6 +1798,41 @@ Register.Enter(Names([1, 2]), 3);
 System.Console.WriteLine("entered");
 ```
 
+A loop that fills a list keeps what the claims after it need, and a fact inside a method is known to
+everyone who calls it:
+
+```nemerle
+sealed class Tags
+{
+  public All : list[string];
+  fact { All.ForAll(tag => tag != null) }
+  public this(all : list[string])
+  {
+    assume { all != null && all.ForAll(tag => tag != null) }
+    All = all
+  }
+  public Has(tag : string) : bool { All.Exists(known => known == tag) }
+  public Add(tag : string) : Tags { if (tag == null || Has(tag)) this else Tags(tag :: All) }
+  public Covers(other : Tags) : bool { other.All.ForAll(Has) }
+  public Join(other : Tags) : Tags
+  {
+    mutable result = this;
+    foreach (tag in other.All) result = result.Add(tag);
+    fact { result.Covers(this) }
+    result
+  }
+}
+module Labels
+{
+  public Merge(a : Tags, b : Tags) : void
+  {
+    when (a != null && b != null) { fact { a.Join(b).Covers(a) } }
+  }
+}
+Labels.Merge(Tags(["x"]), Tags(["y"]));
+System.Console.WriteLine("merged");
+```
+
 A fact knows which option of its variant a value is, and what that option holds:
 
 ```nemerle

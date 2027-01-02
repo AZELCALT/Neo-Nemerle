@@ -165,9 +165,18 @@ loops, exceptions and effect handlers. Pinned DLLs supply what was
 proved of their methods. The Lean file it also writes is an optional
 independent check.
 
-- **Assumptions about objects.** A caller shows an `assume` from the
-  numbers, conditions and lengths it passes, not yet from what it knows of
-  the fields of the objects it passes.
+- **Assumptions about objects.** A caller shows an `assume` from what it
+  passes, also about every element of a list. For an assumption read from a
+  DLL, and for the fields of an object a caller was itself given, it still
+  knows only numbers, conditions and lengths.
+- **Conditions in `Filter`.** What it keeps is known to come from the list
+  even when its condition cannot be read, but not when the condition compares
+  with `ReferenceEquals`; `==` is understood.
+- **Many claims about one list.** At most 12 questions about the same list
+  are kept open in a method; a true claim past that is refused ("it asks too
+  much of one list").
+- **Writes through another name of `this`.** After `def r = this; r.N = 2` the
+  new value is known; after a call that writes it, `r.Set(2)`, it is not.
 - **Storage origins.** Export typed origins for local aliases, nested
   object paths, and arrays reached through those paths. Carry disjointness
   and invalidation through alias joins and calls.

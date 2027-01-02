@@ -247,18 +247,67 @@ internal module ProofSolver
     def hypotheses = facts.Map((label, fact) => (label, fact)) + ProductBounds(facts, goal) + DivisionFacts(facts.Map((_, fact) => fact), goal)
                      + QuotientFacts(facts.Map((_, fact) => fact), goal) + WrapFacts(facts.Map((_, fact) => fact), goal)
                      + [("the opposite of the goal", ProofFact.Not(goal))];
+    def ahead = Search(operations);
+    // (a look at whether it is so at all costs little beside a proof that goes astray)
+    // (the more facts, the more of it goes into only carrying them)
+    ahead.Effort = if (effort == 0) 0 else if (effort >= 400000) effort * 8 else System.Math.Max(effort, System.Math.Min(800000L, 40L * hypotheses.Length));
+    def scout = Scout(ahead);
+    def tidy = hypotheses.Map((_, fact) => ahead.Tidy(fact)).ToArray();
+    // (and again from those alone, as long as it finds that fewer do)
+    def fewer(found : SCG.HashSet[int], rounds : int) : SCG.HashSet[int]
+    {
+      if (found == null || rounds == 0 || found.Count <= 4) found
+      else
+      {
+        def these = SCG.List(found); these.Sort();
+        def again = Search(operations);
+        again.Effort = ahead.Effort;
+        def next = Scout(again).Enough(Nemerle.Collections.NList.FromArray(these.ConvertAll(i => tidy[i]).ToArray()));
+        if (next == null || next.Count >= found.Count) found
+        else { def kept = SCG.HashSet(); foreach (i in next) _ = kept.Add(these[i]); fewer(kept, rounds - 1) }
+      }
+    }
+    def enough = fewer(scout.Enough(Nemerle.Collections.NList.FromArray(tidy)), 3);
+    // (with the range of each name they speak of: that is how the cases of it are looked at one by one)
+    def hypotheses = if (enough == null) hypotheses else
+    {
+      def all = hypotheses.ToArray();
+      def names = SCG.HashSet();
+      foreach (i in enough) names.UnionWith(ahead.NamesIn(all[i][1]));
+      mutable i = -1;
+      hypotheses.Filter((_, fact) => { i++; enough.Contains(i) || i == all.Length - 1 || fact is ProofFact.And(Compare, Compare) && { def its = ahead.NamesIn(fact); its.Count == 1 && its.IsSubsetOf(names) } })
+    };
     mutable state = Search(operations);
     state.Effort = effort;
-    mutable proved = state.Refute(hypotheses, [], [], [], [], steps, "");
+    state.Chosen = enough != null;
+    // (that it is so is known by now: only how is to be written down. By cases if that is short, which reads best; otherwise
+    // the way it was found, each rule of it looked at once more)
+    // (and where it found that nothing contradicts, the same numbers and conditions looked at by cases seldom say otherwise)
+    // (nor where it gave up over very many facts: the cases of those are more than can be looked at)
+    when (state.Chosen || scout.Open) state.Limit = 2000;
+    when (!state.Chosen && hypotheses.Length > 500) state.Limit = 200;
+    // (values that were tried in every fact: there is nothing to look for)
+    def met = scout.Values != null && operations.IsEmpty && hypotheses.ForAll((_, fact) => ahead.Holds(fact, scout.Values) is Some(true));
+    when (met) state.Met = scout.Values;
+    mutable proved = !met && state.Refute(hypotheses.Map((label, fact) => (label, state.Tidy(fact))), [], [], [], [], steps, "");
+    when (!proved && enough != null)
+    {
+      def last = Search(operations);
+      last.Effort = ahead.Effort;
+      def scout = Scout(last);
+      def those = hypotheses.Map((label, fact) => (label, last.Tidy(fact)));
+      steps.RemoveRange(1, steps.Count - 1);
+      proved = scout.Enough(those.Map((_, fact) => fact)) != null && scout.Shown(Search(operations), those, steps)
+    }
     // (with unknowns multiplied together: again, with facts multiplied by each other and squares at least 0)
     def hints = NonlinearHints(facts.Map((_, fact) => fact), goal);
-    when (!proved && !hints.IsEmpty)
+    when (!proved && !met && !hints.IsEmpty)
     {
       def again = SCG.List();
       again.Add(steps[0]);
       def retry = Search(operations);
       retry.Effort = effort;
-      when (retry.Refute(hypotheses + hints.Map((label, fact, _) => (label, fact)), [], [], [], [], again, ""))
+      when (retry.Refute((hypotheses + hints.Map((label, fact, _) => (label, fact))).Map((label, fact) => (label, retry.Tidy(fact))), [], [], [], [], again, ""))
       {
         steps.Clear(); steps.AddRange(again); state = retry; proved = true
       }
@@ -283,7 +332,7 @@ internal module ProofSolver
         }
       }
     }
-    def outcome = ProofOutcome(proved, steps);
+    def outcome = ProofOutcome(proved, steps.ConvertAll(Search.Unmarked));
     outcome.HasExample = real; outcome.Example = example;
     outcome
   }
@@ -668,6 +717,412 @@ internal module ProofSolver
     result
   }
 
+  /// Looks ahead for `Search': which of the facts are enough, or values for which all of them hold. It remembers each dead
+  /// end as a rule, so it meets none twice, which a proof by cases does. Nothing rests on the search: what it says is enough is
+  /// proved by `Search' from those facts alone, or each rule is looked at again (`Shown'), and the values it gives are tried in every fact.
+  sealed class Scout
+  {
+    state : Search;
+    public this(state : Search) { this.state = state }
+
+    // ---- the facts as rules: each condition has a number, and the negative one is its opposite
+
+    count_ : SCG.List[Bound] = SCG.List.[Bound]([null]);
+    parts : SCG.List[int * int] = SCG.List.[int * int]([(0, 0)]);
+    rules : SCG.List[array[int]] = SCG.List();
+    gates : SCG.Dictionary[int * int, int] = SCG.Dictionary();
+    others : SCG.Dictionary[int, int] = SCG.Dictionary();
+    sums : SCG.SortedDictionary[string, SCG.SortedDictionary[BigInteger, int]] = SCG.SortedDictionary(System.StringComparer.Ordinal);
+    seen : SCG.Dictionary[ProofFact, int] = SCG.Dictionary.[ProofFact, int](SCG.ReferenceEqualityComparer.Instance);
+    mutable always : int;
+    /// Whether some condition is only a name here (it speaks of every element, say): values then show nothing.
+    mutable blind : bool;
+
+    Fresh(bound : Bound, a : int, b : int) : int { count_.Add(bound); parts.Add((a, b)); count_.Count - 1 }
+    Always : int { get { when (always == 0) { always = Fresh(null, 0, 0); rules.Add(array[always]) } always } }
+    Both(a : int, b : int) : int
+    {
+      mutable known;
+      def key = if (a < b) (a, b) else (b, a);
+      if (a == b) a else if (a == -b) -Always else if (gates.TryGetValue(key, out known)) known
+      else
+      {
+        def g = Fresh(null, a, b);
+        gates[key] = g;
+        rules.Add(array[-g, a]); rules.Add(array[-g, b]); rules.Add(array[g, -a, -b]);
+        g
+      }
+    }
+    Other(fact : ProofFact) : int
+    {
+      def id = state.IdOf(fact);
+      blind = true;
+      mutable known;
+      unless (others.TryGetValue(System.Math.Abs(id), out known)) { known = Fresh(null, 0, 0); others[System.Math.Abs(id)] = known }
+      if (id < 0) -known else known
+    }
+    Bounded(bound : Bound) : int
+    {
+      if (bound.Empty) { if (bound.Limit.Sign >= 0) Always else -Always }
+      else
+      {
+        mutable up = true;
+        foreach (pair in bound.Coefficients) { up = pair.Value.Sign > 0; break }
+        def bound = if (up) bound else Opposite(bound);
+        mutable limits;
+        unless (sums.TryGetValue(bound.Sum, out limits)) { limits = SCG.SortedDictionary(); sums[bound.Sum] = limits }
+        mutable known;
+        unless (limits.TryGetValue(bound.Limit, out known)) { known = Fresh(bound, 0, 0); limits[bound.Limit] = known }
+        if (up) known else -known
+      }
+    }
+    /// What holds of whole numbers when the bound does not.
+    static Opposite(bound : Bound) : Bound
+    {
+      def turned = SCG.SortedDictionary(System.StringComparer.Ordinal);
+      foreach (pair in bound.Coefficients) turned[pair.Key] = -pair.Value;
+      Bound(turned, -bound.Limit - BigInteger.One, bound.Why, [])
+    }
+    Number(fact : ProofFact) : int
+    {
+      mutable known;
+      if (seen.TryGetValue(fact, out known)) known
+      else
+      {
+        def n = match (fact)
+        {
+          | Truth(v) => if (v) Always else -Always
+          | Not(a) => -Number(a)
+          | And(a, b) => Both(Number(a), Number(b))
+          | Or(a, b) => -Both(-Number(a), -Number(b))
+          | Compare(_, a, b) when Search.FindWrite(a) != null || Search.FindWrite(b) != null => Other(fact)
+          | Compare("!=", a, b) => -Number(ProofFact.Compare("==", a, b))
+          | Compare("==", a, b) => Both(Bounded(state.Linear("<=", a, b, "")), Bounded(state.Linear(">=", a, b, "")))
+          | Compare(op, a, b) => Bounded(state.Linear(op, a, b, ""))
+          | _ => Other(fact)
+        };
+        seen[fact] = n;
+        n
+      }
+    }
+
+    // ---- the search
+
+    mutable value : array[int];
+    mutable level : array[int];
+    mutable reason : array[array[int]];
+    mutable weight : array[double];
+    mutable last : array[int];
+    mutable watching : array[SCG.List[array[int]]];
+    trail : SCG.List[int] = SCG.List();
+    starts : SCG.List[int] = SCG.List();
+    mutable next : int;
+    mutable step : double = 1.0;
+
+    static At(n : int) : int { if (n > 0) 2 * n else -2 * n + 1 }
+    Is(n : int) : int { if (n > 0) value[n] else -value[-n] }
+    Set(n : int, why : array[int]) : void
+    { def v = System.Math.Abs(n); value[v] = if (n > 0) 1 else -1; level[v] = starts.Count; reason[v] = why; last[v] = value[v]; trail.Add(n) }
+    Back(to : int) : void
+    {
+      when (starts.Count > to)
+      {
+        def start = starts[to];
+        for (mutable i = trail.Count - 1; i >= start; i--) { def v = System.Math.Abs(trail[i]); value[v] = 0; Queue(v) }
+        trail.RemoveRange(start, trail.Count - start);
+        starts.RemoveRange(to, starts.Count - to);
+        next = start
+      }
+    }
+    Watch(rule : array[int]) : void { when (rule.Length > 1) { watching[At(rule[0])].Add(rule); watching[At(rule[1])].Add(rule) } }
+    /// What follows from what is set; the rule that is broken, or null.
+    Follow() : array[int]
+    {
+      mutable broken = null;
+      while (broken == null && next < trail.Count)
+      {
+        def off = -trail[next];
+        next++;
+        def list = watching[At(off)];
+        mutable (kept, i) = (0, 0);
+        while (i < list.Count)
+        {
+          def rule = list[i];
+          i++;
+          when (rule[0] == off) { rule[0] = rule[1]; rule[1] = off }
+          if (broken != null || Is(rule[0]) > 0) { list[kept] = rule; kept++ }
+          else
+          {
+            mutable k = 2;
+            while (k < rule.Length && Is(rule[k]) < 0) k++;
+            if (k < rule.Length) { rule[1] = rule[k]; rule[k] = off; watching[At(rule[1])].Add(rule) }
+            else
+            {
+              list[kept] = rule; kept++;
+              if (Is(rule[0]) < 0) broken = rule else Set(rule[0], rule)
+            }
+          }
+        }
+        list.RemoveRange(kept, list.Count - kept)
+      }
+      broken
+    }
+    /// What is not set yet (and some that are), the one in the way most often first: a heap, and where each is in it.
+    heap : SCG.List[int] = SCG.List();
+    mutable place : array[int];
+    Before(a : int, b : int) : bool { weight[a] > weight[b] || weight[a] == weight[b] && a < b }
+    Put(v : int, at : int) : void { heap[at] = v; place[v] = at }
+    Rise(v : int) : void
+    {
+      mutable at = place[v];
+      while (at > 0 && Before(v, heap[(at - 1) / 2])) { Put(heap[(at - 1) / 2], at); at = (at - 1) / 2 }
+      Put(v, at)
+    }
+    Queue(v : int) : void { when (place[v] < 0) { heap.Add(v); place[v] = heap.Count - 1; Rise(v) } }
+    /// The next one to choose, or 0 when everything is set.
+    Next() : int
+    {
+      mutable found = 0;
+      while (found == 0 && heap.Count > 0)
+      {
+        def top = heap[0];
+        def last = heap[heap.Count - 1];
+        heap.RemoveAt(heap.Count - 1);
+        place[top] = -1;
+        when (heap.Count > 0)
+        {
+          mutable (at, more) = (0, true);
+          while (more)
+          {
+            mutable child = 2 * at + 1;
+            when (child + 1 < heap.Count && Before(heap[child + 1], heap[child])) child = child + 1;
+            if (child < heap.Count && Before(heap[child], last)) { Put(heap[child], at); at = child } else more = false
+          }
+          Put(last, at)
+        }
+        when (value[top] == 0) found = top
+      }
+      found
+    }
+    Heavier(v : int) : void
+    {
+      weight[v] = weight[v] + step;
+      when (place[v] >= 0) Rise(v);
+      when (weight[v] > 1e100) { for (mutable i = 1; i < weight.Length; i++) weight[i] = weight[i] * 1e-100; step = step * 1e-100 }
+    }
+    /// The rule a dead end teaches, and sets what follows from it.
+    Learn(broken : array[int]) : void
+    {
+      def met = SCG.HashSet.[int]();
+      def rule = SCG.List.[int]([0]);
+      mutable (open, at, here, why) = (0, trail.Count - 1, 0, broken);
+      mutable more = true;
+      def from = SCG.List.[array[int]]();
+      while (more)
+      {
+        from.Add(why);
+        foreach (n when n != here in why)
+        {
+          def v = System.Math.Abs(n);
+          when (met.Add(v)) { Heavier(v); if (level[v] == starts.Count) open = open + 1 else rule.Add(n) }
+        }
+        while (!met.Contains(System.Math.Abs(trail[at]))) at--;
+        here = trail[at];
+        at--; open--;
+        why = reason[System.Math.Abs(here)];
+        more = open > 0
+      }
+      rule[0] = -here;
+      mutable to = 1;
+      for (mutable i = 1; i < rule.Count; i++) { def l = level[System.Math.Abs(rule[i])]; when (l > to || i == 1) { to = System.Math.Max(1, l); def n = rule[i]; rule[i] = rule[1]; rule[1] = n } }
+      Back(to);
+      def rule = rule.ToArray();
+      Log(rule, from);
+      Watch(rule);
+      Set(rule[0], rule);
+      step = step / 0.95
+    }
+    /// The facts that led to a dead end no choice is left for.
+    Roots(broken : SCG.IEnumerable[int]) : SCG.HashSet[int]
+    {
+      def (met, roots, todo) = (SCG.HashSet.[int](), SCG.HashSet.[int](), SCG.Stack.[int]());
+      foreach (n in broken) todo.Push(System.Math.Abs(n));
+      while (todo.Count > 0)
+      {
+        def v = todo.Pop();
+        when (met.Add(v)) { if (reason[v] == null) { _ = roots.Add(if (value[v] > 0) v else -v) } else { ending.Add(reason[v]); foreach (n in reason[v]) todo.Push(System.Math.Abs(n)) } }
+      }
+      roots
+    }
+    /// The bounds that make the facts hold as things are set: of an `or' one side is enough.
+    Needed(facts : array[int]) : SCG.List[int]
+    {
+      def (met, found, todo) = (SCG.HashSet.[int](), SCG.List.[int](), SCG.Stack.[int]());
+      foreach (n in facts) todo.Push(n);
+      while (todo.Count > 0)
+      {
+        def n = todo.Pop();
+        when (met.Add(n))
+        {
+          def v = System.Math.Abs(n);
+          def (a, b) = parts[v];
+          if (count_[v] != null) found.Add(n)
+          else if (a == 0) ()
+          else if (n > 0) { todo.Push(a); todo.Push(b) }
+          else if (Is(a) < 0 && (Is(b) >= 0 || !met.Contains(-b))) todo.Push(-a) else todo.Push(-b)
+        }
+      }
+      found
+    }
+    AsBound(n : int) : Bound
+    { def bound = count_[System.Math.Abs(n)]; def b = if (n > 0) bound else Opposite(bound); Bound(b.Coefficients, b.Limit, Search.Marked("", [System.Math.Abs(n)]), []) }
+
+    // ---- what was found, as a proof
+
+    /// Each rule learned with the rules it follows from, in order; for one about numbers alone, null.
+    log : SCG.List[array[int] * SCG.List[array[int]]] = SCG.List();
+    logged : SCG.Dictionary[array[int], int] = SCG.Dictionary.[array[int], int](SCG.ReferenceEqualityComparer.Instance);
+    ending : SCG.List[array[int]] = SCG.List();
+    mutable roots : SCG.HashSet[int];
+    Log(rule : array[int], from : SCG.List[array[int]]) : void { logged[rule] = log.Count; log.Add((rule, from)) }
+
+    /// Whether what was found is so, looked at without any search: each rule it rests on, in order, and the contradiction at
+    /// the end. Says so in `steps'.
+    public Shown(numbers : Search, facts : list[string * ProofFact], steps : SCG.List[string]) : bool
+    {
+      def told = SCG.HashSet.[int]();
+      def words(n : int) : string
+      {
+        def v = System.Math.Abs(n);
+        if (count_[v] != null) { def b = AsBound(n); b.Sum + " <= " + Nemerle.Compiler.proof_float.ProofFloat.Shown(b.Limit) }
+        else if (v == always) (if (n > 0) "true" else "false")
+        else
+        {
+          def (a, b) = parts[v];
+          when (told.Add(v) && a != 0) { def (left, right) = (words(a), words(b)); steps.Add("Let c" + v.ToString() + " be: " + left + ", and " + right + ".") }
+          (if (n > 0) "c" else "not c") + v.ToString()
+        }
+      }
+      def said(rule : array[int]) { string.Join("; or ", System.Linq.Enumerable.Select(rule, words)) }
+      // (numbers alone: these bounds cannot hold together)
+      def apart(these : list[int]) : bool
+      {
+        these.ForAll(n => count_[System.Math.Abs(n)] != null)
+        && numbers.Eliminate(these.Map(AsBound), SCG.List(), "")
+      }
+      // (what a condition made of two others, or one bound beside another, means)
+      def meant(rule : array[int]) : bool
+      {
+        def gate(g : int) : bool
+        {
+          def (a, b) = parts[g];
+          def same(x : array[int]) { x.Length == rule.Length && SCG.HashSet(x).SetEquals(rule) }
+          a != 0 && (same(array[-g, a]) || same(array[-g, b]) || same(array[g, -a, -b]))
+        }
+        rule.Length == 1 && rule[0] == always && always != 0
+        || System.Linq.Enumerable.Any(rule, n => gate(System.Math.Abs(n)))
+        || apart(Nemerle.Collections.NList.FromArray(rule).Map(n => -n))
+      }
+      // (with everything in `hold': one rule after the other leaves one thing, until one leaves nothing)
+      def impossible(hold : SCG.HashSet[int], from : SCG.List[array[int]]) : bool
+      {
+        mutable (found, more) = (System.Linq.Enumerable.Any(hold, n => hold.Contains(-n)), true);
+        while (!found && more)
+        {
+          more = false;
+          foreach (rule when !found in from)
+          {
+            mutable (open, left, holds) = (0, 0, false);
+            foreach (n in rule) if (hold.Contains(n)) holds = true else when (!hold.Contains(-n) && n != left) { open++; left = n };
+            unless (holds) if (open == 0) found = true else when (open == 1) { _ = hold.Add(left); more = true }
+          }
+        }
+        found
+      }
+      // (only what the end rests on)
+      def needed = SCG.SortedSet.[int]();
+      def given = SCG.HashSet.[array[int]](SCG.ReferenceEqualityComparer.Instance);
+      def todo = SCG.Stack.[array[int]](ending);
+      while (todo.Count > 0)
+      {
+        def rule = todo.Pop();
+        mutable at;
+        if (logged.TryGetValue(rule, out at)) { def (_, from) = log[at]; when (needed.Add(at) && from != null) foreach (one in from) todo.Push(one) }
+        else _ = given.Add(rule)
+      }
+      def start = SCG.HashSet.[int]();
+      foreach ((label, fact) in facts) { def n = Number(fact); when (roots.Contains(n) && start.Add(n)) steps.Add("From " + label + ": " + words(n) + ".") }
+      start.Count == roots.Count
+      && System.Linq.Enumerable.All(given, meant)
+      && System.Linq.Enumerable.All(needed, at =>
+      {
+        def (rule, from) = log[at];
+        def opposite = Nemerle.Collections.NList.FromArray(rule).Map(n => -n);
+        steps.Add((if (from == null) "By the numbers, " else "So ") + said(rule) + ".");
+        // (each rule rests on earlier ones only)
+        if (from == null) apart(opposite)
+        else from.TrueForAll(one => { mutable before; !logged.TryGetValue(one, out before) || before < at }) && impossible(SCG.HashSet(opposite), from)
+      })
+      && impossible(start, ending)
+      && { steps.Add("With the facts above nothing is left, which is impossible."); true }
+    }
+
+    /// Whether it came to an end with everything set and nothing against it.
+    public mutable Open : bool;
+    /// Values for which all the facts hold.
+    public mutable Values : SCG.Dictionary[string, BigInteger];
+    /// Which facts contradict each other, or null when that was not found.
+    public Enough(facts : list[ProofFact]) : SCG.HashSet[int]
+    {
+      def numbers = facts.Map(Number).ToArray();
+      foreach (limits in sums.Values) { mutable before = 0; foreach (n in limits.Values) { when (before != 0) rules.Add(array[-before, n]); before = n } }
+      def size = count_.Count;
+      value = array(size); level = array(size); reason = array(size); weight = array(size); last = array(size);
+      place = array(size);
+      // (all weigh the same at first: in order they are a heap)
+      heap.Clear(); for (mutable v = 1; v < size; v++) { heap.Add(v); place[v] = v - 1 }
+      place[0] = -1;
+      watching = array(2 * size + 2);
+      for (mutable i = 0; i < watching.Length; i++) watching[i] = SCG.List();
+      foreach (rule in rules) Watch(rule);
+      mutable enough = null;
+      starts.Add(0);
+      foreach (rule when rule.Length == 1 in rules) Set(rule[0], rule);
+      foreach (n when enough == null in numbers) { if (Is(n) < 0) { enough = Roots([n]); _ = enough.Add(n) } else when (Is(n) == 0) Set(n, null) }
+      mutable (ends, going) = (0, enough == null);
+      def dead(broken) { if (starts.Count <= 1) { ending.Add(broken); enough = Roots(broken); going = false } else { ends++; Learn(broken) } }
+      while (going)
+      {
+        match (Follow())
+        {
+          | null =>
+            def best = Next();
+            if (best != 0) { starts.Add(trail.Count); Set(if (last[best] > 0) best else -best, null) }
+            else
+            {
+              def needed = Needed(numbers);
+              def bounds = needed.ConvertAll(AsBound);
+              if (state.Eliminate(Nemerle.Collections.NList.FromArray(bounds.ToArray()), SCG.List(), ""))
+              {
+                def broken = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(state.used, v => if (value[v] > 0) -v else v));
+                mutable top = 1;
+                foreach (n in broken) top = System.Math.Max(top, level[System.Math.Abs(n)]);
+                Log(broken, null);
+                Back(top);
+                dead(broken)
+              }
+              else { going = false; Open = !blind && !state.Spent; when (Open && state.Open != null) Values = state.Example() }
+            }
+          | broken => dead(broken)
+        }
+        when (ends > 20000 || state.Spent) going = false
+      }
+      roots = enough;
+      if (enough == null) null
+      else { def found = SCG.HashSet(); for (mutable i = 0; i < numbers.Length; i++) when (enough.Contains(numbers[i])) _ = found.Add(i); found }
+    }
+  }
+
   /// One search: fresh names and the universal facts already used.
   sealed class Search
   {
@@ -899,10 +1354,11 @@ internal module ProofSolver
     /// (work done; past `Budget' steps the search gives up, which reports the goal as not proved)
     mutable work : int;
     public static Budget : int = 20000;
+    public mutable Limit : int = Budget;
     /// (and past this many bounds combined, when it is not 0)
     public mutable Effort : long;
     mutable spent : long;
-    Spent : bool { get { Effort > 0 && spent > Effort } }
+    public Spent : bool { get { Effort > 0 && spent > Effort } }
 
     /// Values found so far for which the bounds hold, the newest last, and the ones that lead the search: only an
     /// `or' that does not hold for them needs looking at.
@@ -917,44 +1373,65 @@ internal module ProofSolver
                   choices : list[string * ProofFact], done : list[string], steps : SCG.List[string], indent : string) : bool
     {
       work++;
-      when (work > Budget || Spent) return false;
+      // (carrying very many of them along is work too)
+      when (pending.IsEmpty) { def carried = choices.Length + atoms.Length; when (carried > 200) spent += carried }
+      when (work > Limit || Spent) return false;
       match (pending)
       {
         | [] =>
-          if (Eliminate(atoms, steps, indent)) true
+          if (Eliminate(atoms, steps, indent)) true // (`used' is set there)
           else match (Instances(atoms, universals, done))
           {
             | [] =>
               match (FloatRange(atoms, done))
               {
-                | Some((key, label, fact)) => Refute([(label, fact)], atoms, universals, choices, key :: done, steps, indent)
+                | Some((key, label, fact)) => Refute([(Marked(label, atoms.Flatten(b => MarksIn(b.Why))), fact)], atoms, universals, choices, key :: done, steps, indent)
                 | None =>
               match (Settle(choices, atoms, universals, done, steps, indent))
               {
                 | Some((sides, others)) => Refute(sides, atoms, universals, others, done, steps, indent)
                 | None =>
-              match (Broken(choices) + Kept(choices))
+              // (what is to be shown first: the rest is there only for it)
+              match (if (focus.Count == 0) OfGoal(choices, true) + OfGoal(choices, false) else OfValue(atoms, OfGoal(choices, true), OfGoal(Broken(choices), false)) + OfGoal(Kept(choices), false))
               {
                 | _ when Met != null => false
                 | [] => false
                 | (label, ProofFact.Or(left, right)) :: others =>
                   steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + ".");
                   steps.Add(indent + "Case 1: " + left.ToString() + ".");
-                  def first = Refute([(label, left)], atoms, universals, others, done, steps, indent + "  ");
-                  first && { steps.Add(indent + "Case 2: " + right.ToString() + ".");
-                             Refute([(label, right)], atoms, universals, others, done, steps, indent + "  ") }
+                  def reached = SCG.List(NamesIn(ProofFact.Or(left, right))).FindAll(n => focus.Add(n));
+                  cases++;
+                  def mark = cases;
+                  def side = Marked(label, [mark]);
+                  def first = Within(() => Refute([(side, left)], atoms, universals, others, done, steps, indent + "  "));
+                  def both = first &&
+                  {
+                    def needed = used;
+                    // (what was found needs nothing of this case: it holds in the other one too)
+                    if (!needed.Contains(mark)) { steps.Add(indent + "Nothing of this case was used, so the same holds in the other one."); true }
+                    else
+                    {
+                      steps.Add(indent + "Case 2: " + right.ToString() + ".");
+                      def second = Within(() => Refute([(side, right)], atoms, universals, others, done, steps, indent + "  "));
+                      when (second && used.Contains(mark)) used = SCG.HashSet(MarksIn(Marked(Marked(label, used), needed)).Filter(m => m != mark));
+                      second
+                    }
+                  };
+                  foreach (n in reached) _ = focus.Remove(n);
+                  both
                 | _ :: others => Refute([], atoms, universals, others, done, steps, indent)
               }
               }
               }
             | more => Refute(more, atoms, universals, choices, more.Map((label, _) => label) + done, steps, indent)
           }
+        | (label, fact) :: _ when Opposed(label, fact, steps, indent) => true
         | (label, fact) :: rest =>
           def go(next) { Refute(next, atoms, universals, choices, done, steps, indent) }
           match (fact)
           {
             | Truth(true) => go(rest)
-            | Truth(false) => steps.Add(indent + "From " + label + ": false, which is impossible."); true
+            | Truth(false) => steps.Add(indent + "From " + label + ": false, which is impossible."); used = SCG.HashSet(MarksIn(label)); true
             | And(left, right) => go((label, left) :: (label, right) :: rest)
             | Or => Refute(rest, atoms, universals, choices + [(label, fact)], done, steps, indent)
             | Not(inner) => go((label, Negate(inner)) :: rest)
@@ -976,6 +1453,231 @@ internal module ProofSolver
       }
     }
 
+    static OfGoal(choices : list[string * ProofFact], its : bool) : list[string * ProofFact]
+    { choices.Filter((label, _) => label.StartsWith("the opposite of the goal") == its) }
+    /// A number for what a fact says: the same one however often it is written, and the negative one for its opposite.
+    public IdOf(fact : ProofFact) : int
+    {
+      mutable id;
+      if (ids.TryGetValue(fact, out id)) id
+      else
+      {
+        def numbered(text : string) : int { mutable n; unless (numbers.TryGetValue(text, out n)) { n = numbers.Count + 1; numbers[text] = n } n }
+        def both(a : int, b : int) : int { numbered("& " + a.ToString() + " " + b.ToString()) }
+        def compared(op : string, a : ProofTerm, b : ProofTerm) : int { numbered(a.ToString() + " " + op + " " + b.ToString()) }
+        id = match (fact)
+        {
+          | Not(a) => -IdOf(a)
+          | And(a, b) => both(IdOf(a), IdOf(b))
+          | Or(a, b) => -both(-IdOf(a), -IdOf(b))
+          | Compare("!=", a, b) => -compared("==", a, b)
+          | Compare(">=", a, b) => -compared("<", a, b)
+          | Compare(">", a, b) => -compared("<=", a, b)
+          | Compare(op, a, b) => compared(op, a, b)
+          | other => numbered(other.ToString())
+        }
+        ids[fact] = id;
+        id
+      }
+    }
+    /// The fact without what it says twice, and without parts that say nothing (`x == x').
+    public Tidy(fact : ProofFact) : ProofFact
+    {
+      match (fact)
+      {
+        | Not(a) => match (Tidy(a)) { | Truth(v) => ProofFact.Truth(!v) | Not(b) => b | b => if (ReferenceEquals(a, b)) fact else ProofFact.Not(b) }
+        | And(a, b) =>
+          match ((Tidy(a), Tidy(b)))
+          {
+            | (Truth(false), _) | (_, Truth(false)) => ProofFact.Truth(false)
+            | (Truth, x) | (x, Truth) => x
+            | (x, y) when IdOf(x) == IdOf(y) => x
+            | (x, y) when IdOf(x) == -IdOf(y) => ProofFact.Truth(false)
+            | (x, y) => if (ReferenceEquals(a, x) && ReferenceEquals(b, y)) fact else ProofFact.And(x, y)
+          }
+        | Or(a, b) =>
+          match ((Tidy(a), Tidy(b)))
+          {
+            | (Truth(true), _) | (_, Truth(true)) => ProofFact.Truth(true)
+            | (Truth, x) | (x, Truth) => x
+            | (x, y) when IdOf(x) == IdOf(y) => x
+            | (x, y) when IdOf(x) == -IdOf(y) => ProofFact.Truth(true)
+            | (x, y) => if (ReferenceEquals(a, x) && ReferenceEquals(b, y)) fact else ProofFact.Or(x, y)
+          }
+        | Compare(op, ProofTerm.Name(x), ProofTerm.Name(y)) when x == y => ProofFact.Truth(op == "==" || op == "<=" || op == ">=")
+        | _ => fact
+      }
+    }
+    ids : SCG.Dictionary[ProofFact, int] = SCG.Dictionary.[ProofFact, int](SCG.ReferenceEqualityComparer.Instance);
+    numbers : SCG.Dictionary[string, int] = SCG.Dictionary();
+    /// The conditions made of others that hold in the case looked at, each with where it comes from, and the order they came in.
+    assumed : SCG.Dictionary[int, string] = SCG.Dictionary();
+    trail : SCG.List[int] = SCG.List();
+    /// Whether the opposite of a condition is known as a whole (there is no need to take both apart). If not, it is known now.
+    Opposed(label : string, fact : ProofFact, steps : SCG.List[string], indent : string) : bool
+    {
+      def made = match (fact) { | And | Or => true | Not(And) | Not(Or) => true | _ => false };
+      made &&
+      {
+        def id = IdOf(fact);
+        mutable why;
+        if (assumed.TryGetValue(-id, out why))
+        {
+          steps.Add(indent + "So " + fact.ToString() + ", from " + label + ".");
+          steps.Add(indent + "But the opposite holds, from " + why + ".");
+          used = SCG.HashSet(MarksIn(label) + MarksIn(why));
+          true
+        }
+        else { when (assumed.TryAdd(id, label)) trail.Add(id); false }
+      }
+    }
+    /// What a case assumes is gone after it.
+    Within(look : void -> bool) : bool
+    {
+      def mark = trail.Count;
+      def found = look();
+      for (mutable k = trail.Count - 1; k >= mark; k--) _ = assumed.Remove(trail[k]);
+      trail.RemoveRange(mark, trail.Count - mark);
+      found
+    }
+    /// Which cases a contradiction needed, by number: a label carries the numbers of the cases its fact rests on, between
+    /// two characters that are not shown.
+    public mutable used : SCG.HashSet[int] = SCG.HashSet();
+    mutable cases : int;
+    public static Marked(label : string, marks : SCG.IEnumerable[int]) : string
+    {
+      mutable text = label;
+      foreach (m in marks) { def mark = "\u2063" + m.ToString() + "\u2063"; unless (text.Contains(mark)) text += mark }
+      text
+    }
+    static MarksIn(label : string) : list[int]
+    {
+      def parts = label.Split('\u2063');
+      $[int.Parse(parts[i]) | i in [0 .. parts.Length - 1], i % 2 == 1]
+    }
+    public static Unmarked(text : string) : string
+    {
+      if (!text.Contains("\u2063")) text
+      else { def parts = text.Split('\u2063'); string.Concat(System.Linq.Enumerable.Where(parts, (_, i) => i % 2 == 0)) }
+    }
+    /// The names the cases so far are about, from the goal on.
+    focus : SCG.HashSet[string] = SCG.HashSet();
+    named : SCG.Dictionary[ProofFact, SCG.HashSet[string]] = SCG.Dictionary.[ProofFact, SCG.HashSet[string]](SCG.ReferenceEqualityComparer.Instance);
+    /// The names a fact speaks of (of an array, its text).
+    public NamesIn(fact : ProofFact) : SCG.HashSet[string]
+    {
+      mutable names;
+      unless (named.TryGetValue(fact, out names))
+      {
+        names = SCG.HashSet();
+        def add(f : ProofFact) : void
+        {
+          match (f)
+          {
+            | And(a, b) | Or(a, b) => add(a); add(b)
+            | Not(a) => add(a)
+            | Compare(_, a, b) => inTerm(a); inTerm(b)
+            | _ => ()
+          }
+        }
+        and inTerm(t : ProofTerm) : void
+        {
+          | Number => ()
+          | Name(n) => _ = names.Add(n)
+          | Plus(a, b) | Minus(a, b) => inTerm(a); inTerm(b)
+          | other => _ = names.Add(other.ToString())
+        }
+        add(fact);
+        named[fact] = names
+      }
+      names
+    }
+    /// How often a fact asks whether a name is a certain number.
+    AsksIn(fact : ProofFact) : SCG.Dictionary[string * BigInteger, int]
+    {
+      mutable found;
+      unless (asks.TryGetValue(fact, out found))
+      {
+        found = SCG.Dictionary();
+        def add(f : ProofFact) : void
+        {
+          | And(a, b) | Or(a, b) => add(a); add(b)
+          | Not(a) => add(a)
+          | Compare("==", ProofTerm.Name(n), ProofTerm.Number(v)) | Compare("!=", ProofTerm.Name(n), ProofTerm.Number(v)) =>
+            mutable count; _ = found.TryGetValue((n, v), out count); found[(n, v)] = count + 1
+          | _ => ()
+        }
+        add(fact);
+        asks[fact] = found
+      }
+      found
+    }
+    asks : SCG.Dictionary[ProofFact, SCG.Dictionary[string * BigInteger, int]] = SCG.Dictionary.[ProofFact, SCG.Dictionary[string * BigInteger, int]](SCG.ReferenceEqualityComparer.Instance);
+    /// Whether only the facts that matter are given: then so does every name.
+    public mutable Chosen : bool;
+    /// The value that settles the most first (which kind an object is, say), where many conditions ask for it: one look
+    /// at each of its few possible numbers instead of taking the conditions apart. Otherwise the choices, the nearest first.
+    OfValue(atoms : list[Bound], goal : list[string * ProofFact], choices : list[string * ProofFact]) : list[string * ProofFact]
+    {
+      def near = goal + Nearest(choices);
+      match (near)
+      {
+        | [] | [_] => near
+        | _ =>
+          def (lows, highs) = (SCG.Dictionary.[string, BigInteger](), SCG.Dictionary.[string, BigInteger]());
+          foreach (b when b.Coefficients.Count == 1 in atoms)
+            foreach (pair in b.Coefficients)
+            {
+              mutable old;
+              if (pair.Value.Sign > 0) { def top = Floor(b.Limit, pair.Value); when (!highs.TryGetValue(pair.Key, out old) || top < old) highs[pair.Key] = top }
+              else { def low = -Floor(b.Limit, -pair.Value); when (!lows.TryGetValue(pair.Key, out old) || low > old) lows[pair.Key] = low }
+            }
+          def counts = SCG.Dictionary.[string, int]();
+          foreach ((_, fact) in near)
+            foreach (pair in AsksIn(fact))
+            {
+              def (name, value) = pair.Key;
+              mutable (low, high) = (BigInteger.Zero, BigInteger.Zero);
+              when ((Chosen || focus.Contains(name)) && lows.TryGetValue(name, out low) && highs.TryGetValue(name, out high) && low < high && high - low <= 8 && low <= value && value <= high)
+              {
+                mutable count; _ = counts.TryGetValue(name, out count); counts[name] = count + pair.Value
+              }
+            }
+          mutable (best, most) = (null, 7);
+          foreach (pair in counts) { def score = if (focus.Contains(pair.Key)) pair.Value * 4 else pair.Value; when (score > most || score == most && best != null && string.CompareOrdinal(pair.Key, best) < 0) { most = score; best = pair.Key } }
+          if (best == null) near
+          else
+          {
+            // (from the lowest one up: each case then has one number or a smaller range)
+            def low = lows[best];
+            def it = ProofFact.Compare("<=", ProofTerm.Name(best), ProofTerm.Number(low));
+            def more = ProofFact.Compare(">", ProofTerm.Name(best), ProofTerm.Number(low));
+            ("that it is so or not", ProofFact.Or(it, more)) :: near
+          }
+      }
+    }
+    /// The choices that reach the fewest new names first, and of those the ones about the fewest: what is far from the
+    /// goal only makes the same argument once more in each of its cases.
+    Nearest(choices : list[string * ProofFact]) : list[string * ProofFact]
+    {
+      match (choices)
+      {
+        | [] | [_] => choices
+        | _ when focus.Count == 0 => choices
+        | _ =>
+          mutable (best, least, at) = (0, int.MaxValue, 0);
+          foreach ((_, fact) in choices)
+          {
+            def names = NamesIn(fact);
+            mutable far = 0;
+            foreach (n in names) unless (focus.Contains(n)) far++;
+            def rank = far * 1000 + names.Count;
+            when (rank < least) { least = rank; best = at }
+            at++
+          }
+          choices.Nth(best) :: choices.FirstN(best) + choices.ChopFirstN(best + 1)
+      }
+    }
     Broken(choices : list[string * ProofFact]) : list[string * ProofFact]
     { if (guide == null) choices else choices.Filter((_, choice) => !(Holds(choice, guide) is Some(true))) }
     Kept(choices : list[string * ProofFact]) : list[string * ProofFact]
@@ -1004,7 +1706,7 @@ internal module ProofSolver
         def ruledOut(side : ProofFact) : SCG.List[string]
         {
           if (!(Sure(side, spans) is Some(false))) null
-          else { def trial = SCG.List(); def was = Open; about.Clear(); _ = Sure(side, spans); def near = single.Filter(b => about.IsSupersetOf(b.Coefficients.Keys)); def no = Refute([("it", side)], near, [], [], done, trial, ""); Open = was; if (no) trial else null }
+          else { def trial = SCG.List(); def (was, met) = (Open, Met); about.Clear(); _ = Sure(side, spans); def near = single.Filter(b => about.IsSupersetOf(b.Coefficients.Keys)); def no = Within(() => Refute([("it", side)], near, [], [], done, trial, "")); Open = was; Met = met; if (no) { trial.Add(Marked("", used)); trial } else null }
         }
         match (rest)
         {
@@ -1013,6 +1715,7 @@ internal module ProofSolver
             def (first, second) = (ruledOut(left), if (Sure(left, spans) is Some(false)) null else ruledOut(right));
             def told(which, trial, stays)
             {
+              def label = Marked(label, MarksIn(trial[trial.Count - 1]));
               steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + "; the " + which + " cannot hold" + Reasons(trial) + ", so " + stays.ToString() + ".");
               quick(after, before, (label, stays) :: settled)
             }
@@ -1030,7 +1733,7 @@ internal module ProofSolver
         def at = line.LastIndexOf(", from ");
         when (at >= 0 && line.EndsWith("."))
         {
-          def label = line.Substring(at + 7, line.Length - at - 8);
+          def label = Unmarked(line.Substring(at + 7, line.Length - at - 8));
           unless (label == "it" || labels.Contains(label)) labels.Add(label);
         }
       }
@@ -1063,7 +1766,7 @@ internal module ProofSolver
         {
           def trial = SCG.List();
           Open = null;
-          if (Refute([("it", side)], atoms, universals, [], done, trial, "")) trial else { note(); null }
+          if (Within(() => Refute([("it", side)], atoms, universals, [], done, trial, ""))) { trial.Add(Marked("", used)); trial } else { note(); null }
         }
       }
       def look(rest : list[string * ProofFact], before : list[string * ProofFact], kept : list[string * ProofFact]) : option[list[string * ProofFact] * list[string * ProofFact]]
@@ -1078,7 +1781,7 @@ internal module ProofSolver
             {
               steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + "; the first cannot hold"
                         + Reasons(first) + ", so " + right.ToString() + ".");
-              Some(([(label, right)], others()))
+              Some(([(Marked(label, MarksIn(first[first.Count - 1])), right)], others()))
             }
             else
             {
@@ -1087,7 +1790,7 @@ internal module ProofSolver
               {
                 steps.Add(indent + "From " + label + ", either " + left.ToString() + ", or " + right.ToString() + "; the second cannot hold"
                           + Reasons(second) + ", so " + left.ToString() + ".");
-                Some(([(label, left)], others()))
+                Some(([(Marked(label, MarksIn(second[second.Count - 1])), left)], others()))
               }
               else look(after, choice :: before, kept)
             }
@@ -1170,7 +1873,9 @@ internal module ProofSolver
         else if (known.TryGetValue(opposite, out limit) && -limit > b.Limit) Some(false)
         else None()
       }
-      match (fact)
+      def met = match (fact) { | And | Or => def id = IdOf(fact); if (assumed.ContainsKey(id)) Some(true) else if (assumed.ContainsKey(-id)) Some(false) else None() | _ => None() };
+      if (met.IsSome) met
+      else match (fact)
       {
         | Truth(v) => Some(v)
         | Not(a) => turned(Sure(a, spans))
@@ -1239,7 +1944,7 @@ internal module ProofSolver
       }
     }
 
-    static FindWrite(term : ProofTerm) : ProofTerm
+    public static FindWrite(term : ProofTerm) : ProofTerm
     {
       match (term)
       {
@@ -1314,7 +2019,7 @@ internal module ProofSolver
     public products : SCG.Dictionary[string, ProofTerm * ProofTerm] = SCG.Dictionary();
 
     /// `left op right' as `sum <= bound' (whole numbers: `a < b' is `a - b <= -1').
-    Linear(op : string, left : ProofTerm, right : ProofTerm, label : string) : Bound
+    public Linear(op : string, left : ProofTerm, right : ProofTerm, label : string) : Bound
     {
       def sum = SCG.SortedDictionary(System.StringComparer.Ordinal);
       mutable constant = BigInteger.Zero;
@@ -1438,7 +2143,7 @@ internal module ProofSolver
     }
 
     /// Removes names one by one; a bound with no names left and a negative limit (0 <= negative) is the contradiction.
-    Eliminate(atoms : list[Bound], steps : SCG.List[string], indent : string) : bool
+    public Eliminate(atoms : list[Bound], steps : SCG.List[string], indent : string) : bool
     {
       mutable current = SCG.List(atoms);
       mutable found : Bound = null;
@@ -1457,11 +2162,14 @@ internal module ProofSolver
         // the name with the fewest pairs to combine
         def names = SCG.Dictionary.[string, int](System.StringComparer.Ordinal);
         def (above, below) = (SCG.List.[long](), SCG.List.[long]());
+        // (whether it is there more than once, above and below: removing it then forgets that it is a whole number)
+        def (many, few) = (SCG.List.[bool](), SCG.List.[bool]());
         foreach (b in current)
           foreach (pair in b.Coefficients)
           {
             mutable at;
-            unless (names.TryGetValue(pair.Key, out at)) { at = above.Count; names[pair.Key] = at; above.Add(0L); below.Add(0L) }
+            unless (names.TryGetValue(pair.Key, out at)) { at = above.Count; names[pair.Key] = at; above.Add(0L); below.Add(0L); many.Add(false); few.Add(false) }
+            when (!BigInteger.Abs(pair.Value).IsOne) if (pair.Value.Sign > 0) many[at] = true else few[at] = true;
             if (pair.Value.Sign > 0) above[at] = above[at] + 1L else below[at] = below[at] + 1L
           }
         if (names.Count == 0) { givenUp = true; complete = true }
@@ -1469,12 +2177,14 @@ internal module ProofSolver
         {
           mutable best : string = null;
           mutable bestCost = long.MaxValue;
+          mutable bestLoses = true;
           // (of several that cost the same, the first by name)
           foreach (pair in names)
           {
             def (up, down) = (above[pair.Value], below[pair.Value]);
             def cost = up * down - up - down;
-            when (cost < bestCost || cost == bestCost && string.CompareOrdinal(pair.Key, best) < 0) { bestCost = cost; best = pair.Key }
+            def loses = many[pair.Value] && few[pair.Value];
+            when (best == null || !loses && bestLoses || loses == bestLoses && (cost < bestCost || cost == bestCost && string.CompareOrdinal(pair.Key, best) < 0)) { bestCost = cost; best = pair.Key; bestLoses = loses }
           }
           layers.Add((best, SCG.List(current)));
           def next = SCG.List();
@@ -1516,7 +2226,14 @@ internal module ProofSolver
           if (current.Count > Limit || Spent) givenUp = true else found = check(current);
         }
       }
-      when (found != null) Explain(found, steps, indent);
+      when (found != null)
+      {
+        Explain(found, steps, indent);
+        used = SCG.HashSet();
+        def seen = SCG.HashSet.[Bound](SCG.ReferenceEqualityComparer.Instance);
+        def from(b : Bound) : void { when (seen.Add(b)) { when (b.Parents.IsEmpty) used.UnionWith(MarksIn(b.Why)); foreach (p in b.Parents) from(p) } }
+        from(found)
+      }
       when (found == null && complete) Open = layers;
       found != null
     }
@@ -1571,6 +2288,38 @@ internal module ProofText
     def fact = reader.Disjunction();
     reader.End();
     fact
+  }
+
+  /// Whether a fact says nothing: it is so whatever its comparisons are (`a, or not a'). Only looked at when it has few.
+  public SaysNothing(text : string) : bool
+  {
+    text.Length < 3000 && text.Contains(" ∨ ") && text.Contains("¬") &&
+    {
+      def places = SCG.Dictionary.[string, int]();
+      def collect(fact : ProofFact) : void
+      {
+        | ProofFact.And(a, b) | ProofFact.Or(a, b) => collect(a); collect(b)
+        | ProofFact.Not(a) => collect(a)
+        | ProofFact.Truth => ()
+        | other => def name = other.ToString(); unless (places.ContainsKey(name)) places[name] = places.Count
+      }
+      def holds(fact : ProofFact, chosen : int) : bool
+      {
+        match (fact)
+        {
+          | ProofFact.And(a, b) => holds(a, chosen) && holds(b, chosen)
+          | ProofFact.Or(a, b) => holds(a, chosen) || holds(b, chosen)
+          | ProofFact.Not(a) => !holds(a, chosen)
+          | ProofFact.Truth(value) => value
+          | other => (chosen >> places[other.ToString()]) % 2 == 1
+        }
+      }
+      def fact = Parse(text);
+      collect(fact);
+      mutable nothing = places.Count <= 7;
+      for (mutable i = 0; nothing && i < (1 << places.Count); i++) nothing = holds(fact, i);
+      nothing
+    }
   }
 
   sealed class Reader
